@@ -286,7 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // "<account id>|<step>,…", as the compose window does: identities (logs them), draft (saves a
                     // test draft to the account's own address, replacing the last), load (reopens it), discard,
                     // reply (reply headers for the Inbox's newest message), send (sends the test message to the
-                    // account's own address), wait=<seconds>.
+                    // account's own address), expire / age (the files uploaded so far gone from the server, or
+                    // uploaded two hours ago), wait=<seconds>.
                     let parts = spec.split(separator: "|").map(String.init)
                     let id = parts[0]
                     let model: AppModel = AppModel.shared
@@ -352,8 +353,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             case "send":
                                 round += 1
                                 guard let (message, _) = test(round) else { continue }
-                                try await model.send(message, accountId: id, original: nil)
-                                NSLog("MMJ compose send: sent")
+                                let before = await model.coordinatorForDebug.debugUploadCount(accountId: id)
+                                do {
+                                    try await model.send(message, accountId: id, original: nil)
+                                    NSLog("MMJ compose send: sent")
+                                } catch {
+                                    NSLog("MMJ compose send failed: \(AppModel.describe(error))")
+                                }
+                                let uploaded = await model.coordinatorForDebug.debugUploadCount(accountId: id) - before
+                                NSLog("MMJ compose send: \(uploaded) file(s) uploaded for it")
+                            case "expire", "age":
+                                await model.coordinatorForDebug.debugExpireUploads(accountId: id, aged: step == "age")
+                                NSLog("MMJ compose: uploads \(step == "age" ? "aged two hours" : "gone from the server")")
                             case let wait where wait.hasPrefix("wait="):
                                 try? await Task.sleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
                             default: NSLog("MMJ compose: no step \(step)")

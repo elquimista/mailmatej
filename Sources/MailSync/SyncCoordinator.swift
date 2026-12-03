@@ -305,6 +305,15 @@ public actor SyncCoordinator {
         public func debugGmailDrafts(accountId: String) async throws -> [String] {
             try await gmailEngines[accountId]?.debugDraftMessageIds() ?? []
         }
+
+        /// See `JMAPAccountSync.debugExpireUploads`; then how many files the account has uploaded.
+        public func debugExpireUploads(accountId: String, aged: Bool) async {
+            await engines[accountId]?.debugExpireUploads(aged: aged)
+        }
+
+        public func debugUploadCount(accountId: String) async -> Int {
+            await engines[accountId]?.debugUploadCount ?? 0
+        }
     #endif
 
     /// Runs one sync round right now (bypassing coalescing). Used by the CLI.

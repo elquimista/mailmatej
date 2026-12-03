@@ -806,31 +806,41 @@ public actor JMAPAccountSync {
             throw SendError.noMailbox(role: "drafts")
         }
         let sent = try store.mailbox(accountId: account.id, role: "sent")
-        let email = try await emailObject(message, accountId: accountId, drafts: drafts, asDraft: false)
-
         var afterSend: [String: JSONValue] = ["keywords/$draft": .null]
         if let sent {
             afterSend["mailboxIds/\(drafts.remoteId)"] = .null
             afterSend["mailboxIds/\(sent.remoteId)"] = true
         }
-        var request = JMAPRequest(using: [Capability.core, Capability.mail, Capability.submission])
-        let create = request.call("Email/set", ["accountId": .string(accountId), "create": ["draft": .object(email)]])
-        let submit = request.call("EmailSubmission/set", [
-            "accountId": .string(accountId),
-            "create": [
-                "send": [
-                    "identityId": .string(message.identityId),
-                    "emailId": "#draft",
-                    "envelope": [
-                        "mailFrom": ["email": .string(message.mailFrom ?? message.from.email ?? "")],
-                        "rcptTo": .array(message.recipients.map { ["email": .string($0)] }),
-                    ],
-                ]
-            ],
-            "onSuccessUpdateEmail": ["#send": .object(afterSend)],
-        ])
-        let response = try await client.send(request)
-        let created = try response.arguments(create)
+        let onSent = afterSend
+        // The email made in Drafts and submitted, in one request.
+        func attempt() async throws -> (created: JSONValue, response: JMAPResponse, submit: CallID) {
+            let email = try await emailObject(message, accountId: accountId, drafts: drafts, asDraft: false)
+            var request = JMAPRequest(using: [Capability.core, Capability.mail, Capability.submission])
+            let create = request.call("Email/set", ["accountId": .string(accountId), "create": ["draft": .object(email)]])
+            let submit = request.call("EmailSubmission/set", [
+                "accountId": .string(accountId),
+                "create": [
+                    "send": [
+                        "identityId": .string(message.identityId),
+                        "emailId": "#draft",
+                        "envelope": [
+                            "mailFrom": ["email": .string(message.mailFrom ?? message.from.email ?? "")],
+                            "rcptTo": .array(message.recipients.map { ["email": .string($0)] }),
+                        ],
+                    ]
+                ],
+                "onSuccessUpdateEmail": ["#send": .object(onSent)],
+            ])
+            let response = try await client.send(request)
+            return (try response.arguments(create), response, submit)
+        }
+        var (created, response, submit) = try await attempt()
+        // A file uploaded a while ago (for a draft) that the server has dropped since: upload it again
+        // and send once more. Nothing went out: the submission needs the email the server couldn't make.
+        if created["notCreated"]?["draft"]?["type"]?.stringValue == "blobNotFound", !message.files.isEmpty {
+            uploads = [:]
+            (created, response, submit) = try await attempt()
+        }
         if let error = created["notCreated"]?["draft"] {
             throw SendError.rejected(Self.setErrorText(error))
         }
@@ -923,8 +933,11 @@ public actor JMAPAccountSync {
     static let draftFormatHeader = "X-MailMateJ-Format"
 
     /// Blob ids of files uploaded for drafts, by their contents' hash, so saving a draft again doesn't
-    /// upload its files again.
-    private var uploads: [String: String] = [:]
+    /// upload its files again; with when each was uploaded. A server keeps an upload only a while, even
+    /// while a draft has the file (RFC 8620 §6.1: at least an hour; Stalwart drops it after its upload
+    /// TTL), so an older one is uploaded again.
+    private var uploads: [String: (blobId: String, at: Date)] = [:]
+    private static let uploadReuse: TimeInterval = 30 * 60
 
     /// Files the server refused as too large, by their contents' hash, so each autosave of the draft
     /// doesn't upload them again only to be refused again (Send does).
@@ -932,18 +945,38 @@ public actor JMAPAccountSync {
 
     private func upload(_ file: OutgoingFile, accountId: String) async throws -> String {
         let key = SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
-        if let blobId = uploads[key] { return blobId }
+        if let upload = uploads[key], Date().timeIntervalSince(upload.at) < Self.uploadReuse { return upload.blobId }
         if let limit = tooLarge[key] { throw SendError.tooLarge(name: file.name, size: file.data.count, limit: limit) }
-        let blobId: String
+        let blobId: String, started = Date()  // the server's clock for it starts about now
         do {
             blobId = try await client.upload(accountId: accountId, data: file.data, type: file.type)
         } catch JMAPError.tooLarge(let limit) {
             tooLarge[key] = limit
             throw SendError.tooLarge(name: file.name, size: file.data.count, limit: limit)
         }
-        uploads[key] = blobId
+        uploads[key] = (blobId, started)
+        #if DEBUG
+            debugUploadCount += 1
+        #endif
         return blobId
     }
+
+    #if DEBUG
+        /// How many files were uploaded.
+        public private(set) var debugUploadCount = 0
+
+        /// As if the uploads remembered were made two hours ago (`aged`), or the server had dropped
+        /// them (each id changed, so the server has no such blob).
+        public func debugExpireUploads(aged: Bool) {
+            for key in uploads.keys {
+                if aged {
+                    uploads[key]?.at.addTimeInterval(-2 * 3600)
+                } else if let id = uploads[key]?.blobId, let last = id.last {
+                    uploads[key]?.blobId = String(id.dropLast()) + (last == "a" ? "b" : "a")
+                }
+            }
+        }
+    #endif
 
     // MARK: Drafts
 
