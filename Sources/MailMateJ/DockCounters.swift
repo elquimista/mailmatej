@@ -102,7 +102,9 @@ final class DockTileView: NSView {
         let shown = values.filter { $0.value > 0 || showsZeros }  // Zero counts aren't shown.
         // Each badge is sized by its own count alone, so it looks the same whatever its neighbor shows:
         // two too wide for the row overlap at full size, as in MailMate (a shrunk "1862" looked smaller).
-        let badges = shown.mapValues { badge(for: $0, maxWidth: bounds.width * 0.62) }
+        let badges = Dictionary(uniqueKeysWithValues: shown.map { corner, value in
+            (corner, badge(for: value, maxWidth: bounds.width * 0.62, color: Self.textColor(for: corner)))
+        })
         // Bottom row first, then top-left, then top-right on top (as MailMate overlaps them).
         for corner in [Corner.bottomLeft, .bottomRight, .topLeft, .topRight] {
             if let badge = badges[corner] { draw(badge, at: corner) }
@@ -118,6 +120,12 @@ final class DockTileView: NSView {
         case .bottomRight: (40, 205, 65)  // green
         }
         return NSColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: 1)
+    }
+
+    /// White digits, except on the yellow badge, where white is barely readable (1.5:1): there black at
+    /// 85%, as macOS writes on yellow.
+    static func textColor(for corner: Corner) -> NSColor {
+        corner == .bottomLeft ? NSColor.black.withAlphaComponent(0.85) : .white
     }
 
     /// Full number below 100,000; compact above ("123K", "1.2M") so the badge stays readable.
@@ -140,7 +148,7 @@ final class DockTileView: NSView {
 
     private var badgeHeight: CGFloat { (bounds.height * 0.36).rounded() }
 
-    private func badge(for value: Int, maxWidth: CGFloat) -> Badge {
+    private func badge(for value: Int, maxWidth: CGFloat, color: NSColor) -> Badge {
         let height = badgeHeight
         let padding = height * 0.32  // MailMate: "1617" badge 26 px wide around 20 px of digits
         let minFont = height * 0.42
@@ -149,17 +157,17 @@ final class DockTileView: NSView {
         // MailMate's digits (measured in the Dock at 1x): regular weight, proportional, 8 px tall in a
         // 19 px badge, "1617" 21 px wide; 0.53 drew them about 7% narrower.
         var fontSize = height * 0.56
-        var label = Self.attributed(Self.label(for: value), size: fontSize)
+        var label = Self.attributed(Self.label(for: value), size: fontSize, color: color)
         while label.size().width + padding > maxWidth && fontSize > minFont {
             fontSize -= 0.5
-            label = Self.attributed(Self.label(for: value), size: fontSize)
+            label = Self.attributed(Self.label(for: value), size: fontSize, color: color)
         }
         if label.size().width + padding > maxWidth {
             fontSize = height * 0.56
-            label = Self.attributed(Self.compactLabel(for: value), size: fontSize)
+            label = Self.attributed(Self.compactLabel(for: value), size: fontSize, color: color)
             while label.size().width + padding > maxWidth && fontSize > minFont {
                 fontSize -= 0.5
-                label = Self.attributed(Self.compactLabel(for: value), size: fontSize)
+                label = Self.attributed(Self.compactLabel(for: value), size: fontSize, color: color)
             }
         }
         return Badge(label: label, width: min(maxWidth, max(height, label.size().width + padding)))
@@ -190,9 +198,9 @@ final class DockTileView: NSView {
         label.draw(at: NSPoint(x: rect.midX - textSize.width / 2, y: rect.midY - textSize.height / 2))
     }
 
-    private static func attributed(_ text: String, size: CGFloat) -> NSAttributedString {
+    private static func attributed(_ text: String, size: CGFloat, color: NSColor) -> NSAttributedString {
         NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: size, weight: .regular), .foregroundColor: NSColor.white,
+            .font: NSFont.systemFont(ofSize: size, weight: .regular), .foregroundColor: color,
         ])
     }
 }
