@@ -20,6 +20,9 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         /// "account ▸ Parent ▸ Mailbox", shown at the bottom.
         let path: String
         let count: Int?
+        /// Without a `count`: what to count for the footer once the row is selected (counting every row
+        /// before showing the picker took seconds with dozens of accounts and smart mailboxes).
+        var countScope: MessageScope? = nil
     }
 
     private let all: [Choice]
@@ -34,6 +37,11 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let pathLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
     private let recentsKey: String
+    /// Counts a row's `countScope`, off the main thread.
+    private let counter: (@Sendable (MessageScope) -> Int?)?
+    private var counting: Task<Void, Never>?
+    /// Counts made, by sidebar key, shown at once the next time (then counted again).
+    private static var counted: [String: Int] = [:]
     /// Keeps the picker alive while its panel is up.
     private static var open: MailboxPicker?
 
@@ -41,6 +49,7 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     /// - Parameter onCreate: given, the "new submailbox" field creates one inside the selected mailbox.
     static func show(
         over window: NSWindow, title: String, choices: [Choice], recentsKey: String,
+        counter: (@Sendable (MessageScope) -> Int?)? = nil,
         onChoose: @escaping (Choice) -> Void, onCreate: ((String, Choice) -> Void)? = nil
     ) {
         guard !choices.isEmpty else { return NSSound.beep() }
@@ -50,7 +59,7 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let first = recents.compactMap { byKey[$0] }
         let ordered = first + choices.filter { !recents.contains($0.node.key) }
         let picker = MailboxPicker(
-            choices: ordered, title: title, recentsKey: recentsKey, onChoose: onChoose, onCreate: onCreate)
+            choices: ordered, title: title, recentsKey: recentsKey, counter: counter, onChoose: onChoose, onCreate: onCreate)
         open = picker
         // MailMate's size, 400 × 528 (set once the toolbar is in, which would otherwise shrink it).
         let frame = window.frame
@@ -62,12 +71,13 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private init(
-        choices: [Choice], title: String, recentsKey: String, onChoose: @escaping (Choice) -> Void,
-        onCreate: ((String, Choice) -> Void)?
+        choices: [Choice], title: String, recentsKey: String, counter: (@Sendable (MessageScope) -> Int?)?,
+        onChoose: @escaping (Choice) -> Void, onCreate: ((String, Choice) -> Void)?
     ) {
         all = choices
         shown = choices
         self.recentsKey = recentsKey
+        self.counter = counter
         self.onChoose = onChoose
         self.onCreate = onCreate
         panel = NSPanel(
@@ -247,7 +257,23 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard shown.indices.contains(table.selectedRow) else { return }
         let choice = shown[table.selectedRow]
         pathLabel.stringValue = choice.path
-        countLabel.stringValue = choice.count.map { "\($0.formatted()) item\($0 == 1 ? "" : "s")" } ?? ""
+        let key = choice.node.key
+        showCount(choice.count ?? Self.counted[key])
+        counting?.cancel()
+        guard choice.count == nil, let scope = choice.countScope, let counter else { return }
+        // Counted once the selection rests (not for every row ↓ passes), off the main thread.
+        counting = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .userInitiated) { counter(scope) }.value
+            guard let self, !Task.isCancelled, let count else { return }
+            Self.counted[key] = count
+            showCount(count)
+        }
+    }
+
+    private func showCount(_ count: Int?) {
+        countLabel.stringValue = count.map { "\($0.formatted()) item\($0 == 1 ? "" : "s")" } ?? ""
     }
 
     @objc private func chooseClicked(_ sender: Any?) { choose() }
@@ -279,6 +305,7 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func close() {
+        counting?.cancel()
         panel.orderOut(nil)
         if Self.open === self { Self.open = nil }
     }
@@ -317,6 +344,11 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
 
         static var debugPanel: NSWindow? { open?.panel }
+        /// The footer: the selected row's path and count.
+        static var debugFooter: String { open.map { "\($0.pathLabel.stringValue) | \($0.countLabel.stringValue)" } ?? "none open" }
+        /// Selects the row `by` rows down, as ↓ does.
+        static func debugStep(_ by: Int) { open?.step(by) }
+        static func debugClose() { open?.close() }
         static var debugFirstRows: [String] { open.map { $0.shown.prefix(6).map { "\($0.title) — \($0.subtitle)" } } ?? [] }
     #endif
 }

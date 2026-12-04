@@ -2620,8 +2620,7 @@ extension MainWindowController {
         let boxes = (try? model.store.mailboxes()) ?? []
         let boxByID = Dictionary(boxes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let ids = ids ?? targetIDs
-        let accounts = Set(((try? model.store.refs(ids: ids)) ?? []).map(\.accountId))
-        if move && accounts.isEmpty { return NSSound.beep() }
+        if move, ((try? model.store.refs(ids: ids)) ?? []).isEmpty { return NSSound.beep() }
 
         var choices: [MailboxPicker.Choice] = []
         // The Mailboxes section's own, plus the unified mailboxes placed inside smart ones, in sidebar order.
@@ -2644,15 +2643,14 @@ extension MainWindowController {
                 if case .role = scope { isRole = true }
                 choices.append(.init(
                     node: node, title: node.title, subtitle: isRole ? "Unified" : "", isUnified: isRole,
-                    path: isRole ? "Unified ▸ \(node.title)" : node.title,
-                    count: try? model.store.count(scope: scope, counting: .all)))
+                    path: isRole ? "Unified ▸ \(node.title)" : node.title, count: nil, countScope: scope))
             }
         }
         for account in roots.first(where: { $0.key == "header.sources" })?.children ?? [] {
             if !move {
                 choices.append(.init(
                     node: account, title: account.title, subtitle: "", isUnified: false, path: account.title,
-                    count: account.scope.flatMap { try? model.store.count(scope: $0, counting: .all) }))
+                    count: nil, countScope: account.scope))
             }
             var mailboxes: [(path: [String], node: SidebarNode)] = []
             func walk(_ nodes: [SidebarNode], _ path: [String]) {
@@ -2694,8 +2692,10 @@ extension MainWindowController {
                     }
                 })
         } else {
+            let store = model.store
             MailboxPicker.show(
                 over: window, title: "Go to Mailbox", choices: choices, recentsKey: "RecentGoToMailboxes",
+                counter: { scope in try? store.count(scope: scope, counting: .all) },
                 onChoose: { [weak self] choice in _ = self?.sidebar.select(key: choice.node.key) },
                 onCreate: { [weak self] name, parent in
                     // A new submailbox inside the selected one, then shown.

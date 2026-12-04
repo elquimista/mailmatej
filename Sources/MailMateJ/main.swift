@@ -657,6 +657,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 }
+                // MMJ_DEBUG_GOTO_TIMING=<times>: Go to Mailbox (after any MMJ_DEBUG_SEARCH), timed until the
+                // picker is up, with its footer then and once the count has had time; ↓ once each time.
+                if let times = Int(ProcessInfo.processInfo.environment["MMJ_DEBUG_GOTO_TIMING"] ?? ""), let controller = windowController {
+                    for round in 1...times {
+                        let start = Date()
+                        controller.goToMailbox(nil)
+                        let ms = Int(Date().timeIntervalSince(start) * 1000)
+                        NSLog("MMJ goto \(round): picker up in \(ms) ms, footer \(MailboxPicker.debugFooter)")
+                        try? await Task.sleep(for: .milliseconds(400))
+                        NSLog("MMJ goto \(round): footer after 0.4 s \(MailboxPicker.debugFooter)")
+                        MailboxPicker.debugStep(1)
+                        try? await Task.sleep(for: .milliseconds(400))
+                        NSLog("MMJ goto \(round): ↓ footer \(MailboxPicker.debugFooter)")
+                        MailboxPicker.debugClose()
+                        try? await Task.sleep(for: .milliseconds(300))
+                    }
+                }
                 if let steps = ProcessInfo.processInfo.environment["MMJ_DEBUG_RESULT"] {
                     // "thread", "people", "cancel", comma-separated: as the toolbar buttons and Cancel do.
                     NSLog("MMJ result before: \(windowController?.debugListState ?? "-")")
