@@ -25,9 +25,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MailMateJ" "$APP/Contents/MacOS/MailMateJ"
 if [ "$CONFIG" = "release" ]; then
   # Drops the debug map (the paths of the object files in .build; the debug info itself stays there),
-  # 2.4 MB of it; function names stay, so crash reports still name them. The linker's signature goes
-  # first, as stripping breaks it (the app is signed below).
-  codesign --remove-signature "$APP/Contents/MacOS/MailMateJ"
+  # 2.4 MB of it; function names stay, so crash reports still name them. strip keeps the linker's
+  # signature valid (the app is signed below); removing that signature first left some builds in a
+  # layout strip refuses ("link edit information does not fill the __LINKEDIT segment").
   strip -S "$APP/Contents/MacOS/MailMateJ"
 fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
