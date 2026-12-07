@@ -1,6 +1,7 @@
 import AppKit
 import MailStore
 import MailSync
+import OSLog
 import SwiftUI
 
 /// The Correspondence layout: sidebar | (message list over (correspondence | message)).
@@ -185,6 +186,35 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
         window.makeKeyAndOrderFront(nil)
         return viewer
+    }
+
+    /// Tab switches, timed from the click to drawn, at debug level (not kept): seen with
+    /// `log stream --level debug --predicate 'subsystem == "app.mailmatej.MailMateJ" AND category == "tabs"'`.
+    private static let tabLog = Logger(subsystem: "app.mailmatej.MailMateJ", category: "tabs")
+    /// Lists shown while this viewer's tab was hidden, since it was last switched to.
+    private var hiddenListLoads = 0
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard (window?.tabbedWindows?.count ?? 0) > 1 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // From the click on the tab, when that's what made it key.
+        let event = NSApp.currentEvent
+        let clicked = event.map { [.leftMouseDown, .leftMouseUp].contains($0.type) } == true ? event!.timestamp : now
+        let (loads, rows) = (hiddenListLoads, list.ids.count)
+        hiddenListLoads = 0
+        let kind = sidebar.selectedNode.map { "\($0.kind)" } ?? "none"
+        // Drawn: the changes this switch made are committed to the screen; then what was queued meanwhile.
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            let drawn = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.async {
+                let free = ProcessInfo.processInfo.systemUptime
+                let ms = { (t: Double) in Int((t - clicked) * 1000) }
+                Self.tabLog.debug(
+                    "tab switch to \(kind, privacy: .public) list (\(rows) rows, shown \(loads) times while hidden): key after \(ms(now)) ms, drawn after \(ms(drawn)) ms, main thread free after \(ms(free)) ms")
+            }
+        }
+        CATransaction.commit()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -482,6 +512,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             if loadAgain { listLoadAgain = false }
             defer { if loadAgain { reloadList(.dataChanged, coalescing: true) } }
             guard generation == loadGeneration else { return }
+            if window?.isVisible == false { hiddenListLoads += 1 }
             messageCount = messages
             if result != nil {
                 self.scope = scope  // the result's messages, for actions taking rows out
@@ -2027,20 +2058,24 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             let ids = targetIDs()
             let hasTarget = !ids.isEmpty
             let marks = marks(of: ids)
+            // AppKit validates the toolbar after every event (each tab switch too): only what changed is set.
+            let canCompose = model.canCompose
             for button in views {
                 switch button.action {
                 // As in MailMate, a mark button is off when it would change nothing.
                 case #selector(markRead(_:)): button.isEnabled = marks.anyUnread
                 case #selector(markUnread(_:)): button.isEnabled = marks.anySeen
-                case #selector(newMessage(_:)): button.isEnabled = model.canCompose
+                case #selector(newMessage(_:)): button.isEnabled = canCompose
                 // Replying and forwarding act on one message.
                 case #selector(reply(_:)), #selector(replyAll(_:)), #selector(forward(_:)):
-                    button.isEnabled = ids.count == 1 && model.canCompose
+                    button.isEnabled = ids.count == 1 && canCompose
                 case #selector(toggleFlag(_:)):
-                    let flagged = allFlagged(ids)
-                    button.toolTip = flagged ? "Unflag" : "Flag"
-                    button.image = NSImage(systemSymbolName: "flag.fill", accessibilityDescription: button.toolTip)?
-                        .withSymbolConfiguration(.init(pointSize: Self.iconSize, weight: .regular))
+                    // The same flag either way (a new image each time would be drawn again each time).
+                    let label = allFlagged(ids) ? "Unflag" : "Flag"
+                    if button.toolTip != label {
+                        button.toolTip = label
+                        button.setAccessibilityLabel(label)
+                    }
                     button.isEnabled = hasTarget
                 default: button.isEnabled = hasTarget
                 }
@@ -2839,6 +2874,37 @@ extension MainWindowController {
         }
 
         var debugFirstListID: Int64? { list.ids.first }
+        var debugListController: MessageListViewController { list }
+        var debugSidebarController: SidebarViewController { sidebar }
+        var debugCorrespondenceController: MessageListViewController { correspondence }
+
+        /// The keyboard in the message list ("list") or the sidebar ("sidebar").
+        func debugFocus(_ pane: String) {
+            if pane == "sidebar" { sidebar.debugFocus() } else { window?.makeFirstResponder(list.tableView) }
+        }
+
+        /// Takes a pane out of the window (for timing what it costs; not put back): "correspondence",
+        /// "list", "sidebar" or "message".
+        func debugDetach(_ pane: String) {
+            let view: NSView? = switch pane {
+            case "correspondence": correspondence.tableView.enclosingScrollView
+            case "list": list.tableView.enclosingScrollView
+            case "sidebar": sidebar.view
+            case "message": messageView.view
+            default: nil
+            }
+            view?.removeFromSuperview()
+        }
+
+        /// Selects the list's first message that is already read (so showing it changes nothing); its row.
+        @discardableResult
+        func debugSelectReadRow() -> Int? {
+            let seen = Set(((try? model.store.rows(ids: Array(list.ids.prefix(200)))) ?? []).filter(\.isSeen).map(\.id))
+            guard let row = list.ids.firstIndex(where: seen.contains) else { return nil }
+            list.tableView.selectRowIndexes([row], byExtendingSelection: false)
+            list.tableView.scrollRowToVisible(row)
+            return row
+        }
 
         /// Selects the list's rows in `rows` (as far as the list goes); the list's row count.
         @discardableResult

@@ -816,6 +816,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_VIEWERS"] != nil {
                     await debugViewers()  // holds no viewer itself, to see a closed one let go
                 }
+                if let dir = ProcessInfo.processInfo.environment["MMJ_DEBUG_SIDEBAR_PIXELS"] {
+                    await debugSidebarPixels(dir)
+                }
+                if let dir = ProcessInfo.processInfo.environment["MMJ_DEBUG_LIST_PIXELS"] {
+                    await debugListPixels(dir)
+                }
+                if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_SWITCH"] {
+                    await debugTabSwitch(spec)
+                }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_WINDOW_NEXT"] != nil, let controller = windowController {
                     await debugWindowNext(controller)
                 }
@@ -1571,6 +1580,256 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.delegate.map { _ = ($0 as? AppDelegate)?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) }
             try? await Task.sleep(for: .seconds(1))
             log("Dock click")
+        }
+
+        /// "keyA,keyB[,count[,gaps]]": keyA in the first viewer, keyB in a new tab, a read message shown in
+        /// each, then the tabs switched `count` times (default 40) with each of `gaps` (seconds, "/" between,
+        /// default 0.15) between switches, each switch timed until it has drawn and until the main thread
+        /// is free again.
+        private func debugTabSwitch(_ spec: String) async {
+            let parts = spec.split(separator: ",").map(String.init)
+            guard parts.count >= 2, let first = MainWindowController.viewers.first else { return }
+            let count = parts.count > 2 ? Int(parts[2]) ?? 40 : 40
+            let gaps = parts.count > 3 ? parts[3].split(separator: "/").compactMap { Double($0) } : [0.15]
+            first.debugSelectSidebar(key: parts[0])
+            try? await Task.sleep(for: .seconds(1.5))
+            let firstRow = first.debugSelectReadRow()
+            first.debugOpenInViewer(key: parts[1], asTab: true)
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let second = MainWindowController.viewers.last, second !== first,
+                let one = first.window, let two = second.window
+            else { return NSLog("MMJ tabs: no second tab") }
+            let secondRow = second.debugSelectReadRow()
+            try? await Task.sleep(for: .seconds(3))
+            NSLog("MMJ tabs: rows \(String(describing: firstRow)) / \(String(describing: secondRow)), tabs \(one.tabbedWindows?.count ?? 0); switching")
+            // Views (and constraints) AppKit walks when a window's key state changes, by part of the window.
+            func census(_ view: NSView) -> (views: Int, constraints: Int, fields: Int, images: Int) {
+                var total = (1, view.constraints.count, view is NSTextField ? 1 : 0, view is NSImageView ? 1 : 0)
+                for sub in view.subviews {
+                    let c = census(sub)
+                    total = (total.0 + c.views, total.1 + c.constraints, total.2 + c.fields, total.3 + c.images)
+                }
+                return total
+            }
+            if let frame = one.contentView?.superview {
+                let all = census(frame)
+                NSLog("MMJ tabs: window views \(all.views), constraints \(all.constraints), text fields \(all.fields), image views \(all.images)")
+                func parts(_ view: NSView, depth: Int) {
+                    for sub in view.subviews {
+                        let c = census(sub)
+                        guard c.views >= 40 else { continue }
+                        NSLog("MMJ tabs: \(String(repeating: "  ", count: depth))\(Swift.type(of: sub)) \(c.views) views, \(c.constraints) constraints, \(c.fields) fields")
+                        if depth < 7 { parts(sub, depth: depth + 1) }
+                    }
+                }
+                parts(frame, depth: 0)
+            }
+            let loopStart = CACurrentMediaTime()
+            for _ in 0..<20 { one.recalculateKeyViewLoop() }
+            NSLog("MMJ tabs: key view loop %.1f ms", (CACurrentMediaTime() - loopStart) * 1000 / 20)
+            try? await Task.sleep(for: .seconds(1))
+            func summary(_ values: [Double]) -> String {
+                let sorted = values.sorted()
+                return String(format: "median %.1f ms, max %.1f ms, first %.1f ms", sorted[sorted.count / 2], sorted.last ?? 0, values.first ?? 0)
+            }
+            // MMJ_DEBUG_TAB_ACTIVE: in front, each tab made key as a click on it makes it (needs the user's OK).
+            let active = ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_ACTIVE"] != nil
+            if active {
+                NSApp.activate(ignoringOtherApps: true)
+                one.makeKeyAndOrderFront(nil)
+                try? await Task.sleep(for: .seconds(1))
+            }
+            // MMJ_DEBUG_TAB_PANES=a,b,…: after the timing as it is, the same again with each pane taken out in turn.
+            let panes = [""] + (ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_PANES"]?.split(separator: ",").map(String.init) ?? [])
+            for pane in panes {
+            if !pane.isEmpty {
+                first.debugDetach(pane)
+                second.debugDetach(pane)
+                one.displayIfNeeded()
+                two.displayIfNeeded()
+                try? await Task.sleep(for: .seconds(1))
+                if let frame = one.contentView?.superview {
+                    func count(_ v: NSView) -> Int { 1 + v.subviews.map(count).reduce(0, +) }
+                    NSLog("MMJ tabs: without \(pane): window views \(count(frame))")
+                }
+            }
+            for gap in gaps {
+                var swapped: [Double] = [], drawn: [Double] = [], free: [Double] = []
+                var keyed = 0
+                for index in 0..<count {
+                    try? await Task.sleep(for: .seconds(gap))
+                    // MMJ_DEBUG_TAB_CHURN: store changes meanwhile, as a sync makes them (lists reload, hidden ones too).
+                    if ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_CHURN"] != nil {
+                        for _ in 0..<2 {
+                            NotificationCenter.default.post(name: .mailStoreDidChange, object: nil)
+                            try? await Task.sleep(for: .milliseconds(400))
+                        }
+                    }
+                    let target = index.isMultiple(of: 2) ? two : one
+                    let start = CACurrentMediaTime()
+                    if active { target.makeKeyAndOrderFront(nil) } else { target.tabGroup?.selectedWindow = target }
+                    swapped.append((CACurrentMediaTime() - start) * 1000)
+                    target.displayIfNeeded()
+                    drawn.append((CACurrentMediaTime() - start) * 1000)
+                    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+                    free.append((CACurrentMediaTime() - start) * 1000)
+                    if target.isKeyWindow && target.tabGroup?.selectedWindow === target { keyed += 1 }
+                }
+                NSLog("MMJ tabs: \(gap) s apart, switched \(count) times (\(keyed) became the key tab); swapped \(summary(swapped)); drawn \(summary(drawn)); main thread free \(summary(free))")
+                NSLog("MMJ tabs: each free \(free.map { String(format: "%.0f", $0) }.joined(separator: " "))")
+            }
+            }
+            // What AppKit does after every event: the toolbar validated.
+            let validations = 200
+            let started = CACurrentMediaTime()
+            for _ in 0..<validations { one.toolbar?.validateVisibleItems() }
+            NSLog("MMJ tabs: toolbar validation %.2f ms each", (CACurrentMediaTime() - started) * 1000 / Double(validations))
+            NSLog("MMJ tabs: done")
+        }
+
+        /// The message list and Correspondence drawn to `dir`, in dark and light, with the list focused
+        /// (its selection emphasized) and not: Alice's account (local), a thread opened two levels, a
+        /// read message selected (nothing is marked read), one row in a mailbox color. Needs Dev in front.
+        private func debugListPixels(_ dir: String) async {
+            guard let controller = windowController, let window = controller.window else { return }
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            controller.debugSelectSidebar(key: "account.dev-alice")
+            try? await Task.sleep(for: .seconds(2))
+            let list = controller.debugListController, correspondence = controller.debugCorrespondenceController
+            for depth in 0..<2 where list.debugOpenThread(depth: depth) {
+                try? await Task.sleep(for: .seconds(1.5))
+            }
+            let selected = list.debugSelectRead(withReplies: true)
+            try? await Task.sleep(for: .seconds(2.5))
+            let colored = (selected ?? 0) == 2 ? 3 : 2
+            list.debugInjectRowColor(row: colored, .systemGreen)
+            func snap(_ name: String, panes: [(String, NSView?)]) {
+                for (pane, view) in panes {
+                    guard let view, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(pane)-\(name).png"))
+                }
+            }
+            let both: [(String, NSView?)] = [("list", list.debugScrollView), ("corr", correspondence.debugScrollView)]
+            for appearance in ["dark", "light"] {
+                NSApp.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
+                controller.debugFocus("list")
+                list.debugScrollToFirst("top")
+                try? await Task.sleep(for: .seconds(1))
+                list.debugEmphasize()
+                snap("\(appearance)-focused", panes: both)
+                controller.debugFocus("sidebar")
+                try? await Task.sleep(for: .seconds(1))
+                snap("\(appearance)-unfocused", panes: both)
+                for kind in ["unread", "attachment", "answered"] {
+                    let row = list.debugScrollToFirst(kind)
+                    try? await Task.sleep(for: .seconds(0.6))
+                    NSLog("MMJ pixels: \(appearance) \(kind) at row \(String(describing: row))")
+                    snap("\(appearance)-\(kind)", panes: [("list", list.debugScrollView)])
+                    // MMJ_DEBUG_LIST_PIXELS_SCREEN: the window as on screen too, taken by `screencapture -l`
+                    // while this waits (the frame given is the list's, in window points from the top-left).
+                    if ProcessInfo.processInfo.environment["MMJ_DEBUG_LIST_PIXELS_SCREEN"] != nil, kind == "unread",
+                        let scroll = list.debugScrollView, let content = window.contentView
+                    {
+                        let frame = scroll.convert(scroll.bounds, to: nil)
+                        NSLog("MMJ pixels: capture \(window.windowNumber) \(appearance) list \(Int(frame.minX)),\(Int(content.bounds.height - frame.maxY)) \(Int(frame.width))x\(Int(frame.height))")
+                        try? await Task.sleep(for: .seconds(3))
+                    }
+                }
+            }
+            // The columns changed: Subject narrower, Date before it, Source hidden. The rows follow.
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            list.debugScrollToFirst("top")
+            let table = list.tableView
+            table.tableColumn(withIdentifier: .init("subject"))?.width -= 120
+            let (date, subject) = (table.column(withIdentifier: .init("date")), table.column(withIdentifier: .init("subject")))
+            if date >= 0, subject >= 0 { table.moveColumn(date, toColumn: subject) }
+            _ = list.debugHeaderMenu(run: "Source Mailbox")
+            try? await Task.sleep(for: .seconds(1))
+            snap("dark-columns", panes: [("list", list.debugScrollView)])
+            _ = list.debugHeaderMenu(run: "Source Mailbox")
+            let moved = table.column(withIdentifier: .init("date"))
+            if moved >= 0, date >= 0 { table.moveColumn(moved, toColumn: date) }
+            table.tableColumn(withIdentifier: .init("subject"))?.width += 120
+            NSLog("MMJ pixels: columns back: \(list.debugColumns)")
+            NSApp.appearance = nil
+            list.debugScrollToFirst("top")
+            try? await Task.sleep(for: .seconds(0.5))
+            // A plain click on a read row's subject selects it.
+            if let read = (0..<min(12, list.ids.count)).last(where: { $0 != selected }) {
+                list.debugClickCell(row: read, column: "subject")
+            }
+            try? await Task.sleep(for: .seconds(1))
+            // A thread's chevron clicked: opens or folds it; does the selection change?
+            list.debugClickChevron(after: selected ?? -1)
+            try? await Task.sleep(for: .seconds(1.5))
+            NSLog("MMJ pixels: selected row \(String(describing: selected)), colored row \(colored)")
+            for line in list.debugGeometry(rows: 0..<14) + correspondence.debugGeometry(rows: 0..<4) { NSLog("MMJ pixels: \(line)") }
+            NSLog("MMJ pixels: done")
+        }
+
+        /// The sidebar drawn to `dir`: dark and light; its top and its Sources; the sidebar focused (its
+        /// selection emphasized), the list focused, and the app inactive; and a name being renamed. Each
+        /// state is also logged for `screencapture -l` (as on screen), which waits for it.
+        private func debugSidebarPixels(_ dir: String) async {
+            guard let controller = windowController, let window = controller.window else { return }
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let sidebar = controller.debugSidebarController
+            controller.debugSelectSidebar(key: "account.dev-alice")
+            try? await Task.sleep(for: .seconds(3))
+            func snap(_ name: String) async {
+                let view = sidebar.view
+                if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/side-\(name).png"))
+                }
+                let frame = view.convert(view.bounds, to: nil)
+                NSLog("MMJ sidebar pixels: capture \(window.windowNumber) \(name) active \(NSApp.isActive) key \(window.isKeyWindow) frame \(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height))")
+                try? await Task.sleep(for: .seconds(1.5))
+            }
+            for appearance in ["dark", "light"] {
+                NSApp.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
+                for place in ["top", "sources"] {
+                    if place == "top" { sidebar.debugScrollToTop() } else { sidebar.debugScrollToRow(key: "header.sources") }
+                    controller.debugFocus("sidebar")
+                    try? await Task.sleep(for: .seconds(0.8))
+                    sidebar.debugEmphasize()
+                    await snap("\(appearance)-\(place)-focused")
+                    controller.debugFocus("list")
+                    try? await Task.sleep(for: .seconds(0.8))
+                    await snap("\(appearance)-\(place)-list")
+                }
+            }
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            // An account offline: its name red, " (offline)" after it, truncated in the middle if need be.
+            sidebar.debugScrollToRow(key: "header.sources")
+            sidebar.debugShow(key: "account.dev-carol", offline: true)
+            try? await Task.sleep(for: .seconds(0.5))
+            await snap("dark-offline")
+            sidebar.debugShow(key: "account.dev-carol", offline: false)
+            // A busy row: its spinner in place of the badge, gone after.
+            sidebar.debugShow(key: "account.dev-alice", busy: true)
+            NSLog("MMJ sidebar pixels: busy: \(sidebar.debugCellViews(key: "account.dev-alice"))")
+            sidebar.debugShow(key: "account.dev-alice", busy: false)
+            NSLog("MMJ sidebar pixels: not busy: \(sidebar.debugCellViews(key: "account.dev-alice"))")
+            sidebar.debugDragImage(key: "account.dev-alice", to: "\(dir)/drag.png")
+            sidebar.debugScrollToTop()
+            NSLog("MMJ sidebar pixels: rows \(sidebar.debugRowViews)")
+            if sidebar.debugBeginRename(key: "smart.2") {
+                try? await Task.sleep(for: .seconds(0.8))
+                await snap("dark-rename")
+                sidebar.debugFinishRename(nil)
+                try? await Task.sleep(for: .seconds(0.8))
+                await snap("dark-renamed")
+            } else {
+                NSLog("MMJ sidebar pixels: couldn't rename")
+            }
+            NSApp.appearance = nil
+            NSLog("MMJ sidebar pixels: done")
         }
 
         private func debugWindowNext(_ controller: MainWindowController) async {

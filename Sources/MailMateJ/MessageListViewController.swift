@@ -126,6 +126,13 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             guard let self, let row = row(at: index) else { return }
             onToggleFlag?(row.id, !row.isFlagged)
         }
+        (table as? MessageTableView)?.onChevronClick = { [weak self] index, point in
+            self?.chevronClicked(row: index, at: point) ?? false
+        }
+        // The rows draw their cells where the columns are (see `MessageRowView`).
+        for name in [NSTableView.columnDidResizeNotification, NSTableView.columnDidMoveNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(columnsChanged(_:)), name: name, object: table)
+        }
         table.target = self
         table.doubleAction = #selector(rowDoubleClicked(_:))
         table.style = .fullWidth
@@ -400,7 +407,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             }
         }
         // The toggled row's chevron turns.
-        tableView.reloadData(forRowIndexes: [row], columnIndexes: IndexSet(integersIn: 0..<tableView.numberOfColumns))
+        redrawRows([row])
         tableView.selectRowIndexes(IndexSet(selecting.compactMap { newIDs.firstIndex(of: $0) }), byExtendingSelection: false)
         suppressSelection = false
         return true
@@ -502,8 +509,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             changed.append(id)
         }
         guard !changed.isEmpty else { return }
-        tableView.reloadData(
-            forRowIndexes: IndexSet(Self.rows(of: changed, in: ids)), columnIndexes: IndexSet(integersIn: 0..<tableView.numberOfColumns))
+        redrawRows(IndexSet(Self.rows(of: changed, in: ids)))
     }
 
     private func row(at index: Int) -> MessageRow? {
@@ -557,6 +563,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         let after = tableView.tableColumns.filter { !$0.isHidden }
         if before != after { layOut(leaving: before, for: after, total: total) }
         tableView.columnAutoresizingStyle = style
+        if before != after { columnsChanged(nil) }
         let threads = Self.textColumns.first { shown.contains($0) && columns.contains($0) } ?? .subject
         if threads != threadColumn {
             threadColumn = threads
@@ -669,8 +676,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             ids.indices.compactMap { index in
                 guard let row = row(at: index), row.isSeen, let thread = threadRows[row.id], thread.hasReplies, thread.anyUnread
                 else { return nil }
-                let cell = tableView(tableView, viewFor: tableView.tableColumns.first { $0.identifier.rawValue == Column.subject.rawValue }, row: index) as? NSTableCellView
-                let weight = cell?.textField?.font.map { NSFontManager.shared.weight(of: $0) } ?? -1
+                let weight = NSFontManager.shared.weight(of: content(at: index).font)
                 return "\(row.id) depth=\(thread.depth) open=\(!isFolded(thread)) dot=\(showsUnread(row)) weight=\(weight)"
             }
         }
@@ -707,60 +713,94 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         return Date(timeIntervalSince1970: thread.newestAt)
     }
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
-        guard let tableColumn, let column = Column(rawValue: tableColumn.identifier.rawValue),
-            let row = row(at: index)
-        else { return nil }
+    /// No cell views: each row draws its cells (see `MessageRowView`).
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? { nil }
 
+    private static let rowViewID = NSUserInterfaceItemIdentifier("message")
+
+    func tableView(_ tableView: NSTableView, rowViewForRow index: Int) -> NSTableRowView? {
+        let view = tableView.makeView(withIdentifier: Self.rowViewID, owner: nil) as? MessageRowView
+            ?? MessageRowView(identifier: Self.rowViewID)
+        view.table = tableView
+        view.content = content(at: index)
+        return view
+    }
+
+    /// What a row shows, column by column: the text in bold while unread, in its mailbox's color.
+    private func content(at index: Int) -> MessageRowView.Content {
+        guard let row = row(at: index) else { return MessageRowView.Content() }
         let unread = showsUnread(row)
+        var cells: [String: MessageRowView.Cell] = [:]
+        for column in columns { cells[column.rawValue] = cell(column, row, unread: unread) }
+        return MessageRowView.Content(cells: cells, font: Self.font(bold: unread), color: rowColors[row.id])
+    }
+
+    private func cell(_ column: Column, _ row: MessageRow, unread: Bool) -> MessageRowView.Cell {
         switch column {
         case .unread:
             // Read and replied shows the arrow.
-            if unread { return iconCell(tableView, column, image: Self.unreadDot, tint: .controlAccentColor) }
-            return iconCell(tableView, column, image: row.isAnswered ? Self.repliedArrow : nil, tint: .labelColor)
+            if unread { return .icon(Self.unreadDot, tint: .controlAccentColor) }
+            return .icon(row.isAnswered ? Self.repliedArrow : nil, tint: .labelColor)
         case .flag:
             // Red on a selected row too, as MailMate's (see `rowFlag`).
-            if row.isFlagged { return iconCell(tableView, column, image: Self.rowFlag, tint: .systemRed) }
+            if row.isFlagged { return .icon(Self.rowFlag, tint: .systemRed) }
             // A folded thread with a flagged reply: MailMate's hollow flag, in the text's color.
-            return iconCell(tableView, column, image: showsFlaggedReply(row) ? Self.replyFlag : nil, tint: .labelColor)
+            return .icon(showsFlaggedReply(row) ? Self.replyFlag : nil, tint: .labelColor)
         case .attachment:
-            return iconCell(tableView, column, image: row.hasAttachment ? Self.rowPaperclip : nil, tint: .labelColor)
-        default:
-            let cell = textColumnCell(tableView, column, row, bold: unread)
-            (cell as? ColoredCell)?.rowColor = rowColors[row.id]
-            return cell
-        }
-    }
-
-    private func textColumnCell(_ tableView: NSTableView, _ column: Column, _ row: MessageRow, bold unread: Bool) -> NSView {
-        switch column {
+            return .icon(row.hasAttachment ? Self.rowPaperclip : nil, tint: .labelColor)
         case threadColumn where showsThreads:
             let text = switch column {
             case .from: row.fromDisplay
             case .to: row.toDisplay
             default: row.subject.isEmpty ? "(no subject)" : row.subject
             }
-            return threadCell(tableView, row, text: text, thread: threadRows[row.id], bold: unread)
+            let thread = threadRows[row.id]
+            var chevron: NSImage?
+            if let thread, thread.hasReplies { chevron = isFolded(thread) ? Self.chevronRight : Self.chevronDown }
+            return .thread(text, depth: thread?.depth ?? 0, chevron: chevron)
         case .date:
             let date = shownDate(row)
-            if relativeDates { return textCell(tableView, column, Formatters.relative(date), bold: unread) }
-            return dateCell(tableView, date, bold: unread)
+            if relativeDates { return .text(Formatters.relative(date)) }
+            return .date(day: Formatters.listDay(date), time: Formatters.listTime(date))
         case .source:
-            return textCell(tableView, column, "\(row.mailboxName) – \(row.accountName)", bold: unread)
+            return .text("\(row.mailboxName) – \(row.accountName)")
         case .subject:
-            return textCell(tableView, column, row.subject.isEmpty ? "(no subject)" : row.subject, bold: unread)
+            return .text(row.subject.isEmpty ? "(no subject)" : row.subject)
         case .to:
-            return textCell(tableView, column, row.toDisplay, bold: unread)
-        default:
-            return textCell(tableView, column, row.fromDisplay, bold: unread)
+            return .text(row.toDisplay)
+        case .from:
+            return .text(row.fromDisplay)
         }
     }
 
+    /// Draws these rows again from their messages; rows not on screen are drawn when they come into view.
+    private func redrawRows(_ indexes: IndexSet) {
+        for index in indexes where index < ids.count {
+            (tableView.rowView(atRow: index, makeIfNecessary: false) as? MessageRowView)?.content = content(at: index)
+        }
+    }
+
+    /// The columns moved, changed width, or came or went: the rows draw their cells in their new places.
+    @objc private func columnsChanged(_ notification: Notification?) {
+        tableView.enumerateAvailableRowViews { view, _ in (view as? MessageRowView)?.redraw() }
+    }
+
+    /// A click on a thread's chevron opens or folds it, and leaves the selection as it is (as the
+    /// chevron's button did). Whether the click was on one.
+    private func chevronClicked(row index: Int, at point: NSPoint) -> Bool {
+        guard showsThreads, index < ids.count, let thread = threadRows[ids[index]], thread.hasReplies,
+            let column = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == threadColumn.rawValue && !$0.isHidden })
+        else { return false }
+        let chevron = MessageRowDrawing.chevronFrame(in: tableView.frameOfCell(atColumn: column, row: index), depth: thread.depth)
+        guard chevron.contains(point) else { return false }
+        onToggleThread?(thread, !isFolded(thread))
+        return true
+    }
+
     private func refreshVisibleDates() {
-        let column = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier(Column.date.rawValue))
         let rows = tableView.rows(in: tableView.visibleRect)
-        guard column >= 0, rows.length > 0 else { return }
-        tableView.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<NSMaxRange(rows)), columnIndexes: [column])
+        guard rows.length > 0 else { return }
+        redrawRows(IndexSet(integersIn: rows.location..<NSMaxRange(rows)))
     }
 
     /// Foundation posts NSCalendarDayChanged on a background queue, so this must be nonisolated:
@@ -772,9 +812,9 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     }
 
     private func redrawDates() {
-        let column = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier(Column.date.rawValue))
-        guard column >= 0, tableView.numberOfRows > 0 else { return }
-        tableView.reloadData(forRowIndexes: IndexSet(integersIn: 0..<tableView.numberOfRows), columnIndexes: [column])
+        var shown = IndexSet()
+        tableView.enumerateAvailableRowViews { _, index in shown.insert(index) }
+        redrawRows(shown)
     }
 
     /// A click changes the selection on mouse-down but reports it only on mouse-up; reporting it while
@@ -851,21 +891,111 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         /// A thread row's cell `depth` levels down in a column `width` wide, its chevron showing, drawn in
         /// a strip 120 pt wider (to show anything spilling past the column) to `path`; its parts' frames logged.
         func debugRenderThreadCell(depth: Int, width: CGFloat, to path: String) {
-            let strip = NSView(frame: NSRect(x: 0, y: 0, width: width + 120, height: 17))
+            let strip = DebugDrawingView(frame: NSRect(x: 0, y: 0, width: width + 120, height: 17))
             strip.appearance = tableView.effectiveAppearance
-            let cell = ThreadFromCell(identifier: .init("thread"))
-            cell.frame = NSRect(x: 0, y: 0, width: width, height: 17)
-            strip.addSubview(cell)
-            cell.textField?.font = Self.font(bold: false)
-            cell.textField?.stringValue = "RE: Thank you for applying via LinkedIn"
-            cell.depth = depth
-            cell.chevron.isHidden = false
-            cell.chevron.image = Self.chevronDown
-            strip.layoutSubtreeIfNeeded()
+            let cell = NSRect(x: 0, y: 0, width: width, height: 17)
+            let style = MessageRowDrawing.Style(font: Self.font(bold: false), color: .labelColor, emphasized: false)
+            strip.drawing = { view in
+                MessageRowDrawing.draw(
+                    .thread("RE: Thank you for applying via LinkedIn", depth: depth, chevron: Self.chevronDown), in: cell, style: style,
+                    view: view)
+            }
             guard let rep = strip.bitmapImageRepForCachingDisplay(in: strip.bounds) else { return }
             strip.cacheDisplay(in: strip.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
-            NSLog("MMJ thread cell depth \(depth) width \(width): text \(NSStringFromRect(cell.textField?.frame ?? .zero)), chevron \(NSStringFromRect(cell.chevron.frame))")
+            let indent = CGFloat(MessageRowDrawing.threadLevels(depth: depth, width: width)) * 8
+            NSLog("MMJ thread cell depth \(depth) width \(width): text from \(13 + indent) (\(width - 13 - indent) wide), chevron \(NSStringFromRect(MessageRowDrawing.chevronFrame(in: cell, depth: depth)))")
+        }
+
+        /// Opens the first folded row with replies at `depth` (a thread's first row at 0); whether there was one.
+        func debugOpenThread(depth: Int) -> Bool {
+            guard let index = ids.indices.first(where: { index in
+                threadRows[ids[index]].map { $0.depth == depth && $0.hasReplies && isFolded($0) } ?? false
+            }), let thread = threadRows[ids[index]]
+            else { return false }
+            tableView.scrollRowToVisible(index)
+            onToggleThread?(thread, false)
+            return true
+        }
+
+        /// Gives a row the text color a mailbox's Use Color in Message List would.
+        func debugInjectRowColor(row: Int, _ color: NSColor) {
+            guard row < ids.count else { return }
+            rowColors[ids[row]] = color
+            redrawRows([row])
+        }
+
+        var debugScrollView: NSScrollView? { tableView.enclosingScrollView }
+
+        /// The selection drawn as in a focused list in the key window (as the table sets it then).
+        func debugEmphasize() {
+            tableView.enumerateAvailableRowViews { rowView, _ in rowView.isEmphasized = true }
+            tableView.displayIfNeeded()
+        }
+
+        /// Puts the first row that's unread ("unread"), has attachments ("attachment") or was replied to
+        /// ("answered") at the top of the list; its row. "top": the list's first row.
+        @discardableResult
+        func debugScrollToFirst(_ kind: String) -> Int? {
+            let index = kind == "top" ? 0 : ids.indices.first { index in
+                guard let row = row(at: index) else { return false }
+                switch kind {
+                case "unread": return !row.isSeen
+                case "attachment": return row.hasAttachment
+                default: return row.isAnswered && row.isSeen
+                }
+            }
+            guard let index, let scroll = tableView.enclosingScrollView else { return nil }
+            let clip = scroll.contentView
+            clip.scroll(to: NSPoint(x: 0, y: tableView.rect(ofRow: index).minY - clip.contentInsets.top))
+            scroll.reflectScrolledClipView(clip)
+            tableView.layoutSubtreeIfNeeded()
+            return index
+        }
+
+        /// Selects the first read row (with replies, if `withReplies`); its row.
+        func debugSelectRead(withReplies: Bool) -> Int? {
+            guard let index = ids.indices.first(where: { index in
+                guard let row = row(at: index), row.isSeen else { return false }
+                return !withReplies || threadRows[row.id]?.hasReplies == true
+            }) else { return nil }
+            tableView.selectRowIndexes([index], byExtendingSelection: false)
+            return index
+        }
+
+        /// Where each row's parts are: its views, and the cells it draws.
+        func debugGeometry(rows: Range<Int>) -> [String] {
+            rows.compactMap { index in
+                guard index < ids.count, let rowView = tableView.rowView(atRow: index, makeIfNecessary: false) else { return nil }
+                let views = rowView.subviews.map { "\(Swift.type(of: $0)) \(NSStringFromRect($0.frame))" }
+                let cells = tableView.tableColumns.enumerated().filter { !$0.element.isHidden }.map { index, column in
+                    "\(column.identifier.rawValue) \(NSStringFromRect(tableView.frameOfCell(atColumn: index, row: 0)))"
+                }
+                return "row \(index): views \(views) cells \(cells)"
+            }
+        }
+
+        /// A plain click in the middle of a row's cell in `column`: logs what was hit and the selection.
+        func debugClickCell(row index: Int, column identifier: String) {
+            guard let window = tableView.window, index < ids.count,
+                let column = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == identifier })
+            else { return NSLog("MMJ cell click: no row \(index) or column \(identifier)") }
+            tableView.scrollRowToVisible(index)
+            window.layoutIfNeeded()
+            let cell = tableView.frameOfCell(atColumn: column, row: index)
+            let point = tableView.convert(NSPoint(x: cell.midX, y: cell.midY), to: nil)
+            func event(_ type: NSEvent.EventType) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1)
+            }
+            guard let down = event(.leftMouseDown), let up = event(.leftMouseUp),
+                let hit = window.contentView?.superview?.hitTest(point)
+            else { return NSLog("MMJ cell click: no event") }
+            let selection = selectedIDs
+            NSApp.postEvent(up, atStart: false)
+            window.sendEvent(down)  // as a click arrives
+            NSLog("MMJ cell click row \(index) \(identifier) on \(Swift.type(of: hit)) (active \(NSApp.isActive), key \(window.isKeyWindow)): selection \(selection) → \(selectedIDs) (row \(ids[index]))")
         }
 
         /// Scrolls so `row` shows only its top half at the bottom edge.
@@ -907,16 +1037,45 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             NSLog("MMJ flag click row \(row) (message \(id)) on \(type(of: hit)): \(before) → shown \(shown()), stored \(stored()); selection \(selection) → \(selectedIDs)")
         }
 
+        /// A click on the chevron of the first row with replies after `after`, as debugClickFlag clicks:
+        /// logs what was hit, the selection and the row's fold before and after.
+        func debugClickChevron(after: Int = -1) {
+            guard let window = tableView.window,
+                let index = ids.indices.first(where: { $0 > after && threadRows[ids[$0]]?.hasReplies == true }),
+                let thread = threadRows[ids[index]],
+                let column = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == threadColumn.rawValue })
+            else { return NSLog("MMJ chevron click: no thread row") }
+            tableView.scrollRowToVisible(index)
+            window.layoutIfNeeded()
+            let cell = tableView.frameOfCell(atColumn: column, row: index)
+            let levels = min(thread.depth, max(0, Int((cell.width * 2 / 3 - 15) / 8)))
+            let point = tableView.convert(NSPoint(x: cell.minX - 3 + CGFloat(levels) * 8 + 7, y: cell.midY), to: nil)
+            func event(_ type: NSEvent.EventType) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1)
+            }
+            guard let down = event(.leftMouseDown), let up = event(.leftMouseUp),
+                let hit = window.contentView?.superview?.hitTest(point)
+            else { return NSLog("MMJ chevron click: no event") }
+            let (selection, folded) = (selectedIDs, isFolded(thread))
+            NSApp.postEvent(up, atStart: false)
+            hit.mouseDown(with: down)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+                let now = threadRows[thread.id].map(isFolded)
+                NSLog("MMJ chevron click row \(index) on \(Swift.type(of: hit)): folded \(folded) → \(now.map(String.init) ?? "-"); selection \(selection) → \(selectedIDs)")
+            }
+        }
+
         /// The context menu of a row as a right-click builds it; runs the item titled `run`, if any.
         /// The flag and the unread dot as drawn on a selected row of the focused list (emphasized): each
         /// cell rendered on the selection color, with its icon's commonest colors (the pixels, not the tint).
         var debugSelectedTints: String {
             func drawn(_ column: Column, _ image: NSImage?, _ color: NSColor, selected: Bool = true) -> String {
-                guard let cell = iconCell(tableView, column, image: image, tint: color) as? IconCellView else { return "-" }
-                cell.frame = NSRect(x: 0, y: 0, width: 16, height: 17)
+                let cell = DebugDrawingView(frame: NSRect(x: 0, y: 0, width: 16, height: 17))
                 cell.appearance = tableView.effectiveAppearance
-                cell.backgroundStyle = selected ? .emphasized : .normal
-                cell.layoutSubtreeIfNeeded()
+                let style = MessageRowDrawing.Style(font: Self.font(bold: false), color: .labelColor, emphasized: selected)
+                cell.drawing = { view in MessageRowDrawing.draw(.icon(image, tint: color), in: view.bounds, style: style, view: view) }
                 guard let rep = cell.bitmapImageRepForCachingDisplay(in: cell.bounds) else { return "-" }
                 cell.cacheDisplay(in: cell.bounds, to: rep)
                 var counts: [String: Int] = [:]
@@ -956,48 +1115,11 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
     // MARK: Cells
 
-    private func textCell(
-        _ tableView: NSTableView, _ column: Column, _ text: String, bold: Bool
-    ) -> NSView {
-        let id = NSUserInterfaceItemIdentifier("text")
-        let cell = tableView.makeView(withIdentifier: id, owner: nil) as? ColoredCell ?? {
-            let cell = ColoredCell()
-            cell.identifier = id
-            let field = NSTextField(labelWithString: "")
-            field.lineBreakMode = .byTruncatingTail
-            field.cell?.truncatesLastVisibleLine = true
-            field.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(field)
-            cell.textField = field
-            NSLayoutConstraint.activate([
-                field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-                field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
-                field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            ])
-            return cell
-        }()
-        cell.textField?.font = Self.font(bold: bold)
-        cell.textField?.stringValue = text
-        return cell
-    }
-
     /// Unread in Bold, read in Regular, with proportional digits, as MailMate draws its lists
     /// (fitted by ink width at 1x: "Today" 36 vs 39 px, "12:33 PM" 54 px).
-    private static func font(bold: Bool) -> NSFont {
-        NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: bold ? .bold : .regular)
-    }
-
-    /// Date on the left, time right-aligned, as MailMate shows "12/31/89    6:59 PM".
-    private func dateCell(_ tableView: NSTableView, _ date: Date, bold: Bool) -> NSView {
-        let id = NSUserInterfaceItemIdentifier("date")
-        let cell = tableView.makeView(withIdentifier: id, owner: nil) as? DateCell ?? DateCell(identifier: id)
-        let font = Self.font(bold: bold)
-        cell.dateField.font = font
-        cell.timeField.font = font
-        cell.dateField.stringValue = Formatters.listDay(date)
-        cell.timeField.stringValue = Formatters.listTime(date)
-        return cell
-    }
+    private static func font(bold: Bool) -> NSFont { bold ? boldFont : regularFont }
+    private static let regularFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    private static let boldFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
 
     /// A header symbol in the header text's color, as MailMate draws them. Measured at 1x: dot 9 px,
     /// flag 10 × 11 px, paperclip 11 × 12 px.
@@ -1107,27 +1229,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
     /// MailMate's From cell in a threaded list (measured at 1x): text 20 px past the column's left edge,
     /// 8 px further per level of replies, and an 8 × 5 px chevron 16 px before the text on every message
-    /// with replies.
-    private func threadCell(
-        _ tableView: NSTableView, _ row: MessageRow, text: String, thread: MailStore.ThreadedRow?, bold: Bool
-    ) -> NSView {
-        let id = NSUserInterfaceItemIdentifier("thread")
-        let cell = tableView.makeView(withIdentifier: id, owner: nil) as? ThreadFromCell ?? ThreadFromCell(identifier: id)
-        cell.textField?.font = Self.font(bold: bold)
-        cell.textField?.stringValue = text
-        cell.depth = thread?.depth ?? 0
-        if let thread, thread.hasReplies {
-            let collapsed = isFolded(thread)
-            cell.chevron.isHidden = false
-            cell.chevron.image = collapsed ? Self.chevronRight : Self.chevronDown
-            cell.onToggle = { [weak self] in self?.onToggleThread?(thread, !collapsed) }
-        } else {
-            cell.chevron.isHidden = true
-            cell.onToggle = nil
-        }
-        return cell
-    }
-
+    /// with replies (drawn by `MessageRowDrawing`).
     private static let chevronDown = cellSymbol("chevron.down", pointSize: 9, weight: .semibold, top: 7, width: 14)
     private static let chevronRight = cellSymbol("chevron.right", pointSize: 9, weight: .semibold, top: 5, width: 14)
 
@@ -1196,25 +1298,6 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         return image
     }()
 
-    private func iconCell(_ tableView: NSTableView, _ column: Column, image: NSImage?, tint: NSColor) -> NSView {
-        let id = NSUserInterfaceItemIdentifier("icon")
-        let cell = tableView.makeView(withIdentifier: id, owner: nil) as? IconCellView ?? {
-            let cell = IconCellView()
-            cell.identifier = id
-            let image = NSImageView()
-            image.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(image)
-            cell.imageView = image
-            NSLayoutConstraint.activate([
-                image.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
-                image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            ])
-            return cell
-        }()
-        cell.imageView?.image = image
-        cell.tint = tint
-        return cell
-    }
 }
 
 /// Header cell for the narrow icon columns: the symbol gets the whole cell, not the inset title area
@@ -1230,22 +1313,6 @@ final class IconHeaderCell: NSTableHeaderCell {
             options: .alignAllEdgesNearest
         ).origin
         attributedStringValue.draw(at: origin)
-    }
-}
-
-/// An icon that turns white on a selected row while the list is focused, as MailMate's unread dot does
-/// (an image drawn in its own color, as the red flag is, stays as it is).
-final class IconCellView: NSTableCellView {
-    var tint: NSColor = .controlAccentColor {
-        didSet { updateTint() }
-    }
-
-    override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { updateTint() }
-    }
-
-    private func updateTint() {
-        imageView?.contentTintColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : tint
     }
 }
 
@@ -1296,48 +1363,6 @@ enum Formatters {
     static func fullDate(_ date: Date) -> String { full.string(from: date) }
 }
 
-/// Two labels in one cell: the date at the leading edge, the time at the trailing edge.
-/// A list cell whose text takes the row's mailbox color (Use Color in Message List), white when selected.
-class ColoredCell: NSTableCellView {
-    var rowColor: NSColor? { didSet { applyColor() } }
-    var coloredFields: [NSTextField] { textField.map { [$0] } ?? [] }
-
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { applyColor() } }
-
-    func applyColor() {
-        let color = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : rowColor ?? .labelColor
-        for field in coloredFields { field.textColor = color }
-    }
-}
-
-final class DateCell: ColoredCell {
-    let dateField = NSTextField(labelWithString: "")
-    let timeField = NSTextField(labelWithString: "")
-
-    init(identifier: NSUserInterfaceItemIdentifier) {
-        super.init(frame: .zero)
-        self.identifier = identifier
-        timeField.alignment = .right
-        for field in [dateField, timeField] {
-            field.translatesAutoresizingMaskIntoConstraints = false
-            field.lineBreakMode = .byClipping
-            addSubview(field)
-        }
-        textField = dateField
-        NSLayoutConstraint.activate([
-            dateField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            dateField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            timeField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            timeField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            timeField.leadingAnchor.constraint(greaterThanOrEqualTo: dateField.trailingAnchor, constant: 6),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var coloredFields: [NSTextField] { [dateField, timeField] }
-}
-
 extension MessageListViewController {
     @objc fileprivate func rowDoubleClicked(_ sender: Any?) {
         let row = tableView.clickedRow
@@ -1346,15 +1371,19 @@ extension MessageListViewController {
     }
 }
 
-/// The message table, passing ← and → to the list for collapsing and expanding threads, and a click on
-/// a row's flag cell, which flags or unflags that message, as in MailMate.
+/// The message table, passing ← and → to the list for collapsing and expanding threads, a click on a
+/// row's flag cell, which flags or unflags that message, as in MailMate, and one on a thread's chevron.
 final class MessageTableView: NSTableView {
     var onArrow: (Bool) -> Bool = { _ in false }
     var onFlagClick: (Int) -> Void = { _ in }
+    /// A click on a row at a point: whether it was on the row's chevron (which opened or folded its thread).
+    var onChevronClick: (Int, NSPoint) -> Bool = { _, _ in false }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let row = row(at: point), column = column(at: point)
+        // A thread's chevron only opens or folds it, as its button did: the selection stays.
+        if row >= 0, onChevronClick(row, point) { return }
         // A plain click on a flag cell flags or unflags its message, then selects the row as any click
         // does; with ⌘ or ⇧ it only changes the selection.
         if row >= 0, column >= 0, tableColumns[column].identifier.rawValue == MessageListViewController.Column.flag.rawValue,
@@ -1371,68 +1400,6 @@ final class MessageTableView: NSTableView {
         case .rightArrow? where onArrow(true): return
         default: super.keyDown(with: event)
         }
-    }
-}
-
-/// From cell of a threaded list: a chevron on a thread's first row and the sender, indented for replies.
-final class ThreadFromCell: ColoredCell {
-    let chevron = NSButton()
-    var onToggle: (() -> Void)?
-    private var leading: NSLayoutConstraint!
-    private var chevronLeading: NSLayoutConstraint!
-
-    var depth = 0 {
-        didSet { indent() }
-    }
-
-    /// 8 px a level, until the text would start past two thirds of the column: deeper replies line up
-    /// there, so their subject and chevron still show (a long back-and-forth ran past the column, its
-    /// chevron over the next one).
-    private func indent() {
-        let levels = min(depth, max(0, Int((bounds.width * 2 / 3 - 15) / 8)))
-        leading.constant = 15 + CGFloat(levels) * 8
-        chevronLeading.constant = -3 + CGFloat(levels) * 8
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        indent()
-    }
-
-    init(identifier: NSUserInterfaceItemIdentifier) {
-        super.init(frame: .zero)
-        self.identifier = identifier
-        let field = NSTextField(labelWithString: "")
-        field.lineBreakMode = .byTruncatingTail
-        field.translatesAutoresizingMaskIntoConstraints = false
-        chevron.isBordered = false
-        chevron.imagePosition = .imageOnly
-        chevron.contentTintColor = .secondaryLabelColor
-        chevron.target = self
-        chevron.action = #selector(toggle(_:))
-        chevron.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(field)
-        addSubview(chevron)
-        textField = field
-        leading = field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15)
-        chevronLeading = chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: -3)
-        NSLayoutConstraint.activate([
-            leading,
-            chevronLeading,
-            field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            field.centerYAnchor.constraint(equalTo: centerYAnchor),
-            chevron.topAnchor.constraint(equalTo: topAnchor),
-            chevron.widthAnchor.constraint(equalToConstant: 14),
-            chevron.heightAnchor.constraint(equalToConstant: 17),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    @objc private func toggle(_ sender: Any?) { onToggle?() }
-
-    override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { chevron.contentTintColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor }
     }
 }
 
@@ -1608,3 +1575,12 @@ final class OutlineButton: NSView {
         }
     }
 }
+
+#if DEBUG
+    /// A view drawing what a closure draws (row parts drawn alone, for checks).
+    final class DebugDrawingView: NSView {
+        var drawing: (NSView) -> Void = { _ in }
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) { drawing(self) }
+    }
+#endif

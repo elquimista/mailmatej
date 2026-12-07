@@ -139,11 +139,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.restyleVisibleRows() }
         }
-        // The window's focus changing redraws the names (see SidebarCell.titleColor); whatever has the keyboard
-        // (the sidebar's rows only hear of it when they had it), they're set again then too.
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged(_:)), name: name, object: nil)
-        }
+        // The names stay solid whatever the window's focus: they're drawn in a color of their own, not
+        // blended with the sidebar (see SidebarCellText), so nothing is set again when it changes.
         NotificationCenter.default.addObserver(forName: Self.expansionDidChange, object: nil, queue: nil) { [weak self] note in
             guard let key = note.userInfo?["key"] as? String, let expanded = note.userInfo?["expanded"] as? Bool else { return }
             let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
@@ -167,21 +164,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             expandRemembered(node.children)
         } else if !(selectedNode.map { ancestors(of: $0).contains { $0 === node } } ?? false) {
             outline.collapseItem(node)
-        }
-    }
-
-    @objc private func windowFocusChanged(_ note: Notification) {
-        guard isViewLoaded, note.object as? NSWindow === view.window else { return }
-        restyleVisibleTitles()
-        DispatchQueue.main.async { [weak self] in self?.restyleVisibleTitles() }  // and once AppKit has redrawn
-    }
-
-    /// Sets the visible rows' names again (see SidebarCell.restyleTitle).
-    private func restyleVisibleTitles() {
-        guard isViewLoaded else { return }
-        let rows = outline.rows(in: outline.visibleRect)
-        for row in rows.location..<(rows.location + rows.length) {
-            (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell)?.restyleTitle()
         }
     }
 
@@ -794,24 +776,85 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             if let added { model.deleteSmartMailbox(id: added) }
         }
 
-        /// The first visible rows' title colors, as set and as resolved, with each cell's background style.
+        /// The first visible rows' title colors, as drawn and as resolved, with each cell's background style.
         var debugTitleColors: String {
             let rows = outline.rows(in: outline.visibleRect)
             return (rows.location..<(rows.location + min(rows.length, 8))).compactMap { row -> String? in
-                guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell,
-                    let field = cell.textField, let color = field.textColor
-                else { return nil }
-                var drawn = ""
-                field.effectiveAppearance.performAsCurrentDrawingAppearance {
-                    let c = color.usingColorSpace(.sRGB)
-                    drawn = c.map { String(format: "%.0f,%.0f,%.0f", $0.redComponent * 255, $0.greenComponent * 255, $0.blueComponent * 255) } ?? "?"
-                }
-                return "\(field.stringValue): \(color.colorNameComponent) \(drawn) bg \(cell.backgroundStyle.rawValue)"
+                (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell)?.debugTitle
             }.joined(separator: "; ")
         }
 
         func debugRefreshStatuses() { refreshStatuses() }
         func debugScrollToTop() { outline.scrollRowToVisible(0) }
+
+        /// Shows `key`'s row offline (or busy) or not, as the model would, without changing it.
+        func debugShow(key: String, offline: Bool? = nil, busy: Bool? = nil) {
+            guard let node = find(key, in: roots), case let row = outline.row(forItem: node), row >= 0 else { return }
+            if let offline {
+                node.isOffline = offline
+                node.offlineReason = offline ? "Taken offline (debug)" : nil
+            }
+            if let busy { node.isBusy = busy }
+            (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell)?.configure(node, plain: !showsStatus)
+        }
+
+        /// The row's views, for the spinner coming and going.
+        func debugCellViews(key: String) -> String {
+            guard let node = find(key, in: roots), case let row = outline.row(forItem: node), row >= 0,
+                let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false)
+            else { return "-" }
+            return cell.subviews.map { "\(Swift.type(of: $0))\($0.isHidden ? " hidden" : "")" }.joined(separator: ", ")
+        }
+
+        /// A dragged row's image as AppKit makes it from the cell's parts, written to `path`.
+        func debugDragImage(key: String, to path: String) {
+            guard let node = find(key, in: roots), case let row = outline.row(forItem: node), row >= 0,
+                let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView
+            else { return }
+            let components = cell.draggingImageComponents
+            let image = NSImage(size: cell.bounds.size, flipped: cell.isFlipped) { _ in
+                for component in components { (component.contents as? NSImage)?.draw(in: component.frame) }
+                return true
+            }
+            guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return }
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            NSLog("MMJ sidebar pixels: drag image parts \(components.map { "\($0.key.rawValue) \(NSStringFromRect($0.frame))" })")
+        }
+
+        /// Puts the row `key` at the top of the sidebar (its section header, for a "header." key).
+        func debugScrollToRow(key: String) {
+            guard let node = find(key, in: roots), case let row = outline.row(forItem: node), row >= 0,
+                let scroll = outline.enclosingScrollView
+            else { return }
+            let clip = scroll.contentView
+            clip.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: row).minY - clip.contentInsets.top))
+            scroll.reflectScrolledClipView(clip)
+            outline.layoutSubtreeIfNeeded()
+        }
+
+        /// The selection drawn as in a focused sidebar in the key window.
+        func debugEmphasize() {
+            outline.enumerateAvailableRowViews { rowView, _ in rowView.isEmphasized = true }
+            outline.displayIfNeeded()
+        }
+
+        /// Starts renaming `key` in its row, as Rename does; whether it could.
+        func debugBeginRename(key: String) -> Bool { beginRename(key: key, thenEdit: false) }
+
+        /// The sidebar's rows, how many views they take, and the visible cells' frames and subviews.
+        var debugRowViews: String {
+            var views = 0
+            outline.enumerateAvailableRowViews { rowView, _ in
+                func count(_ v: NSView) -> Int { 1 + v.subviews.map(count).reduce(0, +) }
+                views += count(rowView)
+            }
+            let rows = outline.rows(in: outline.visibleRect)
+            let cells = (rows.location..<(rows.location + min(rows.length, 3))).compactMap { row -> String? in
+                guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) else { return nil }
+                return "\(Swift.type(of: cell)) \(NSStringFromRect(cell.frame)): " + cell.subviews.map { "\(Swift.type(of: $0)) \(NSStringFromRect($0.frame))\($0.isHidden ? " hidden" : "")" }.joined(separator: ", ")
+            }
+            return "\(views) views in \(outline.numberOfRows) rows; " + cells.joined(separator: " | ")
+        }
 
         /// Scrolls the rows by `points`, as the wheel would; logs the top row in view.
         func debugScroll(by points: CGFloat) {
@@ -2352,9 +2395,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private func beginRename(key: String, thenEdit: Bool) -> Bool {
         guard let node = find(key, in: roots) else { return false }
         let row = outline.row(forItem: node)
-        guard row >= 0, let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarCell,
-            let field = cell.textField
-        else { return false }
+        guard row >= 0, let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarCell else { return false }
+        let field = cell.beginEditing()
         renaming = (key, thenEdit)
         field.stringValue = node.title  // without " (offline)"
         field.textColor = .textColor
@@ -2383,7 +2425,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             }
         }
         field.isEditable = false
-        guard let node = find(renaming.key, in: roots) else { return }
+        let cell = field.superview as? SidebarCell
+        guard let node = find(renaming.key, in: roots) else { return cell?.endEditing() ?? () }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let movement = (obj.userInfo?["NSTextMovement"] as? Int).flatMap(NSTextMovement.init(rawValue:))
         if renaming.key == unnamed, case .mailbox(let id)? = node.scope {
@@ -2404,7 +2447,9 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             }
             onRename?(node)
         }
-        (field.superview as? SidebarCell)?.configure(node, plain: !showsStatus)  // the name as shown, " (offline)" and all
+        // The field goes; the name is drawn as shown, " (offline)" and all.
+        cell?.endEditing()
+        cell?.configure(node, plain: !showsStatus)
         // Return (or Escape) hands the keyboard back to the sidebar; Return after New Smart Mailbox goes on
         // to its editor. Ending the edit by clicking elsewhere stays where the click was.
         if movement == .return || movement == .cancel {
@@ -2486,105 +2531,66 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
 /// Icon, title, and an unread-count capsule.
 final class SidebarCell: NSTableCellView {
-    private let badge = BadgeView()
-    /// The title after the icon, or in its place on a row without one (a generated submailbox's): MailMate
-    /// puts that title 11 pt right of its parent's icon, where the child's icon would be (measured at 1x).
-    private var titleAfterIcon: NSLayoutConstraint!
-    private var titleInIconsPlace: NSLayoutConstraint!
-    /// Shown instead of the badge while the account syncs or downloads, as in MailMate.
-    private let spinner: NSProgressIndicator = {
-        let p = NSProgressIndicator()
-        p.style = .spinning
-        p.controlSize = .small
-        p.isDisplayedWhenStopped = false
-        return p
-    }()
+    /// The name and the unread count, drawn: a label and a badge view each row had AppKit restyle every
+    /// name whenever a window's focus changed (each tab switch, in both windows), and the names were set
+    /// again then besides, to keep them solid.
+    private let text = SidebarCellText()
+    /// Shown instead of the badge while the account syncs or downloads, as in MailMate (made when needed).
+    private var spinner: NSProgressIndicator?
+    /// While renaming: the field's place, as the name's label had it.
+    private var editLeading: NSLayoutConstraint?
+    private var editTrailing: NSLayoutConstraint?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
+        text.frame = bounds
+        text.autoresizingMask = [.width, .height]
+        addSubview(text)
         // At the symbol's own size, centred on an 18 pt column, as MailMate draws them: shrunk to fit the
         // column, the wider ones (person.2 is 22 pt with its margins, folder and tray 19) came out up to a
         // fifth smaller than MailMate's, and soft.
         let image = NSImageView()
         image.imageScaling = .scaleNone
-        // Solid text, as MailMate's (254 on the dark sidebar, not 240): the sidebar's frosted material
-        // blends vibrant label colours with what's behind the window, which made the names look washed out.
-        let field = SolidLabel(labelWithString: "")
-        field.textColor = .textColor
-        field.lineBreakMode = .byTruncatingTail
-        for v in [image, field, badge, spinner] as [NSView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(v)
-        }
+        image.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(image)
         imageView = image
-        textField = field
-        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        badge.setContentCompressionResistancePriority(.required, for: .horizontal)
-        titleAfterIcon = field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2 + 18 + 5)
-        titleInIconsPlace = field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2)
         NSLayoutConstraint.activate([
             image.centerXAnchor.constraint(equalTo: leadingAnchor, constant: 2 + 18 / 2),
             image.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleAfterIcon,
-            field.centerYAnchor.constraint(equalTo: centerYAnchor),
-            badge.leadingAnchor.constraint(greaterThanOrEqualTo: field.trailingAnchor, constant: 6),
-            badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            spinner.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
-            spinner.widthAnchor.constraint(equalToConstant: 14),
-            spinner.heightAnchor.constraint(equalToConstant: 14),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The title in the selection's text colour on a highlighted row (white on the accent in light mode);
-    /// red for an offline account, as in MailMate, selected or not.
+    /// The name in the selection's text colour on a highlighted row (white on the accent in light mode).
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { styleTitle() }
+        didSet { if backgroundStyle != oldValue { text.needsDisplay = true } }
     }
 
     private var isOffline = false
 
-    /// Sets the name again, as `configure` does: when the window's focus changes, AppKit redraws it
-    /// vibrant (grey while the window is inactive), and only setting it anew draws it solid again.
-    func restyleTitle() {
-        guard let field = textField, field.currentEditor() == nil else { return }
-        let text = field.stringValue
-        field.stringValue = text
-        field.lineBreakMode = field.lineBreakMode
-        styleTitle()
+    /// What the icon was last made from. Rows are configured again with every sync status change (in
+    /// every viewer), and a new image is drawn again: the same icon keeps the image it has.
+    private struct IconSource: Equatable {
+        let key: String, symbol: String, chosen: String?, color: MailboxColor?, offline: Bool
     }
-
-    private func styleTitle() {
-        textField?.textColor = isOffline ? .systemRed
-            : backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : Self.titleColor
-    }
-
-    /// A name's color: the text color's own values (white on dark, black on light), as a color of our own
-    /// rather than the system's, which AppKit draws grey in the sidebar while the window is inactive
-    /// (MailMate's names stay solid).
-    private static let titleColor = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black }
+    private var iconSource: IconSource?
 
     /// `plain`: icon and name only (the mailbox editor's sidebar).
     func configure(_ node: SidebarNode, plain: Bool = false) {
         isOffline = node.isOffline && !plain
-        // A name being typed stays as typed: rows are refreshed all the while mail downloads. One just typed
-        // is no longer editable, though its field keeps the editor until the end of editing is told.
-        if textField?.isEditable != true || textField?.currentEditor() == nil {
-            textField?.stringValue = isOffline ? node.title + " (offline)" : node.title
-            // A long name gives way in the middle, so " (offline)" still shows.
-            textField?.lineBreakMode = isOffline ? .byTruncatingMiddle : .byTruncatingTail
-            styleTitle()
-        }
         if let warning = node.warning, !plain {
+            iconSource = nil
             imageView?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Sync error")
             imageView?.contentTintColor = .systemOrange
             toolTip = warning
         } else {
-            if let imageView {
+            let source = IconSource(
+                key: node.key, symbol: node.symbol, chosen: MailboxSymbols.symbol(for: node.key),
+                color: MailboxColors.color(for: node.key), offline: isOffline)
+            if let imageView, source != iconSource || imageView.image == nil {
+                iconSource = source
                 MailboxColors.style(imageView, key: node.key, symbol: node.symbol)
                 // Its icon too, drawn in (a tint turns white on a selected row).
                 if isOffline, let image = imageView.image {
@@ -2594,66 +2600,228 @@ final class SidebarCell: NSTableCellView {
             }
             toolTip = plain ? nil : node.offlineReason ?? node.info
         }
-        let hasIcon = imageView?.image != nil
-        if titleAfterIcon.isActive != hasIcon {
-            (hasIcon ? titleInIconsPlace : titleAfterIcon).isActive = false
-            (hasIcon ? titleAfterIcon : titleInIconsPlace).isActive = true
-        }
-        badge.count = plain ? 0 : node.badge
-        badge.isHidden = badge.count == 0 || (node.isBusy && !plain)  // a busy row shows its spinner instead
+        // The title after the icon, or in its place on a row without one (a generated submailbox's): MailMate
+        // puts that title 11 pt right of its parent's icon, where the child's icon would be (measured at 1x).
+        let count = plain ? 0 : node.badge
+        text.look = SidebarCellText.Look(
+            title: isOffline ? node.title + " (offline)" : node.title,
+            // A long name gives way in the middle, so " (offline)" still shows.
+            offline: isOffline,
+            titleX: imageView?.image != nil ? 2 + 18 + 5 : 2,
+            count: count,
+            showsBadge: count != 0 && !(node.isBusy && !plain))  // a busy row shows its spinner instead
+        setAccessibilityLabel(text.look.title)
+        editLeading?.constant = text.look.titleX
+        editTrailing?.constant = -(6 + text.look.badgeWidth + 6)
         if node.isBusy, !plain {
+            let spinner = self.spinner ?? makeSpinner()
             spinner.startAnimation(nil)
-        } else {
+        } else if let spinner {
             spinner.stopAnimation(nil)
+            spinner.removeFromSuperview()
+            self.spinner = nil
         }
     }
+
+    private func makeSpinner() -> NSProgressIndicator {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 14),
+            spinner.heightAnchor.constraint(equalToConstant: 14),
+        ])
+        self.spinner = spinner
+        return spinner
+    }
+
+    /// A field to rename the row in, where the name is (its `textField` until `endEditing`), laid out as
+    /// the name's label was: after the icon, up to 6 pt before the badge.
+    func beginEditing() -> NSTextField {
+        if let field = textField { return field }
+        let field = SolidLabel(labelWithString: "")
+        field.textColor = .textColor
+        field.lineBreakMode = .byTruncatingTail
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(field)
+        let leading = field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: text.look.titleX)
+        let trailing = field.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -(6 + text.look.badgeWidth + 6))
+        NSLayoutConstraint.activate([leading, trailing, field.centerYAnchor.constraint(equalTo: centerYAnchor)])
+        (editLeading, editTrailing) = (leading, trailing)
+        textField = field
+        text.editing = true
+        return field
+    }
+
+    /// The rename is over: the field goes, and the name is drawn again.
+    func endEditing() {
+        textField?.removeFromSuperview()
+        textField = nil
+        (editLeading, editTrailing) = (nil, nil)
+        text.editing = false
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        if textField?.currentEditor() == nil { endEditing() }
+    }
+
+    /// A dragged row's image: its icon, and its name (no badge), as the label gave it.
+    override var draggingImageComponents: [NSDraggingImageComponent] {
+        var components = super.draggingImageComponents
+        if textField == nil, let label = text.titleImage() {
+            let component = NSDraggingImageComponent(key: .label)
+            component.contents = label.image
+            component.frame = convert(label.frame, from: text)
+            components.append(component)
+        }
+        return components
+    }
+
+    #if DEBUG
+        /// The name as drawn, its color as it resolves here, and the cell's background style.
+        var debugTitle: String {
+            var drawn = ""
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let c = text.titleColor.usingColorSpace(.sRGB)
+                drawn = c.map { String(format: "%.0f,%.0f,%.0f", $0.redComponent * 255, $0.greenComponent * 255, $0.blueComponent * 255) } ?? "?"
+            }
+            return "\(text.look.title): \(drawn) bg \(backgroundStyle.rawValue)"
+        }
+    #endif
 }
 
-/// An unread-count capsule matching MailMate's pixel for pixel (fitted against a MailMate screenshot):
-/// SF 11 pt Bold digits, an 18 pt capsule 12 pt wider than the digits, translucent white fill and
-/// translucent black digits, so it looks right on both the sidebar and the selection color.
-final class BadgeView: NSView {
-    var count = 0 {
-        didSet {
-            guard count != oldValue else { return }  // rows are configured again on every status tick
-            isHidden = count == 0
-            invalidateIntrinsicContentSize()
-            needsDisplay = true
-        }
+/// A sidebar row's name and unread count, drawn as their label and badge view drew them (in the same
+/// frames, the label's own cell drawing the name), solid: not blended with the frosted sidebar.
+final class SidebarCellText: NSView {
+    struct Look: Equatable {
+        var title = ""
+        var offline = false
+        /// Where the name lines up: after the icon, or in its place.
+        var titleX: CGFloat = 2 + 18 + 5
+        var count = 0
+        var showsBadge = false
+
+        /// The badge's width, which the name stays 6 pt clear of whether it shows or not (as the hidden
+        /// badge view kept its place).
+        var badgeWidth: CGFloat { SidebarCellText.badgeWidth(count) }
     }
 
-    private static let font = NSFont.systemFont(ofSize: 11, weight: .bold)
-    private static let fill = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 1, alpha: 0.33) : NSColor(white: 0, alpha: 0.18)
-    }
-    private static let digits = NSColor(white: 0, alpha: 0.75)
+    var look = Look() { didSet { if look != oldValue { needsDisplay = true } } }
+    /// While the name is being edited in a field over it.
+    var editing = false { didSet { if editing != oldValue { needsDisplay = true } } }
 
-    private var attributed: NSAttributedString {
-        NSAttributedString(string: String(count), attributes: [.font: Self.font, .foregroundColor: Self.digits])
-    }
+    override var isFlipped: Bool { true }
+    override var allowsVibrancy: Bool { false }
+    /// Clicks go to the row, as they went past the label and the badge.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: max(18, ceil(attributed.size().width) + 12), height: 18)
+    /// A name's color: the text color's own values (white on dark, black on light), as a color of our own
+    /// rather than the system's, which AppKit draws grey in the sidebar while the window is inactive
+    /// (MailMate's names stay solid); red for an offline account, as in MailMate, selected or not.
+    private static let solidTitle = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black }
+
+    private var cellStyle: NSView.BackgroundStyle { (superview as? NSTableCellView)?.backgroundStyle ?? .normal }
+
+    var titleColor: NSColor {
+        look.offline ? .systemRed : cellStyle == .emphasized ? .alternateSelectedControlTextColor : Self.solidTitle
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        Self.fill.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
-        let text = attributed
+        if !editing { drawTitle(in: titleFrame) }
+        if look.showsBadge { Self.drawBadge(look.count, in: badgeFrame) }
+    }
+
+    // MARK: Name
+
+    /// The label's own cell, as `NSTextField(labelWithString:)` makes it: the name drawn as it drew it.
+    private static let label: NSTextFieldCell = {
+        let field = NSTextField(labelWithString: "")
+        return field.cell?.copy() as? NSTextFieldCell ?? NSTextFieldCell(textCell: "")
+    }()
+
+    /// The label's frame (2 pt past where the name lines up, on each side): as wide as the name, up to
+    /// 6 pt before the badge; its own height, centred in the row.
+    private var titleFrame: NSRect {
+        let scale = window?.backingScaleFactor ?? 2
+        let cell = Self.label
+        cell.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        cell.lineBreakMode = .byClipping
+        cell.stringValue = look.title
+        let size = cell.cellSize
+        let width = (size.width * scale).rounded(.up) / scale
+        let height = (size.height * scale).rounded(.up) / scale
+        let x = look.titleX - 2
+        let room = bounds.width - 6 - look.badgeWidth - 6 + 2 - x
+        return backingAlignedRect(
+            NSRect(x: x, y: (bounds.height - height) / 2, width: max(0, min(width, room)), height: height),
+            options: .alignAllEdgesNearest)
+    }
+
+    private func drawTitle(in frame: NSRect) {
+        guard frame.width > 0 else { return }
+        let cell = Self.label
+        cell.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        cell.textColor = titleColor
+        cell.lineBreakMode = look.offline ? .byTruncatingMiddle : .byTruncatingTail
+        cell.backgroundStyle = cellStyle
+        cell.stringValue = look.title
+        cell.draw(withFrame: frame, in: self)
+    }
+
+    /// The name alone, for a dragged row's image.
+    func titleImage() -> (image: NSImage, frame: NSRect)? {
+        let frame = titleFrame
+        guard frame.width > 0 else { return nil }
+        let image = NSImage(size: frame.size, flipped: true) { [self] rect in
+            drawTitle(in: rect)
+            return true
+        }
+        return (image, frame)
+    }
+
+    // MARK: Badge
+
+    /// An unread-count capsule matching MailMate's pixel for pixel (fitted against a MailMate screenshot):
+    /// SF 11 pt Bold digits, an 18 pt capsule 12 pt wider than the digits, translucent white fill and
+    /// translucent black digits, so it looks right on both the sidebar and the selection color. 6 pt from
+    /// the row's right edge, centred in it.
+    private var badgeFrame: NSRect {
+        let width = look.badgeWidth
+        return NSRect(x: bounds.width - 6 - width, y: (bounds.height - 18) / 2, width: width, height: 18)
+    }
+
+    private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .bold)
+    private static let badgeFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.33) : NSColor(white: 0, alpha: 0.18)
+    }
+    private static let badgeDigits = NSColor(white: 0, alpha: 0.75)
+
+    private static func digits(_ count: Int) -> NSAttributedString {
+        NSAttributedString(string: String(count), attributes: [.font: badgeFont, .foregroundColor: badgeDigits])
+    }
+
+    static func badgeWidth(_ count: Int) -> CGFloat { max(18, ceil(digits(count).size().width) + 12) }
+
+    private static func drawBadge(_ count: Int, in frame: NSRect) {
+        badgeFill.setFill()
+        NSBezierPath(roundedRect: frame, xRadius: frame.height / 2, yRadius: frame.height / 2).fill()
+        let text = digits(count)
         let size = text.size()
-        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+        text.draw(at: NSPoint(x: frame.minX + (frame.width - size.width) / 2, y: frame.minY + (frame.height - size.height) / 2))
     }
 }
 
 /// Sidebar selection in MailMate's shape (inset, rounded) and the app's own colors: the same
 /// accent-based selection color as the message lists while focused, grey otherwise.
 final class SidebarRowView: NSTableRowView {
-    /// The window's focus changed: the names are set again at once, or they stay grey while it's inactive.
-    override var isEmphasized: Bool {
-        didSet { if isEmphasized != oldValue { subviews.forEach { ($0 as? SidebarCell)?.restyleTitle() } } }
-    }
-
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let rect = bounds.insetBy(dx: 10, dy: 0)

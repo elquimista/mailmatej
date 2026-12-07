@@ -15,6 +15,8 @@ public final class MailStore: Sendable {
     let smartCatalog = SmartCatalog()
     /// The store's `SmartCounter`, once one is made: smart mailboxes are listed from it.
     let counterSlot = CounterSlot()
+    /// `identities()` as last read, until an account or identity is written.
+    let identityCache = IdentityCache()
 
     public init(directory: URL = MailStore.defaultDirectory) throws {
         self.directory = directory
@@ -115,11 +117,13 @@ public final class MailStore: Sendable {
     }
 
     public func save(_ account: AccountRecord) throws {
+        defer { identityCache.invalidate() }
         try write { db in try account.save(db) }
     }
 
     /// Removes an account and, through cascades, all of its local data.
     public func deleteAccount(id: String) throws {
+        defer { identityCache.invalidate() }
         try write { db in _ = try AccountRecord.deleteOne(db, key: id) }
         blobs.removeAll(accountId: id)
     }
@@ -160,6 +164,7 @@ public final class MailStore: Sendable {
             let signature = signatures[i.remoteId]
             return (i.remoteId, [i.remoteId, i.name, i.email.lowercased(), signature?.text ?? "", signature?.html ?? ""])
         }, uniquingKeysWith: { _, last in last }).values.sorted { $0[0] < $1[0] }
+        defer { identityCache.invalidate() }
         try write { db in
             let stored = try Row.fetchAll(db, sql: """
                 SELECT remoteId, name, email, textSignature, htmlSignature FROM identity WHERE accountId = ? ORDER BY remoteId
@@ -294,6 +299,7 @@ public final class MailStore: Sendable {
 
     /// Changes an identity's signature here (its server's is changed separately); empty: none.
     public func setIdentitySignature(accountId: String, identityId: String, text: String, html: String) throws {
+        defer { identityCache.invalidate() }
         try write { db in
             try db.execute(
                 sql: "UPDATE identity SET textSignature = ?, htmlSignature = ? WHERE accountId = ? AND remoteId = ?",
@@ -306,7 +312,18 @@ public final class MailStore: Sendable {
     /// Address(es)), those, in that order, as MailMate shows them: with the server's identity for the
     /// address if it has one, else sent through the account's own identity (the server checks only the
     /// envelope sender, as an SMTP server would). Otherwise the server's identities.
+    ///
+    /// Kept until an account or identity is written: the toolbar and menus ask for them (can a message
+    /// be written?) many times a second.
     public func identities() throws -> [IdentityRecord] {
+        let generation = identityCache.generation
+        if let kept = identityCache.identities(at: generation) { return kept }
+        let result = try readIdentities()
+        identityCache.keep(result, at: generation)
+        return result
+    }
+
+    private func readIdentities() throws -> [IdentityRecord] {
         let accounts = try accounts()
         let byAccount = Dictionary(grouping: try allIdentities(), by: \.accountId)
         var result: [IdentityRecord] = []
@@ -2290,5 +2307,30 @@ public final class StoreObservation: @unchecked Sendable {
 extension Array {
     func chunked(_ size: Int) -> [ArraySlice<Element>] {
         stride(from: 0, to: count, by: size).map { self[$0..<Swift.min($0 + size, count)] }
+    }
+}
+
+/// `MailStore.identities()` as last read. Every write to the accounts or identities moves the
+/// generation on (after it's done), and a read that started before one isn't kept.
+final class IdentityCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var changes = 0
+    private var kept: (generation: Int, identities: [IdentityRecord])?
+
+    var generation: Int { lock.withLock { changes } }
+
+    func identities(at generation: Int) -> [IdentityRecord]? {
+        lock.withLock { kept.flatMap { $0.generation == generation && changes == generation ? $0.identities : nil } }
+    }
+
+    func keep(_ identities: [IdentityRecord], at generation: Int) {
+        lock.withLock { if changes == generation { kept = (generation, identities) } }
+    }
+
+    func invalidate() {
+        lock.withLock {
+            changes += 1
+            kept = nil
+        }
     }
 }

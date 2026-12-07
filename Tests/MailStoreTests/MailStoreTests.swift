@@ -720,6 +720,24 @@ import Testing
         #expect(SmartSources(root: .compound(.any, [.rule(.mailbox, .is, "account:gmail", enabled: false)])).accounts(bringingIn: leaf).isEmpty)
     }
 
+    /// The identities are kept between reads (the toolbar asks many times a second), and every write to
+    /// the accounts or identities shows in the next read.
+    @Test func keptIdentitiesFollowEveryChange() throws {
+        try store.replaceIdentities(accountId: "acc", [("1", "", "me@example.com")])
+        #expect(try store.identities().map(\.email) == ["me@example.com"])
+        #expect(try store.identities().map(\.email) == ["me@example.com"])  // kept
+        try store.replaceIdentities(accountId: "acc", [("1", "", "me@example.com"), ("2", "", "pm@x.com")])
+        #expect(try store.identities().map(\.email) == ["me@example.com", "pm@x.com"])
+        var disabled = account
+        disabled.isEnabled = false
+        try store.save(disabled)
+        #expect(try store.identities().isEmpty)
+        try store.save(account)
+        #expect(try store.identities().count == 2)
+        try store.deleteAccount(id: account.id)
+        #expect(try store.identities().isEmpty)
+    }
+
     @Test func theFullNameIsTheIdentitiesName() throws {
         try store.replaceIdentities(accountId: "acc", [
             ("1", "Contact@x.com", "contact@x.com"), ("2", "", "me@example.com"), ("3", "Ada", "ada@x.com"),
