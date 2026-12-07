@@ -6,6 +6,8 @@ import Foundation
 @MainActor
 enum MailboxSettings {
     static let didForget = Notification.Name("MailboxSettingsDidForget")
+    /// `didForget`'s sidebar key: the mailbox forgotten, with the submailboxes made inside it.
+    static let forgottenKey = "key"
 
     /// By key: color, symbol, displayed count and whether it counts submailboxes, columns, Submailboxes tab.
     private static let byKey = [
@@ -35,6 +37,6 @@ enum MailboxSettings {
             defaults.set(all.filter { !isIt($0) }, forKey: name)
             forgot = true
         }
-        if forgot { NotificationCenter.default.post(name: didForget, object: nil) }
+        if forgot { NotificationCenter.default.post(name: didForget, object: nil, userInfo: [forgottenKey: key]) }
     }
 }

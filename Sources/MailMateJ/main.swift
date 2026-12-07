@@ -816,6 +816,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_VIEWERS"] != nil {
                     await debugViewers()  // holds no viewer itself, to see a closed one let go
                 }
+                if ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_EXPANSION"] != nil {
+                    await debugTabExpansion()
+                }
                 if let dir = ProcessInfo.processInfo.environment["MMJ_DEBUG_SIDEBAR_PIXELS"] {
                     await debugSidebarPixels(dir)
                 }
@@ -1768,6 +1771,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("MMJ pixels: selected row \(String(describing: selected)), colored row \(colored)")
             for line in list.debugGeometry(rows: 0..<14) + correspondence.debugGeometry(rows: 0..<4) { NSLog("MMJ pixels: \(line)") }
             NSLog("MMJ pixels: done")
+        }
+
+        /// Sidebar rows opened and closed per viewer: a row closed in one tab stays open in another, a new
+        /// tab starts as the one it was opened from, and the mailbox editor follows the viewer it was opened
+        /// from (and only that one). Each row is put back as it was.
+        private func debugTabExpansion() async {
+            guard let a = MainWindowController.viewers.first else { return }
+            let row = "unified.inbox", other = "unified.all"
+            let sa = a.debugSidebarController
+            let (rowWas, otherWas) = (sa.debugExpansion(row), sa.debugExpansion(other))
+            sa.debugSetExpanded(row, true)
+            sa.debugSetExpanded(other, true)
+            a.debugOpenInViewer(key: "account.dev-alice", asTab: true)
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let b = MainWindowController.viewers.last, b !== a else { return NSLog("MMJ expansion: no tab") }
+            let sb = b.debugSidebarController
+            func state(_ step: String) {
+                let editor = MailboxEditorWindowController.debugSidebar
+                NSLog("MMJ expansion \(step): \(row) A \(sa.debugExpansion(row)) B \(sb.debugExpansion(row)) editor \(editor?.debugExpansion(row) ?? "none"); \(other) A \(sa.debugExpansion(other)) B \(sb.debugExpansion(other)) editor \(editor?.debugExpansion(other) ?? "none")")
+            }
+            state("both open, B opened from A")
+            sa.debugSetExpanded(row, false)
+            try? await Task.sleep(for: .seconds(0.5))
+            state("closed in A")
+            a.debugOpenInViewer(key: "account.dev-bob", asTab: true)
+            try? await Task.sleep(for: .seconds(1.5))
+            let c = MainWindowController.viewers.last
+            NSLog("MMJ expansion: C opened from A: \(row) \(c?.debugSidebarController.debugExpansion(row) ?? "-"), \(other) \(c?.debugSidebarController.debugExpansion(other) ?? "-")")
+            MailboxEditorWindowController.show(key: "unified.inbox", model: AppModel.shared, over: b.window)
+            try? await Task.sleep(for: .seconds(1.5))
+            state("editor opened from B")
+            MailboxEditorWindowController.debugSidebar?.debugSetExpanded(other, false)
+            try? await Task.sleep(for: .seconds(0.5))
+            state("closed in the editor")
+            sb.debugSetExpanded(other, true)
+            try? await Task.sleep(for: .seconds(0.5))
+            state("opened again in B")
+            MailboxEditorWindowController.show(key: "unified.inbox", model: AppModel.shared, over: a.window)
+            try? await Task.sleep(for: .seconds(1.5))
+            state("editor opened from A")
+            sb.debugSetExpanded(other, false)
+            try? await Task.sleep(for: .seconds(0.5))
+            state("closed in B")
+            sa.debugSetExpanded(other, false)
+            try? await Task.sleep(for: .seconds(0.5))
+            state("closed in A")
+            // As they were.
+            sa.debugSetExpanded(row, rowWas == "open")
+            sa.debugSetExpanded(other, otherWas == "open")
+            MailboxEditorWindowController.debugSidebar?.view.window?.close()
+            NSLog("MMJ expansion: done")
         }
 
         /// The sidebar drawn to `dir`: dark and light; its top and its Sources; the sidebar focused (its

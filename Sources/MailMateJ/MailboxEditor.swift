@@ -55,6 +55,9 @@ final class MailboxEditorWindowController: NSWindowController, NSToolbarDelegate
         }
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+        // Its rows open and close with those of the viewer it's opened from (opened from its own sidebar,
+        // it stays with the one it has).
+        MainWindowController.viewer(of: parent)?.pairSidebar(controller.sidebar)
         // An open editor's sidebar is current: it follows the main sidebar's every reload. It starts on
         // the mailbox, so no other row opens to show a first selection.
         if opened {

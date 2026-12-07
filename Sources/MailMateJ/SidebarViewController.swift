@@ -107,7 +107,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private let outline = SidebarOutlineView()
     /// What Tab focuses for the sidebar.
     var keyView: NSView { outline }
-    /// Sections (Mailboxes, Sources) the user hid with the header's Hide, remembered across launches.
+    /// Sections (Mailboxes, Sources) the user hid with the header's Hide, remembered across launches (as
+    /// the last sidebar to change them left them).
     private var hiddenSections = Set(UserDefaults.standard.stringArray(forKey: "SidebarHiddenSections") ?? [])
     private var roots: [SidebarNode] = []
     private var expandedKeys: Set<String>
@@ -115,20 +116,57 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// Set while `reload()` re-expands rows, so expansion callbacks don't refresh statuses per row.
     private var isReloading = false
     static let expandedDefaultsKey = "SidebarExpandedKeys"
-    /// A row opened or closed by the user in one sidebar (the object), for the others to follow:
+    /// A row opened or closed by the user in one sidebar (the object), for its partner to follow:
     /// "key" and "expanded".
     static let expansionDidChange = Notification.Name("SidebarExpansionDidChange")
     /// Set while following another sidebar's row, so it isn't passed back.
     private var following = false
+    /// The sidebar whose rows this one opens and closes with, and the other way round: the mailbox
+    /// editor's and the viewer it was opened from. Viewer windows and tabs keep their own rows open.
+    weak var expansionPartner: SidebarViewController?
+
+    /// Opens and closes the rows (and sections) as another sidebar has them: a new tab or window starts
+    /// as the one it was opened from, the mailbox editor as the viewer it was opened from.
+    func takeExpansion(from other: SidebarViewController) {
+        expandedKeys = other.expandedKeys
+        hiddenSections = other.hiddenSections
+        guard isViewLoaded else { return }  // the first reload opens them
+        following = true
+        defer { following = false }
+        // A row holding the selection stays open, so it doesn't lose the mailbox it shows.
+        let holding = Set(selectedNode.map { ancestors(of: $0).map(ObjectIdentifier.init) } ?? [])
+        func apply(_ nodes: [SidebarNode]) {
+            for node in nodes where !node.children.isEmpty {
+                if expandedKeys.contains(node.key) {
+                    outline.expandItem(node)
+                    apply(node.children)
+                } else if outline.isItemExpanded(node), !holding.contains(ObjectIdentifier(node)) {
+                    outline.collapseItem(node)
+                }
+            }
+        }
+        for root in roots {
+            if root.kind == .header {
+                if hiddenSections.contains(root.key) { outline.collapseItem(root) } else { outline.expandItem(root) }
+                let row = outline.row(forItem: root)
+                if row >= 0, let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarHeaderCell {
+                    cell.isHidingSection = hiddenSections.contains(root.key)
+                }
+            }
+            apply(root.children)
+        }
+    }
 
     init(model: AppModel) {
         self.model = model
         expandedKeys = Set(UserDefaults.standard.stringArray(forKey: Self.expandedDefaultsKey) ?? [])
         super.init(nibName: nil, bundle: nil)
-        // Posted on the main thread; at once, before the sidebar shows the new mailbox.
-        NotificationCenter.default.addObserver(forName: MailboxSettings.didForget, object: nil, queue: nil) { [weak self] _ in
+        // Posted on the main thread; at once, before the sidebar shows the new mailbox. Each sidebar keeps
+        // its own rows open, so the forgotten mailbox's are taken out of each.
+        NotificationCenter.default.addObserver(forName: MailboxSettings.didForget, object: nil, queue: nil) { [weak self] note in
+            guard let key = note.userInfo?[MailboxSettings.forgottenKey] as? String else { return }
             MainActor.assumeIsolated {
-                self?.expandedKeys = Set(UserDefaults.standard.stringArray(forKey: Self.expandedDefaultsKey) ?? [])
+                self?.expandedKeys = self?.expandedKeys.filter { $0 != key && !$0.hasPrefix(key + ".") } ?? []
             }
         }
         NotificationCenter.default.addObserver(
@@ -145,15 +183,15 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             guard let key = note.userInfo?["key"] as? String, let expanded = note.userInfo?["expanded"] as? Bool else { return }
             let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
-                guard let self, sender != ObjectIdentifier(self) else { return }
+                guard let self, let partner = self.expansionPartner, sender == ObjectIdentifier(partner) else { return }
                 self.follow(key, expanded: expanded)
             }
         }
     }
 
-    /// Another sidebar's row opened or closed by the user: this one's too, so the main window's sidebar
-    /// and the mailbox editor's keep the same rows open. A row holding this sidebar's selection stays
-    /// open, so it doesn't lose the mailbox it shows.
+    /// The partner's row opened or closed by the user: this one's too, so a viewer's sidebar and the
+    /// mailbox editor's keep the same rows open. A row holding this sidebar's selection stays open, so it
+    /// doesn't lose the mailbox it shows.
     private func follow(_ key: String, expanded: Bool) {
         if expanded { expandedKeys.insert(key) } else { expandedKeys.remove(key) }
         guard isViewLoaded, let node = find(key, in: roots), outline.isItemExpanded(node) != expanded else { return }
@@ -819,6 +857,18 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return }
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
             NSLog("MMJ sidebar pixels: drag image parts \(components.map { "\($0.key.rawValue) \(NSStringFromRect($0.frame))" })")
+        }
+
+        /// Whether row `key` is open ("open"), closed ("closed") or not shown ("-").
+        func debugExpansion(_ key: String) -> String {
+            guard let node = find(key, in: roots), outline.row(forItem: node) >= 0 else { return "-" }
+            return outline.isItemExpanded(node) ? "open" : "closed"
+        }
+
+        /// Opens or closes row `key` as a click on its chevron does.
+        func debugSetExpanded(_ key: String, _ expanded: Bool) {
+            guard let node = find(key, in: roots) else { return }
+            if expanded { outline.expandItem(node) } else { outline.collapseItem(node) }
         }
 
         /// Puts the row `key` at the top of the sidebar (its section header, for a "header." key).
@@ -1561,7 +1611,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         if !isReloading { refreshStatusesAfterAnimation() }
     }
 
-    /// Keeps a row open or closed across launches, and tells the other sidebars when the user did it.
+    /// Keeps a row open or closed across launches (the last sidebar changed is what the next launch
+    /// starts with), and tells the partner sidebar when the user did it.
     private func remember(_ key: String, expanded: Bool) {
         if expanded { expandedKeys.insert(key) } else { expandedKeys.remove(key) }
         UserDefaults.standard.set(Array(expandedKeys), forKey: Self.expandedDefaultsKey)

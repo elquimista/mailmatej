@@ -73,10 +73,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     private static let tabbingID = "MailMateJViewer"
 
     /// - Parameter startKey: the mailbox to show (a sidebar key); nil: the one chosen last.
-    init(model: AppModel, startKey: String? = nil) {
+    /// - Parameter opener: the viewer it was opened from, whose sidebar rows it starts with open.
+    init(model: AppModel, startKey: String? = nil, opener: MainWindowController? = nil) {
         self.model = model
         let first = Self.viewers.isEmpty
         sidebar = SidebarViewController(model: model)
+        if let opener { sidebar.takeExpansion(from: opener.sidebar) }
         // The first viewer's sidebar counts the mailboxes; the others' copy its tree.
         if SidebarViewController.main == nil { SidebarViewController.main = sidebar }
         sidebar.remembersSelection = true
@@ -174,7 +176,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             if let key { _ = kept.sidebar.select(key: key) }
             return kept
         }
-        let viewer = MainWindowController(model: model, startKey: key)
+        let viewer = MainWindowController(model: model, startKey: key, opener: from)
         guard let window = viewer.window else { return viewer }
         if let source = from?.window {
             window.setFrame(source.frame, display: false)
@@ -215,6 +217,21 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             }
         }
         CATransaction.commit()
+    }
+
+    /// The viewer whose window this is, if any.
+    static func viewer(of window: NSWindow?) -> MainWindowController? {
+        window.flatMap { window in viewers.first { $0.window === window } }
+    }
+
+    /// Pairs the mailbox editor's sidebar with this viewer's: it opens the rows this one has open, and
+    /// each follows the other's from then on (another viewer's sidebar it was paired with goes its own way).
+    func pairSidebar(_ other: SidebarViewController) {
+        guard other.expansionPartner !== sidebar else { return }
+        if other.expansionPartner?.expansionPartner === other { other.expansionPartner?.expansionPartner = nil }
+        other.expansionPartner = sidebar
+        sidebar.expansionPartner = other
+        other.takeExpansion(from: sidebar)
     }
 
     func windowWillClose(_ notification: Notification) {
