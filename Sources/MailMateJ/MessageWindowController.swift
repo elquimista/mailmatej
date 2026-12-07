@@ -13,7 +13,10 @@ final class MessageWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static var shown: [MessageWindowController] = []
 
     private(set) var messageIDs: [Int64]
-    private weak var main: MainWindowController?
+    /// The viewer it was opened from, which its actions go through; if that window was closed since,
+    /// another viewer.
+    private weak var opener: MainWindowController?
+    private var main: MainWindowController? { opener ?? MainWindowController.viewers.first }
     private let model: AppModel
     private let messageView: MessageViewController
     private var keyMonitor: Any?
@@ -35,7 +38,7 @@ final class MessageWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private init(ids: [Int64], main: MainWindowController, model: AppModel) {
         messageIDs = ids
-        self.main = main
+        opener = main
         self.model = model
         messageView = MessageViewController(model: model)
         let window = NSWindow(

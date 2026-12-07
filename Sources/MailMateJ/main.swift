@@ -33,7 +33,8 @@ func launchLog(_ step: String) {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var windowController: MainWindowController?
+    /// The first viewer window (the harness's window).
+    private var windowController: MainWindowController? { MainWindowController.viewers.first }
 
     /// Everything the window shows is made ready before launching finishes, as in MailMate: AppKit
     /// tells the Dock the app is ready once this returns (before `applicationDidFinishLaunching`), so
@@ -66,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
             if ProcessInfo.processInfo.environment["MMJ_DEBUG_WRITE_WAIT"] != nil { startWriteWaitProbe() }
         #endif
-        windowController = MainWindowController(model: AppModel.shared)
+        _ = MainWindowController(model: AppModel.shared)
         launchLog("window built")
     }
 
@@ -812,6 +813,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 }
+                if ProcessInfo.processInfo.environment["MMJ_DEBUG_VIEWERS"] != nil {
+                    await debugViewers()  // holds no viewer itself, to see a closed one let go
+                }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_WINDOW_NEXT"] != nil, let controller = windowController {
                     await debugWindowNext(controller)
                 }
@@ -1480,6 +1484,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         /// Archive in a message window shows the next message (the one after it in the list); Undo puts it back.
+        /// Viewer windows and tabs: Sent in a new tab, New Viewer Window, a message marked unread in the tab
+        /// (every sidebar's Inbox count follows), keys typed in one window (only it acts), then the first
+        /// window closed (another sidebar counts; the closed one is let go). Snapshots each window.
+        private func debugViewers() async {
+            weak var first = MainWindowController.viewers.first
+            func log(_ step: String) {
+                NSLog("MMJ viewers \(step): \(MainWindowController.viewers.count) — " + MainWindowController.viewers.map(\.debugViewer).joined(separator: " | "))
+            }
+            func menu(_ title: String) -> String {
+                guard let menu = NSApp.mainMenu?.item(withTitle: title)?.submenu else { return "no \(title)" }
+                // As before it opens: its delegate (AppKit's, for the tab items) fills it, then it's validated.
+                let delegate = menu.delegate.map { String(describing: Swift.type(of: $0)) } ?? "none"
+                menu.delegate?.menuNeedsUpdate?(menu)
+                menu.delegate?.menuWillOpen?(menu)
+                menu.update()
+                NSLog("MMJ viewers menu \(title) delegate: \(delegate)")
+                return menu.items.filter { !$0.isSeparatorItem }.map { item in
+                    let mods = item.keyEquivalentModifierMask
+                    let key = item.keyEquivalent.isEmpty ? "" : " " + (mods.contains(.control) ? "⌃" : "") + (mods.contains(.option) ? "⌥" : "")
+                        + (mods.contains(.shift) ? "⇧" : "") + (mods.contains(.command) ? "⌘" : "") + item.keyEquivalent.uppercased()
+                    return item.title + key
+                }.joined(separator: ", ")
+            }
+            func type(_ keys: String, in window: NSWindow?) {
+                guard let window else { return }
+                for key in keys {
+                    guard let event = NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, characters: String(key),
+                        charactersIgnoringModifiers: String(key), isARepeat: false, keyCode: 0)
+                    else { continue }
+                    NSApp.postEvent(event, atStart: false)
+                }
+            }
+            log("start")
+            first?.debugOpenInViewer(key: "unified.sent", asTab: true)
+            try? await Task.sleep(for: .seconds(1.5))
+            log("Sent in a new tab")
+            first?.newViewerWindow(nil)
+            try? await Task.sleep(for: .seconds(1.5))
+            log("New Viewer Window")
+            NSLog("MMJ viewers menus: File: \(menu("File")) || View: \(menu("View")) || Window: \(menu("Window"))")
+            if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"] {
+                for (index, viewer) in MainWindowController.viewers.enumerated() {
+                    writeSnapshot(of: viewer.window, to: path.replacingOccurrences(of: ".png", with: "-viewer\(index + 1).png"))
+                }
+            }
+            weak var tab = MainWindowController.viewers[1]
+            weak var other = MainWindowController.viewers[2]
+            // Keys in the third window only: g i (Go to Inbox) there; the tab stays on Sent.
+            other?.debugOpenInViewer(key: "unified.sent", asTab: false)
+            try? await Task.sleep(for: .seconds(1.5))
+            weak var fourth = MainWindowController.viewers[3]
+            type("gi", in: fourth?.window)
+            try? await Task.sleep(for: .seconds(1))
+            log("g i typed in the fourth")
+            // Unread in the tab (its first message, if read), back to read after.
+            first?.debugSelectSidebar(key: "unified.inbox")
+            try? await Task.sleep(for: .seconds(1))
+            if let id = fourth?.debugFirstListID {
+                tab?.debugMark(id, unread: true)
+                try? await Task.sleep(for: .seconds(1.5))
+                log("message \(id) marked unread in the tab")
+                tab?.debugMark(id, unread: false)
+                try? await Task.sleep(for: .seconds(1.5))
+                log("and read again")
+            }
+            first?.window?.performClose(nil)
+            try? await Task.sleep(for: .seconds(1.5))
+            log("first window closed (freed: \(first == nil))")
+            if let id = fourth?.debugFirstListID {
+                tab?.debugMark(id, unread: true)
+                try? await Task.sleep(for: .seconds(1.5))
+                log("message \(id) marked unread in the tab")
+                tab?.debugMark(id, unread: false)
+                try? await Task.sleep(for: .seconds(1.5))
+                log("and read again")
+            }
+            for viewer in MainWindowController.viewers.dropFirst() { viewer.window?.performClose(nil) }
+            try? await Task.sleep(for: .seconds(1.5))
+            log("others closed (freed: \([other, fourth].map { $0 == nil }))")
+            MainWindowController.viewers.first?.window?.performClose(nil)
+            try? await Task.sleep(for: .seconds(1))
+            log("last closed (kept)")
+            NSApp.delegate.map { _ = ($0 as? AppDelegate)?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) }
+            try? await Task.sleep(for: .seconds(1))
+            log("Dock click")
+        }
+
         private func debugWindowNext(_ controller: MainWindowController) async {
             _ = controller.debugReturn(focus: "list", row: 0)
             try? await Task.sleep(for: .seconds(2))
@@ -1627,6 +1720,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !flag { windowController?.showWindow(nil) }
         return true
     }
+
+    /// File ▸ New Viewer Window with no viewer window in front (a viewer's own handles it otherwise).
+    @objc func newViewerWindow(_ sender: Any?) {
+        MainWindowController.openViewer(model: AppModel.shared, key: nil, from: nil, asTab: false)
+    }
 }
 
 @MainActor
@@ -1654,6 +1752,8 @@ enum MainMenu {
         // File, Edit and View grouped as MailMate groups them, with the commands MailMateJ has.
         let file = submenu(main, "File")
         file.addItem(withTitle: "New Message", action: #selector(MainWindowController.newMessage(_:)), keyEquivalent: "n")
+        file.addItem(withTitle: "New Viewer Window", action: #selector(AppDelegate.newViewerWindow(_:)), keyEquivalent: "n")
+            .keyEquivalentModifierMask = [.command, .option]
         file.addItem(withTitle: "Open Message", action: #selector(MainWindowController.openMessages(_:)), keyEquivalent: "o")
         // With ⇧ (⇧⌘O), each message in a window of its own, as MailMate's.
         let separately = file.addItem(withTitle: "Open Message", action: #selector(MainWindowController.openMessagesSeparately(_:)), keyEquivalent: "O")

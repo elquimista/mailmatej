@@ -126,6 +126,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.minSize = NSSize(width: 480, height: 320)
         window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed  // only viewer windows tab (MailMate's default)
         super.init(window: window)
         window.delegate = self
         buildContent()

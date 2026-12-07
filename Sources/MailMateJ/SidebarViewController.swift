@@ -72,10 +72,30 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// Unread counts, activity spinners, sync warnings and status tooltips on the rows; MailMate's
     /// mailbox editor shows its sidebar without any of them.
     var showsStatus = true
-    /// The main window's sidebar. It builds the tree with every change (reloading with each store
-    /// change) and posts `treeDidChange`; the mailbox editor's sidebar, its menus and the mailbox picker
-    /// take the tree from it, so the mail is queried once per change.
+    /// The first viewer window's sidebar. It builds the tree with every change (reloading with each store
+    /// change) and posts `treeDidChange`; the other viewers' sidebars, the mailbox editor's, the menus and
+    /// the mailbox picker take the tree from it, so the mail is queried once per change.
     static weak var main: SidebarViewController?
+
+    /// Takes over as `main` (its viewer window was closed): counts the tree from now on.
+    func becomeMain() {
+        Self.main = self
+        saveOnQuit()
+        reloadInBackground()
+    }
+
+    private var savesOnQuit = false
+
+    private func saveOnQuit() {
+        guard !savesOnQuit else { return }
+        savesOnQuit = true
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) {
+            [weak self] _ in MainActor.assumeIsolated { self?.saveForNextLaunch(now: true) }
+        }
+    }
+
+    /// Opens a mailbox in another viewer window: a new tab (true) or window (false). Set in viewer windows.
+    var onOpenInViewer: ((SidebarNode, Bool) -> Void)?
     static let treeDidChange = Notification.Name("SidebarTreeDidChange")
 
     /// The main sidebar's tree as it is now (to read: for menus and lists), else one built without counts.
@@ -376,8 +396,9 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             index(roots)
             reuse = old
         }
-        // The editor's sidebar mirrors the main one, which was just built (or will post `treeDidChange`).
-        let fresh = if let main = Self.main, main !== self, !showsStatus {
+        // Other sidebars (other viewers', the editor's) mirror the main one, which was just built (or will
+        // post `treeDidChange`).
+        let fresh = if let main = Self.main, main !== self {
             main.roots.map { $0.copied() }
         } else {
             Self.buildTree(store: model.store, counts: showsStatus, reuse: reuse, hiding: model.deletingMailboxes)
@@ -456,6 +477,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// found off the main thread in milliseconds, rather than with the next count of everything (which
     /// follows, and puts right any it couldn't work out: those picking messages by being read).
     func adjustUnread(of ids: [Int64], by change: Int) {
+        // Another viewer's sidebar: the main one counts, and this one follows it (`treeDidChange`).
+        if let main = Self.main, main !== self { return main.adjustUnread(of: ids, by: change) }
         guard Self.main === self, showsStatus, !ids.isEmpty, ids.count <= 500 else { return }
         let serial = buildSerial  // before the change: builds from now on count it
         let usual = DisplayedCounts.countingUnread(roots)
@@ -481,6 +504,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             adjustments.append((serial, changes))
             Self.adjust(roots, by: changes)
             reconfigureVisibleRows()
+            NotificationCenter.default.post(name: Self.treeDidChange, object: self)  // for the other viewers
         }
     }
 
@@ -558,7 +582,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
         let previous = selectedNode?.key
         // At launch, the mailbox chosen last time (the main window's sidebar), else Inbox.
-        let launchKey = remembersSelection ? UserDefaults.standard.string(forKey: Self.lastMailboxDefaultsKey) : startKey
+        let launchKey = startKey ?? (remembersSelection ? UserDefaults.standard.string(forKey: Self.lastMailboxDefaultsKey) : nil)
         var selectedKey = previous ?? launchKey ?? "unified.inbox"
         // A mailbox made here a moment ago has a new key once its server made it: the same row.
         if let previous, previous.contains(MailStore.pendingMailboxPrefix), find(previous, in: fresh) == nil,
@@ -721,6 +745,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
 
         func debugSelect(key: String) { select(key: key) }
+        func debugNode(key: String) -> SidebarNode? { find(key, in: roots) }
+        func debugBadge(key: String) -> Int { find(key, in: roots)?.badge ?? -1 }
 
         /// The Mailboxes section's rows, top level, in order.
         var debugOrder: String { roots.first?.children.map(\.title).joined(separator: ", ") ?? "" }
@@ -858,11 +884,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             reload()
         }
         if let node = selectedNode { onSelect?(node) }
-        if Self.main === self {
-            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) {
-                [weak self] _ in MainActor.assumeIsolated { self?.saveForNextLaunch(now: true) }
-            }
-        }
+        if Self.main === self { saveOnQuit() }
     }
 
     /// Keeps the rows and counts for the next launch (`SavedSidebar`): at most every minute as they
@@ -1561,6 +1583,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             return item
         }
         var groups: [[NSMenuItem]] = []
+        // In a viewer window: the mailbox in a new tab or window (MailMate's Open in New Tab / Window).
+        if onOpenInViewer != nil, node.scope != nil {
+            groups.append([
+                item("Open in New Tab", #selector(openInNewTabClicked(_:))),
+                item("Open in New Window", #selector(openInNewWindowClicked(_:))),
+            ])
+        }
         // MailMate's "New IMAP Mailbox in “…”…" (without the account's type: "Smart" tells the other apart)
         // and "Edit IMAP Account…", naming it.
         let kind = node.accountId.map { (try? model.store.account(id: $0))?.isGmail == true ? "Gmail" : "JMAP" }
@@ -1986,6 +2015,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private var isInEditor: Bool { view.window?.windowController is MailboxEditorWindowController }
 
     // MARK: Smart mailboxes
+
+    @objc private func openInNewTabClicked(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? SidebarNode else { return }
+        onOpenInViewer?(node, true)
+    }
+
+    @objc private func openInNewWindowClicked(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? SidebarNode else { return }
+        onOpenInViewer?(node, false)
+    }
 
     @objc private func newSmartMailboxClicked(_ sender: NSMenuItem) {
         newSmartMailbox(inside: sender.representedObject as? SidebarNode)

@@ -63,12 +63,23 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// The first key of a two-key shortcut (g, *, d, r) and when it was pressed.
     private var pendingKey: (key: String, at: Date)?
     private var keyMonitor: Any?
+    private var observers: [NSObjectProtocol] = []
 
-    init(model: AppModel) {
+    /// The viewer windows, in the order they were opened. Closing one lets it go; the last one stays
+    /// (hidden), to come back as it was when the Dock icon is clicked, as the single window did.
+    private(set) static var viewers: [MainWindowController] = []
+    /// Viewer windows tab together, and only with each other.
+    private static let tabbingID = "MailMateJViewer"
+
+    /// - Parameter startKey: the mailbox to show (a sidebar key); nil: the one chosen last.
+    init(model: AppModel, startKey: String? = nil) {
         self.model = model
+        let first = Self.viewers.isEmpty
         sidebar = SidebarViewController(model: model)
-        SidebarViewController.main = sidebar
+        // The first viewer's sidebar counts the mailboxes; the others' copy its tree.
+        if SidebarViewController.main == nil { SidebarViewController.main = sidebar }
         sidebar.remembersSelection = true
+        sidebar.startKey = startKey
         list = MessageListViewController(
             store: model.store, columns: [.unread, .flag, .from, .to, .subject, .date, .source, .attachment],
             autosaveName: "MainMessageList")
@@ -90,12 +101,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         window.delegate = self
 
         window.contentViewController = buildLayout()
+        window.tabbingIdentifier = Self.tabbingID
         // Assigning the content view controller resizes the window to its (empty) content; restore a real size.
-        if !window.setFrameUsingName("MainWindow") {
+        // The first viewer keeps its frame for the next launch; another is placed by `openViewer`.
+        if !first || !window.setFrameUsingName("MainWindow") {
             window.setContentSize(NSSize(width: 1400, height: 880))
             window.center()
         }
-        window.setFrameAutosaveName("MainWindow")
+        if first { window.setFrameAutosaveName("MainWindow") }
         applyDefaultSplitPositionsIfNeeded()
         let toolbar = NSToolbar(identifier: "MainToolbar")
         toolbar.delegate = self
@@ -110,18 +123,81 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         loadsListAtOnce = true
         sidebar.selectInitial()
         loadsListAtOnce = false
-        NotificationCenter.default.addObserver(
+        observers.append(NotificationCenter.default.addObserver(
             forName: .mailStoreDidChange, object: nil, queue: .main
         ) { [weak self] note in
             let countsUnchanged = note.userInfo?[AppModel.countsUnchangedKey] != nil
             let madeHere = note.userInfo?[AppModel.madeHereKey] != nil
             MainActor.assumeIsolated { self?.storeDidChange(countsUnchanged: countsUnchanged, madeHere: madeHere) }
-        }
-        NotificationCenter.default.addObserver(
+        })
+        observers.append(NotificationCenter.default.addObserver(
             forName: .syncStatusDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncStatusDidChange() }
+        })
+        // Another viewer's sidebar counted the mailboxes again: this one copies its tree.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: SidebarViewController.treeDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            let sender = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            MainActor.assumeIsolated {
+                guard let self, sender != ObjectIdentifier(self.sidebar), SidebarViewController.main !== self.sidebar else { return }
+                self.sidebar.reload()
+                self.sidebar.refreshStatuses()
+            }
+        })
+        Self.viewers.append(self)
+    }
+
+    // MARK: Viewer windows and tabs
+
+    /// File ▸ New Viewer Window (⌥⌘N): another viewer on this one's mailbox, in a window of its own.
+    @objc func newViewerWindow(_ sender: Any?) {
+        Self.openViewer(model: model, key: sidebar.selectedKey, from: self, asTab: false)
+    }
+
+    /// The tab bar's + (and Window ▸ New Tab where macOS offers it): another viewer, as a tab of this one.
+    override func newWindowForTab(_ sender: Any?) {
+        Self.openViewer(model: model, key: sidebar.selectedKey, from: self, asTab: true)
+    }
+
+    /// A viewer on mailbox `key` (a sidebar key; nil: the one chosen last), beside `from`: as a tab of its
+    /// window, or a window of its own a little below and to the right of it. With no viewer on screen,
+    /// the one kept from the last close comes back instead.
+    @discardableResult
+    static func openViewer(model: AppModel, key: String?, from: MainWindowController?, asTab: Bool) -> MainWindowController {
+        if from?.window?.isVisible != true,
+            let kept = viewers.first(where: { $0.window?.isVisible == false && $0.window?.isMiniaturized == false })
+        {
+            kept.showWindow(nil)
+            if let key { _ = kept.sidebar.select(key: key) }
+            return kept
         }
+        let viewer = MainWindowController(model: model, startKey: key)
+        guard let window = viewer.window else { return viewer }
+        if let source = from?.window {
+            window.setFrame(source.frame, display: false)
+            if asTab {
+                source.addTabbedWindow(window, ordered: .above)
+            } else {
+                window.setFrameTopLeftPoint(NSPoint(x: source.frame.minX + 22, y: source.frame.maxY - 22))
+            }
+        }
+        window.makeKeyAndOrderFront(nil)
+        return viewer
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard Self.viewers.count > 1 else { return }  // the last one stays, hidden
+        Self.viewers.removeAll { $0 === self }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        correspondenceTask?.cancel()
+        sidebar.onOpenInViewer = nil
+        // Its sidebar counted the mailboxes for all: the next viewer's does now.
+        if SidebarViewController.main === sidebar { Self.viewers.first?.sidebar.becomeMain() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -229,6 +305,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             self?.toggle(row, collapse: collapse, inCorrespondence: true)
         }
         sidebar.onEditAccount = { [weak self] id in self?.editAccount(id: id) }
+        sidebar.onOpenInViewer = { [weak self] node, asTab in
+            guard let self else { return }
+            Self.openViewer(model: model, key: node.key, from: self, asTab: asTab)
+        }
         sidebar.onRebuilt = { [weak self] in
             guard let self, followSelectedScope() else { return }
             reloadList(.dataChanged)
@@ -2739,6 +2819,26 @@ extension MainWindowController {
             else { return false }
             return handleKey(event)
         }
+
+        /// One viewer: its window (tabs in its group), mailbox, rows, title, whether its sidebar counts, and
+        /// its Inbox badge.
+        var debugViewer: String {
+            let tabs = window?.tabbedWindows?.count ?? 0
+            let inbox = sidebar.debugBadge(key: "unified.inbox")
+            return "#\(window?.windowNumber ?? 0) visible=\(window?.isVisible == true) tabs=\(tabs) mailbox=\(sidebar.selectedKey ?? "-") rows=\(list.ids.count) title=“\(window?.title ?? "")” counts=\(SidebarViewController.main === sidebar) inbox=\(inbox)"
+        }
+
+        /// As the sidebar's Open in New Tab (true) or Window (false) on the row `key`.
+        func debugOpenInViewer(key: String, asTab: Bool) {
+            guard let node = sidebar.debugNode(key: key) else { return NSLog("MMJ viewers: no row \(key)") }
+            sidebar.onOpenInViewer?(node, asTab)
+        }
+
+        func debugMark(_ id: Int64, unread: Bool) {
+            perform(unread ? .markUnread : .markRead, on: [id])
+        }
+
+        var debugFirstListID: Int64? { list.ids.first }
 
         /// Selects the list's rows in `rows` (as far as the list goes); the list's row count.
         @discardableResult
