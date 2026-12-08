@@ -79,6 +79,13 @@ public actor SyncCoordinator {
     /// JMAP accounts: when push last delivered anything (pings too), and when a sync last succeeded.
     private var lastPushSignal: [String: ContinuousClock.Instant] = [:]
     private var lastSynced: [String: ContinuousClock.Instant] = [:]
+    /// JMAP accounts whose push works are still asked whether anything changed (see
+    /// `JMAPAccountSync.serverChanged`), as push can stay quiet about some changes: this often while the
+    /// app is in use (and 2 minutes after), else every `stateCheckInterval`. A sync counts as a look.
+    private let stateCheckActiveInterval: Duration = .seconds(30)
+    private let stateCheckInterval: Duration = .seconds(120)
+    private var lastLooked: [String: ContinuousClock.Instant] = [:]
+    private var stateCheckTask: Task<Void, Never>?
     private var statuses: [String: AccountSyncStatus] = [:]
     private var running: Set<String> = []
     private var pending: Set<String> = []
@@ -132,6 +139,13 @@ public actor SyncCoordinator {
                 await self?.checkAll()
             }
         }
+        stateCheckTask?.cancel()
+        stateCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                await self?.checkStatesIfDue()
+            }
+        }
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         nonisolated(unsafe) var wasSatisfied = true
@@ -154,6 +168,7 @@ public actor SyncCoordinator {
 
     public func stop() {
         pollTask?.cancel()
+        stateCheckTask?.cancel()
         pathMonitor?.cancel()
         for task in downloadTasks.values { task.cancel() }
         downloadTasks.removeAll()
@@ -179,6 +194,7 @@ public actor SyncCoordinator {
         gmailPollTasks.removeValue(forKey: id)?.cancel()
         gmailWatchTasks.removeValue(forKey: id)?.cancel()
         statuses.removeValue(forKey: id)
+        lastLooked.removeValue(forKey: id)
         pending.remove(id)
     }
 
@@ -203,6 +219,34 @@ public actor SyncCoordinator {
 
     static let pushHealthy: Duration = .seconds(90)  // push pings every 30 s
     static let pushedCheckInterval: Duration = .seconds(1800)
+
+    /// Accounts whose push works are asked whether anything changed that push didn't tell of (accounts
+    /// whose push doesn't work are synced every `fastPollInterval` instead).
+    private func checkStatesIfDue() {
+        let now = ContinuousClock.now
+        let interval = recentlyInUse ? stateCheckActiveInterval : stateCheckInterval
+        for (id, engine) in engines
+        where !running.contains(id) && statuses[id]?.isOffline != true
+            && Self.stateCheckDue(lastSignal: lastPushSignal[id], lastLooked: lastLooked[id], now: now, interval: interval)
+        {
+            lastLooked[id] = now
+            Task { await checkState(id, engine) }
+        }
+    }
+
+    static func stateCheckDue(
+        lastSignal: ContinuousClock.Instant?, lastLooked: ContinuousClock.Instant?, now: ContinuousClock.Instant, interval: Duration
+    ) -> Bool {
+        guard let lastSignal, now - lastSignal < pushHealthy else { return false }
+        return lastLooked.map { now - $0 >= interval } ?? true
+    }
+
+    private func checkState(_ accountId: String, _ engine: JMAPAccountSync) async {
+        // A server that can't be reached is left to push and the timed check, which report it.
+        guard (try? await engine.serverChanged()) == true, !running.contains(accountId) else { return }
+        syncLog.notice("Push didn't tell of a change in \(engine.account.name, privacy: .public): syncing")
+        requestSync(accountId)
+    }
 
     /// Back online: everything syncs, which first makes the changes queued meanwhile, and push and
     /// Gmail's watches waiting to try again (longer after each failure, up to 5 minutes) connect now.
@@ -645,10 +689,14 @@ public actor SyncCoordinator {
     }
 
     /// The app is in use (frontmost) or not: Gmail accounts are checked every 10 s while it is, and for
-    /// 2 minutes after, else every minute. Coming back checks them at once.
+    /// 2 minutes after, else every minute; JMAP accounts are asked for changes push didn't tell of every
+    /// 30 s, else every 2 minutes. Coming back checks them at once.
     public func setInUse(_ active: Bool) {
         if active {
-            if !inUse { for id in gmailEngines.keys { requestSync(id) } }
+            if !inUse {
+                for id in gmailEngines.keys { requestSync(id) }
+                lastLooked.removeAll()
+            }
             inUse = true
             leftAt = nil
         } else if inUse {
@@ -657,10 +705,9 @@ public actor SyncCoordinator {
         }
     }
 
-    private var gmailInterval: Duration {
-        if inUse || leftAt.map({ ContinuousClock.now - $0 < .seconds(120) }) == true { return gmailActivePollInterval }
-        return gmailPollInterval
-    }
+    private var recentlyInUse: Bool { inUse || leftAt.map { ContinuousClock.now - $0 < .seconds(120) } == true }
+
+    private var gmailInterval: Duration { recentlyInUse ? gmailActivePollInterval : gmailPollInterval }
 
     private func checkGmailIfDue(_ accountId: String) {
         guard let last = lastGmailCheck[accountId] else { return requestSync(accountId) }
@@ -721,6 +768,7 @@ public actor SyncCoordinator {
                 }
                 endHeaders(accountId)
                 lastSynced[accountId] = .now
+                lastLooked[accountId] = .now
                 update(accountId, .idle, success: true)
                 // Rules see new mail whole, as MailMate's run once a message is downloaded: its text and
                 // parts (a calendar invite's) are fetched first, 25 at a time, each batch's rules run as
@@ -870,7 +918,7 @@ public actor SyncCoordinator {
                             syncLog.notice("Push working over \(transport.rawValue, privacy: .public) for \(name, privacy: .public)")
                             await self?.setPushWorking(accountId, true, name: name)
                         }
-                        if case .changed = signal { await self?.requestSync(accountId) }
+                        if case .changed = signal, !Self.quietPush { await self?.requestSync(accountId) }
                     }
                 } catch {
                     failure = ErrorText.technical(error)
@@ -898,6 +946,16 @@ public actor SyncCoordinator {
     }
 
     private func pushSignalled(_ accountId: String) { lastPushSignal[accountId] = .now }
+
+    /// MMJ_DEBUG_QUIET_PUSH in a debug build: push tells of no changes, only that it works (as Fastmail's
+    /// does of mail filed in Junk).
+    static var quietPush: Bool {
+        #if DEBUG
+            ProcessInfo.processInfo.environment["MMJ_DEBUG_QUIET_PUSH"] != nil
+        #else
+            false
+        #endif
+    }
 
     /// Fast polling covers an account while its push doesn't work.
     private func setPushWorking(_ accountId: String, _ working: Bool, name: String) {

@@ -273,6 +273,22 @@ public actor JMAPAccountSync {
         }
     }
 
+    /// Whether the server's messages or mailboxes changed since the last sync, in one small request
+    /// (their states, no objects): push can stay quiet about a change (Fastmail's says nothing of mail
+    /// its spam filter files in Junk). False before the first sync has finished.
+    public func serverChanged() async throws -> Bool {
+        guard let emailState = try store.syncState(accountId: account.id, type: "Email"),
+            let mailboxState = try store.syncState(accountId: account.id, type: "Mailbox")
+        else { return false }
+        let accountId = try remoteAccountId(try await client.currentSession())
+        var request = JMAPRequest()
+        let emails = request.call("Email/get", ["accountId": .string(accountId), "ids": [], "properties": .strings(["id"])])
+        let mailboxes = request.call("Mailbox/get", ["accountId": .string(accountId), "ids": [], "properties": .strings(["id"])])
+        let response = try await client.send(request)
+        return try response.decode(GetResponse<Email>.self, emails).state != emailState
+            || response.decode(GetResponse<Mailbox>.self, mailboxes).state != mailboxState
+    }
+
     /// How often the sending identities (with their signatures) are read again, unless push tells of a
     /// change sooner: 10 minutes (MMJ_DEBUG_IDENTITY_INTERVAL seconds in a debug build, for tests).
     static var identityInterval: TimeInterval {
