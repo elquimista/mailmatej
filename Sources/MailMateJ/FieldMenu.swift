@@ -27,12 +27,33 @@ final class FieldMenu: NSObject {
         return "\(op == .is ? "Message is" : "Message is not") \(SmartStatus(rawValue: value)?.title ?? value)"
     }
 
-    /// Builds the menu into `popup`, showing `current`, without the choices `enabled` rejects.
+    /// Installs a lazy menu into `popup`, showing `current` immediately and building the 70+ items
+    /// and submenus on first open (`menuNeedsUpdate`).
     func install(in popup: NSPopUpButton, current: String, title: String, enabled: @escaping (String) -> Bool = { _ in true }) {
         (popup.cell as? NSPopUpButtonCell)?.altersStateOfSelectedItem = false
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let titleItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        menu.addItem(titleItem)
 
+        var populated = false
+        clicks.attach(
+            to: menu,
+            onNeedsUpdate: { [weak self] menu in
+                guard let self, !populated else { return }
+                populated = true
+                self.populate(menu, current: current, titleItem: titleItem, enabled: enabled)
+            },
+            onParent: { [weak self] item in
+                guard item !== titleItem, item.isEnabled, let id = item.representedObject as? String, enabled(id) else { return nil }
+                return { self?.onChoose(id) }
+            }
+        )
+        popup.menu = menu
+        popup.select(titleItem)
+    }
+
+    private func populate(_ menu: NSMenu, current: String, titleItem: NSMenuItem, enabled: (String) -> Bool) {
         func choice(_ title: String, _ id: String) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: #selector(chosen(_:)), keyEquivalent: "")
             item.target = self
@@ -69,55 +90,50 @@ final class FieldMenu: NSObject {
             return items
         }
 
+        let body = NSMenu()
+        body.autoenablesItems = false
         for (title, op) in [("Message is", SmartOperator.is), ("Message is not", .isNot)] {
-            menu.addItem(parent(title, SmartStatus.allCases.map { choice($0.title, "status|\(op.rawValue)|\($0.rawValue)") }))
+            body.addItem(parent(title, SmartStatus.allCases.map { choice($0.title, "status|\(op.rawValue)|\($0.rawValue)") }))
         }
-        menu.addItem(.separator())
+        body.addItem(.separator())
         for header in [SmartField.AddressHeader.from, .recipient, .to, .any] {
-            menu.addItem(parent(header.title, parts(header), id: "field|\(SmartField.address(header, .all).rawValue)"))
+            body.addItem(parent(header.title, parts(header), id: "field|\(SmartField.address(header, .all).rawValue)"))
         }
-        menu.addItem(choice("Subject", "field|\(SmartField.subject.rawValue)"))
-        // MailMate's Date: No Specifier, » Local ▸ and the parts (of when the message arrived).
+        body.addItem(choice("Subject", "field|\(SmartField.subject.rawValue)"))
         func dateParts(local: Bool) -> [NSMenuItem] {
-            // » Local has no Zone, as MailMate's: it would always be this Mac's.
             SmartField.DatePart.allCases.filter { !local || $0 != .zone }
                 .map { choice($0.title, "field|\(SmartField.datePart($0, local: local).rawValue)") }
         }
         let local = [choice("No Specifier", "field|\(SmartField.dateLocal.rawValue)"), .separator()] + dateParts(local: true)
-        menu.addItem(parent("Date", [choice("No Specifier", "field|\(SmartField.date.rawValue)"), .separator(),
+        body.addItem(parent("Date", [choice("No Specifier", "field|\(SmartField.date.rawValue)"), .separator(),
                                      parent("\u{00BB} Local", local, id: "field|\(SmartField.dateLocal.rawValue)")]
                                      + dateParts(local: false),
                             id: "field|\(SmartField.date.rawValue)"))
-        menu.addItem(choice("Filename", "field|\(SmartField.filename.rawValue)"))
-        menu.addItem(.separator())
-        menu.addItem(choice("Tags/Keywords", "field|\(SmartField.keyword.rawValue)"))
-        menu.addItem(.separator())
-        // MailMate's text fields (Message Text, from before, still shows on the conditions that use it).
+        body.addItem(choice("Filename", "field|\(SmartField.filename.rawValue)"))
+        body.addItem(.separator())
+        body.addItem(choice("Tags/Keywords", "field|\(SmartField.keyword.rawValue)"))
+        body.addItem(.separator())
         for field in [SmartField.unquoted, .quoted, .headersOrUnquoted, .headersOrText] {
-            menu.addItem(choice(field.title, "field|\(field.rawValue)"))
+            body.addItem(choice(field.title, "field|\(field.rawValue)"))
         }
-        menu.addItem(.separator())
-        // » Source: No Specifier is the account (clicking Source chooses it), then the mailbox.
-        menu.addItem(parent("\u{00BB} Source", [choice("No Specifier", "field|\(SmartField.account.rawValue)"), .separator(),
+        body.addItem(.separator())
+        body.addItem(parent("\u{00BB} Source", [choice("No Specifier", "field|\(SmartField.account.rawValue)"), .separator(),
                                                choice("Mailbox", "field|\(SmartField.mailbox.rawValue)")],
                             id: "field|\(SmartField.account.rawValue)"))
-        // Content-Type, as MailMate lists it below » Source: the specifiers the parts kept can answer.
-        menu.addItem(parent("Content-Type", [choice("No Specifier", "field|\(SmartField.contentType.rawValue)"), .separator(),
+        body.addItem(parent("Content-Type", [choice("No Specifier", "field|\(SmartField.contentType.rawValue)"), .separator(),
                                             choice("Name", "field|\(SmartField.contentTypeName.rawValue)"),
                                             choice("Subtype", "field|\(SmartField.contentTypeSubtype.rawValue)"),
                                             choice("Type", "field|\(SmartField.contentTypeType.rawValue)")],
                             id: "field|\(SmartField.contentType.rawValue)"))
-        prune(menu, enabled: enabled)
+        prune(body, enabled: enabled)
 
         // The pop-up shows the choice: the ticked top-level item, or a ticked copy first for one in a submenu.
-        let titleItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        if menu.items.contains(where: { $0.state == .on }) {
+        if body.items.contains(where: { $0.state == .on }) {
             titleItem.isHidden = true
-            menu.insertItem(titleItem, at: 0)
         } else {
             titleItem.state = .on
-            let parts = current.split(separator: "|").map(String.init)
-            if parts.count == 2, let (header, part) = SmartField(rawValue: parts[1]).address,
+            let idParts = current.split(separator: "|").map(String.init)
+            if idParts.count == 2, let (header, part) = SmartField(rawValue: idParts[1]).address,
                 part == .name || part == .firstName || part == .lastName
             {
                 let submenu = NSMenu()
@@ -126,17 +142,11 @@ final class FieldMenu: NSObject {
                 nameParts(header).forEach(submenu.addItem)
                 titleItem.submenu = submenu
             }
-            menu.insertItem(titleItem, at: 0)
-            menu.insertItem(.separator(), at: 1)
+            menu.addItem(.separator())
         }
-
-        // Clicking a parent that can be chosen itself (From: No Specifier; Name) chooses it.
-        clicks.attach(to: menu) { [weak self] item in
-            guard item !== titleItem, item.isEnabled, let id = item.representedObject as? String, enabled(id) else { return nil }
-            return { self?.onChoose(id) }
-        }
-        popup.menu = menu
-        popup.select(titleItem)
+        let built = body.items
+        body.removeAllItems()
+        for item in built { menu.addItem(item) }
     }
 
     /// Leaves out what can't be chosen: rejected choices, parents left empty, and the separators that

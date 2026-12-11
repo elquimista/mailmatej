@@ -459,6 +459,10 @@ final class AppModel {
     /// the app reacts instantly, as MailMate does; the server requests follow in the background.
     /// Messages of several accounts are handled per account. Delete moves to Deleted Messages; messages
     /// already there are deleted for good (after `confirmPermanentDelete` agrees).
+    /// When true (during background arrival rule execution), `perform` coalesces its UI refresh via
+    /// `scheduleRefresh` instead of firing uncoalesced `madeHere` refreshes across every tab per action.
+    private var coalesceRuleRefreshes = false
+
     func perform(_ action: MessageAction, on ids: [Int64], confirmPermanentDelete: @escaping (Int) async -> Bool) {
         guard let refs = try? store.refs(ids: ids), !refs.isEmpty else { return }
         var work: [(accountId: String, refs: [MailStore.MessageRef], server: ServerWork)] = []
@@ -469,7 +473,11 @@ final class AppModel {
                 report(error, count: refs.count)
             }
         }
-        refreshNow()
+        if coalesceRuleRefreshes {
+            scheduleRefresh(committed: .now)
+        } else {
+            refreshNow()
+        }
         inBackground { [self] in
             for item in work {
                 do {
@@ -481,17 +489,67 @@ final class AppModel {
         }
     }
 
-    /// Marks every message a mailbox shows as read: here at once, then on the servers.
+    /// Marks every message a mailbox shows as read: off-main for large scopes, then on the servers.
     func markAllRead(_ scope: MessageScope) {
-        guard let ids = try? store.unreadIDs(scope: scope), !ids.isEmpty else { return }
-        perform(.markRead, on: ids) { _ in false }
+        let store = self.store
+        inBackground { [self] in
+            let ids = await Task.detached(priority: .userInitiated) { (try? store.unreadIDs(scope: scope)) ?? [] }.value
+            guard !ids.isEmpty else { return }
+            if ids.count <= 500 {
+                perform(.markRead, on: ids) { _ in false }
+            } else {
+                let refs = await Task.detached(priority: .userInitiated) { (try? store.refs(ids: ids)) ?? [] }.value
+                guard !refs.isEmpty else { return }
+                let grouped = Dictionary(grouping: refs, by: \.accountId)
+                await Task.detached(priority: .userInitiated) {
+                    for (_, group) in grouped {
+                        try? store.setKeyword("$seen", true, messageIds: group.map(\.id))
+                    }
+                }.value
+                refreshNow()
+                for (accountId, group) in grouped {
+                    var server = ServerWork()
+                    server.updates.append((group.map(\.remoteId), ["keywords/$seen": .bool(true)]))
+                    do {
+                        try await send(server, accountId: accountId, refs: group, confirm: { _ in false })
+                    } catch {
+                        report(error, count: group.count)
+                    }
+                }
+            }
+        }
     }
 
-    /// Erases every message a mailbox shows (Empty "Deleted Messages"): gone here at once, then deleted
-    /// for good on the servers.
+    /// Erases every message a mailbox shows (Empty "Deleted Messages"): off-main for large scopes,
+    /// then deleted for good on the servers.
     func emptyMailbox(_ scope: MessageScope) {
-        guard let ids = try? store.messageIDs(scope: scope), !ids.isEmpty else { return }
-        perform(.deletePermanently, on: ids) { _ in true }  // asked before
+        let store = self.store
+        inBackground { [self] in
+            let ids = await Task.detached(priority: .userInitiated) { (try? store.messageIDs(scope: scope)) ?? [] }.value
+            guard !ids.isEmpty else { return }
+            if ids.count <= 500 {
+                perform(.deletePermanently, on: ids) { _ in true }  // asked before
+            } else {
+                let refs = await Task.detached(priority: .userInitiated) { (try? store.refs(ids: ids)) ?? [] }.value
+                guard !refs.isEmpty else { return }
+                let grouped = Dictionary(grouping: refs, by: \.accountId)
+                await Task.detached(priority: .userInitiated) {
+                    for (accountId, group) in grouped {
+                        try? store.deleteMessages(accountId: accountId, remoteIds: group.map(\.remoteId))
+                    }
+                }.value
+                refreshNow()
+                for (accountId, group) in grouped {
+                    var server = ServerWork()
+                    server.deleteForGood = group
+                    do {
+                        try await send(server, accountId: accountId, refs: group, confirm: { _ in true })
+                    } catch {
+                        report(error, count: group.count)
+                    }
+                }
+            }
+        }
     }
 
     /// What's left for the server once the local change is made.
@@ -731,14 +789,30 @@ final class AppModel {
 
     // MARK: Rules
 
-    /// Runs the rules on newly arrived messages, as MailMate does: each rule of a mailbox the messages
-    /// are in, in order, on those meeting its conditions (see `runRule`). A message one rule moves
-    /// isn't touched by later rules.
+    /// Runs the rules on newly arrived messages off the main thread for SQL matching, coalescing any
+    /// resulting UI refreshes so arrival rules don't trigger uncoalesced reloads across every tab.
     func runRules(accountId: String, remoteIds: [String]) {
-        guard let rules = try? store.rules(), rules.contains(where: \.definition.enabled),
-            let ids = try? store.messageIDs(accountId: accountId, remoteIds: remoteIds), !ids.isEmpty
-        else { return }
-        run(rules, on: ids)
+        let store = self.store
+        Task { [weak self] in
+            let prepared: (rules: [RuleRecord], ids: [Int64])? = await Task.detached(priority: .utility) {
+                guard let rules = try? store.rules(), rules.contains(where: \.definition.enabled),
+                    let ids = try? store.messageIDs(accountId: accountId, remoteIds: remoteIds), !ids.isEmpty
+                else { return nil }
+                // Pre-check whether any top-level rule matches before hopping back to MainActor.
+                var anyMatch = false
+                for rule in rules where rule.parentId == nil && rule.definition.enabled {
+                    if let matched = try? store.messages(ids, matching: rule, anywhere: false), !matched.isEmpty {
+                        anyMatch = true
+                        break
+                    }
+                }
+                return anyMatch ? (rules, ids) : nil
+            }.value
+            guard let self, let prepared else { return }
+            coalesceRuleRefreshes = true
+            defer { coalesceRuleRefreshes = false }
+            run(prepared.rules, on: prepared.ids)
+        }
     }
 
     /// Mailbox › Apply Rules of “…”, as MailMate's: a mailbox's own rules on messages of the list shown

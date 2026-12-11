@@ -146,29 +146,49 @@ enum MailboxColors {
         return false
     }
 
-    /// The text color of each of these messages, in the list of the mailbox `viewing`, that is in a
-    /// mailbox using its color in the message list: that mailbox itself or one inside it (a color shows
-    /// only in lists containing its mailbox). A message in several gets the innermost one's.
-    static func listColors(for ids: [Int64], store: MailStore, viewing: String?) -> [Int64: NSColor] {
-        guard let viewing else { return [:] }
+    /// Pre-resolved `(scope, color)` queries for `viewing`, innermost first, computed on main from cached
+    /// sidebar metadata so `resolveListColors` can run off the main thread without touching main-only maps.
+    static func listColorQueries(viewing: String?) -> [(scope: MessageScope, color: NSColor)] {
+        guard let viewing else { return [] }
+        let colored = listColoredKeys
+        guard !colored.isEmpty else { return [] }
         func depth(_ key: String) -> Int {
             var n = 0
             var k = key
             while let parent = parents[k], n < 64 { k = parent; n += 1 }
             return n
         }
-        let keys = listColoredKeys.filter { isWithin($0, viewing) }.sorted { depth($0) > depth($1) }
-        guard !keys.isEmpty, !ids.isEmpty else { return [:] }
+        let keys = colored.filter { isWithin($0, viewing) }.sorted { depth($0) > depth($1) }
+        var queries: [(scope: MessageScope, color: NSColor)] = []
+        queries.reserveCapacity(keys.count)
+        for key in keys {
+            guard let scope = scopes[key], let chosen = color(for: key), chosen != .accent else { continue }
+            queries.append((scope, chosen.tint ?? .labelColor))
+        }
+        return queries
+    }
+
+    /// Evaluates pre-resolved color queries against `store` (safe to call off the main thread).
+    static func resolveListColors(
+        for ids: [Int64], store: MailStore, queries: [(scope: MessageScope, color: NSColor)]
+    ) -> [Int64: NSColor] {
+        guard !queries.isEmpty, !ids.isEmpty else { return [:] }
         var colors: [Int64: NSColor] = [:]
         var left = ids
-        for key in keys {
-            guard !left.isEmpty, let scope = scopes[key], let inList = try? store.ids(left, in: scope), !inList.isEmpty else { continue }
-            guard let chosen = color(for: key), chosen != .accent else { continue }  // greyed out for Accent
-            let color = chosen.tint ?? .labelColor
-            for id in inList { colors[id] = color }
-            left.removeAll { inList.contains($0) }
+        for query in queries {
+            guard !left.isEmpty, let inList = try? store.ids(left, in: query.scope), !inList.isEmpty else { continue }
+            for id in inList { colors[id] = query.color }
+            let hit = Set(inList)
+            left.removeAll { hit.contains($0) }
         }
         return colors
+    }
+
+    /// The text color of each of these messages, in the list of the mailbox `viewing`, that is in a
+    /// mailbox using its color in the message list: that mailbox itself or one inside it (a color shows
+    /// only in lists containing its mailbox). A message in several gets the innermost one's.
+    static func listColors(for ids: [Int64], store: MailStore, viewing: String?) -> [Int64: NSColor] {
+        resolveListColors(for: ids, store: store, queries: listColorQueries(viewing: viewing))
     }
 
     static func set(_ color: MailboxColor, for key: String) {

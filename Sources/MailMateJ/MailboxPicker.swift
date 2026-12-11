@@ -26,6 +26,8 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private let all: [Choice]
+    private let prepared: [FuzzyMatch.Prepared]
+    private var scratch = FuzzyMatch.Scratch()
     private var shown: [Choice]
     private let onChoose: (Choice) -> Void
     private let onCreate: ((String, Choice) -> Void)?
@@ -55,9 +57,10 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard !choices.isEmpty else { return NSSound.beep() }
         open?.close()
         let recents = UserDefaults.standard.stringArray(forKey: recentsKey) ?? []
+        let recentSet = Set(recents)
         let byKey = Dictionary(choices.map { ($0.node.key, $0) }, uniquingKeysWith: { a, _ in a })
         let first = recents.compactMap { byKey[$0] }
-        let ordered = first + choices.filter { !recents.contains($0.node.key) }
+        let ordered = first + choices.filter { !recentSet.contains($0.node.key) }
         let picker = MailboxPicker(
             choices: ordered, title: title, recentsKey: recentsKey, counter: counter, onChoose: onChoose, onCreate: onCreate)
         open = picker
@@ -75,6 +78,9 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         onChoose: @escaping (Choice) -> Void, onCreate: ((String, Choice) -> Void)?
     ) {
         all = choices
+        prepared = choices.map { choice in
+            FuzzyMatch.Prepared([choice.subtitle + " " + choice.title, choice.title + " " + choice.subtitle, choice.path])
+        }
         shown = choices
         self.recentsKey = recentsKey
         self.counter = counter
@@ -214,12 +220,20 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSSearchField) === field else { return }
         // Letters in order, as MailMate matches ("postin" finds postmaster@…'s Inbox), best first.
-        let query = field.stringValue
-        shown = query.trimmingCharacters(in: .whitespaces).isEmpty ? all : all.enumerated().compactMap { index, choice in
-            FuzzyMatch.score(query, in: [
-                choice.subtitle + " " + choice.title, choice.title + " " + choice.subtitle, choice.path,
-            ]).map { (score: $0, index: index, choice: choice) }
-        }.sorted { ($0.score, $0.index) < ($1.score, $1.index) }.map(\.choice)
+        let query = FuzzyMatch.Query(field.stringValue)
+        if query.isEmpty {
+            shown = all
+        } else {
+            var matches: [(score: Int, index: Int, choice: Choice)] = []
+            matches.reserveCapacity(min(all.count, 64))
+            for index in all.indices {
+                if let score = FuzzyMatch.score(query, in: prepared[index], scratch: &scratch) {
+                    matches.append((score, index, all[index]))
+                }
+            }
+            matches.sort { ($0.score, $0.index) < ($1.score, $1.index) }
+            shown = matches.map(\.choice)
+        }
         table.reloadData()
         select(0)
     }
@@ -318,7 +332,13 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { PickerRowView() }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let id = NSUserInterfaceItemIdentifier("picker.row")
+        if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? PickerRowView { return reused }
+        let rowView = PickerRowView()
+        rowView.identifier = id
+        return rowView
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("choice")

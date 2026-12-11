@@ -4,7 +4,7 @@ import MailStore
 /// What the rule editors offer: the mailboxes to pick (the sidebar's, without the smart mailbox being
 /// edited and those inside it, which would refer to themselves), accounts, and values to suggest.
 @MainActor
-struct SmartRuleContext {
+final class SmartRuleContext {
     struct Mailbox {
         var key: String
         var title: String
@@ -21,6 +21,10 @@ struct SmartRuleContext {
     /// The smart mailbox being edited and those inside it: shown greyed out, as they'd refer to themselves.
     let disabledKeys: Set<String>
     let accounts: [(id: String, name: String)]
+    private let accountOfKey: [String: String]
+    private var cachedSourceAccounts: (generation: Int, accounts: Set<String>?)?
+    private var cachedConditionRoots: (generation: Int, roots: [SidebarNode])?
+    private var cachedOtherKeywords: [String]?
 
     /// For a smart mailbox's tabs (`smartID`), or a rule of the mailbox `mailboxKey` (values come from it).
     init(model: AppModel, editing smartID: Int64, mailboxKey: String? = nil) {
@@ -28,8 +32,10 @@ struct SmartRuleContext {
         self.smartID = smartID
         self.mailboxKey = mailboxKey
         var list: [Mailbox] = []
+        var byKey: [String: String] = [:]
         func add(_ nodes: [SidebarNode], depth: Int, path: [String] = []) {
             for node in nodes {
+                if let key = node.scope?.key, let account = node.accountId { byKey[key] = account }
                 if node.kind == .header {
                     add(node.children, depth: depth)
                     continue
@@ -48,6 +54,7 @@ struct SmartRuleContext {
         roots = SidebarViewController.currentTree(model: model)
         add(roots, depth: 0)
         mailboxes = list
+        accountOfKey = byKey
         var disabled: Set<String> = []
         func disable(_ nodes: [SidebarNode], inside: Bool) {
             for node in nodes {
@@ -64,29 +71,30 @@ struct SmartRuleContext {
     /// The accounts the Mailboxes tab brings in (as it is now), following Any, All and None as the smart
     /// mailbox does; nil when that is every account (or it picks nothing), so any can be meant.
     func sourceAccounts() -> Set<String>? {
-        let smarts = (try? model.store.smartMailboxes()) ?? []
-        let sources = mailboxKey.map { SmartSources(scopes: [$0]) } ?? smarts.first { $0.id == smartID }?.definition.sources
-        var accountOf: [String: String] = [:]
-        func walk(_ nodes: [SidebarNode]) {
-            for node in nodes {
-                if let key = node.scope?.key, let account = node.accountId { accountOf[key] = account }
-                walk(node.children)
-            }
-        }
-        walk(roots)
+        let gen = model.store.smartCatalogGeneration
+        if let cached = cachedSourceAccounts, cached.generation == gen { return cached.accounts }
+        let smarts = model.store.cachedSmartMailboxes()
+        let smartsByID = Dictionary(uniqueKeysWithValues: smarts.map { ($0.id, $0) })
+        let sources = mailboxKey.map { SmartSources(scopes: [$0]) } ?? smartsByID[smartID]?.definition.sources
         // A mailbox that isn't one account's (All Messages, Inbox, Flagged) brings in every account:
         // "Any of Alice's Inbox, All Messages" can be any account's mail.
         let everyAccount = Set(accounts.map(\.id))
         func leaf(_ key: String, depth: Int) -> Set<String> {
-            if let account = accountOf[key] { return [account] }
+            if let account = accountOfKey[key] { return [account] }
             // Another smart mailbox: the accounts its own Mailboxes tab brings in.
             guard depth < 8, case .smart(let id)? = MessageScope(key: key),
-                let inner = smarts.first(where: { $0.id == id })?.definition.sources
+                let inner = smartsByID[id]?.definition.sources
             else { return everyAccount }
             return inner.namedAccounts { leaf($0, depth: depth + 1) } ?? everyAccount
         }
-        guard let named = sources?.namedAccounts(bringingIn: { leaf($0, depth: 0) }), named != everyAccount else { return nil }
-        return named
+        let result: Set<String>?
+        if let named = sources?.namedAccounts(bringingIn: { leaf($0, depth: 0) }), named != everyAccount {
+            result = named
+        } else {
+            result = nil
+        }
+        cachedSourceAccounts = (gen, result)
+        return result
     }
 
     /// The » Source pop-up's accounts: those the Mailboxes tab brings in (all when it names none), and
@@ -99,7 +107,12 @@ struct SmartRuleContext {
     /// The sidebar's sections for a Mailbox condition's menu: only the accounts the Mailboxes tab brings
     /// in and their mailboxes are offered; all of them when it names none.
     func conditionRoots() -> [SidebarNode] {
-        guard let named = sourceAccounts() else { return roots }
+        let gen = model.store.smartCatalogGeneration
+        if let cached = cachedConditionRoots, cached.generation == gen { return cached.roots }
+        guard let named = sourceAccounts() else {
+            cachedConditionRoots = (gen, roots)
+            return roots
+        }
         // Copies (the sidebar's nodes stay as they are) without other accounts' rows, wherever they are:
         // under Sources, and each special mailbox's per-account ones (Inbox ‣ Carol).
         func limited(_ nodes: [SidebarNode]) -> [SidebarNode] {
@@ -110,11 +123,18 @@ struct SmartRuleContext {
                 return copy
             }
         }
-        return limited(roots)
+        let filtered = limited(roots)
+        cachedConditionRoots = (gen, filtered)
+        return filtered
     }
 
     /// Keywords on the mail besides the standard ones (the keyword menu's "Other").
-    var otherKeywords: [String] { (try? model.store.otherKeywords()) ?? [] }
+    var otherKeywords: [String] {
+        if let cached = cachedOtherKeywords { return cached }
+        let loaded = (try? model.store.otherKeywords()) ?? []
+        cachedOtherKeywords = loaded
+        return loaded
+    }
 
     /// Values for an "is" combo box, as MailMate's: the field's values among the messages the smart
     /// mailbox's Mailboxes tab selects (as it is now, so changes there show), A to Z. Read off the main
@@ -122,11 +142,15 @@ struct SmartRuleContext {
     @MainActor func suggestions(_ field: SmartField) async -> [String] {
         guard field.kind == .text, !field.isFullText else { return [] }
         let sources = mailboxKey.map { SmartSources(scopes: [$0]) }
-            ?? (try? model.store.smartMailboxes())?.first { $0.id == smartID }?.definition.sources ?? SmartSources(scopes: [])
+            ?? model.store.cachedSmartMailboxes().first { $0.id == smartID }?.definition.sources ?? SmartSources(scopes: [])
         let key = SuggestionsKey(field: field, sources: sources)
         if let kept = Self.suggestions[key], kept.at.duration(to: .now) < .seconds(300) { return kept.values }
+        if let inFlight = Self.inFlightSuggestions[key] { return await inFlight.value }
         let store = model.store
-        let values = await Task.detached(priority: .userInitiated) { (try? store.fieldValues(field, sources: sources)) ?? [] }.value
+        let task = Task.detached(priority: .userInitiated) { (try? store.fieldValues(field, sources: sources)) ?? [] }
+        Self.inFlightSuggestions[key] = task
+        let values = await task.value
+        Self.inFlightSuggestions[key] = nil
         Self.suggestions[key] = (values, .now)
         return values
     }
@@ -137,6 +161,7 @@ struct SmartRuleContext {
     }
 
     @MainActor private static var suggestions: [SuggestionsKey: (values: [String], at: ContinuousClock.Instant)] = [:]
+    @MainActor private static var inFlightSuggestions: [SuggestionsKey: Task<[String], Never>] = [:]
 
 }
 
@@ -780,7 +805,8 @@ final class SmartRuleEditor: NSView, NSComboBoxDelegate, NSComboBoxDataSource, N
         var at = index
         if old === parent, from < index { at -= 1 }  // its own place no longer counts
         guard !(old === parent && at == from) else { return }  // dropped where it was
-        rebuildAll()  // keeps what's typed before the rows change
+        // Sync any typed field values before re-parenting, then rebuild once.
+        for r in flatten() where !r.isCompound && r.op.takesValue && r.valueControl != nil { r.value = currentValue(r) }
         old.children.remove(at: from)
         row.parent = parent
         parent.children.insert(row, at: min(at, parent.children.count))
@@ -970,6 +996,7 @@ final class SmartRuleEditor: NSView, NSComboBoxDelegate, NSComboBoxDataSource, N
             guard let popup = fieldPopup ?? valuePopup as? NSPopUpButton,
                 let menu = popup.menu
             else { return NSLog("MMJ menu: none") }
+            menu.delegate?.menuNeedsUpdate?(menu)
             var lines: [String] = ["title: \(popup.titleOfSelectedItem ?? popup.itemArray.first?.title ?? "")"]
             func walk(_ menu: NSMenu, _ depth: Int) {
                 for item in menu.items.dropFirst(depth == 0 && popup.menu?.items.first?.isHidden == true ? 1 : 0) {

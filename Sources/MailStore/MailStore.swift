@@ -334,6 +334,25 @@ public final class MailStore: Sendable {
         }
     }
 
+    /// All enabled JMAP identities keyed by lowercased email (first by account sort order), for fast UI lookups.
+    public func jmapIdentitiesByEmail() throws -> [String: SignatureRecord.Server] {
+        try dbPool.read { db in
+            var result: [String: SignatureRecord.Server] = [:]
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT i.accountId, i.remoteId, i.email FROM identity i JOIN account a ON a.id = i.accountId
+                WHERE a.isEnabled AND a.kind <> ? ORDER BY a.sortOrder
+                """, arguments: [AccountRecord.gmailKind])
+            for row in rows {
+                let email: String = row["email"]
+                let key = email.lowercased()
+                if result[key] == nil {
+                    result[key] = SignatureRecord.Server(accountId: row["accountId"], identityId: row["remoteId"], email: email)
+                }
+            }
+            return result
+        }
+    }
+
     /// Puts a signature back where it's kept: on this Mac, or as its identity's.
     public func saveSignatureAnywhere(_ signature: SignatureRecord) throws {
         if let server = signature.server {
@@ -464,7 +483,9 @@ public final class MailStore: Sendable {
 
     /// All of the user's own addresses, across accounts.
     public func myAddresses() throws -> Set<String> {
-        try dbPool.read { db in
+        let generation = identityCache.generation
+        if let kept = identityCache.addresses(at: generation) { return kept }
+        let result = try dbPool.read { db in
             var set = Set(try String.fetchAll(db, sql: "SELECT email FROM identity"))
             for name in try String.fetchAll(db, sql: "SELECT username FROM account") where name.contains("@") {
                 set.insert(name.lowercased())
@@ -474,6 +495,8 @@ public final class MailStore: Sendable {
             }
             return set
         }
+        identityCache.keepAddresses(result, at: generation)
+        return result
     }
 
     // MARK: Mailboxes
@@ -1196,6 +1219,34 @@ public final class MailStore: Sendable {
                 db, sql: "SELECT COALESCE(SUM(m.downloadState = 1), 0) AS done, COUNT(*) AS total FROM message m WHERE \(filter)",
                 arguments: StatementArguments(args))
             return (row?["done"] ?? 0, row?["total"] ?? 0)
+        }
+    }
+
+    /// Returns `(downloaded, total)` only when `scope` actually has messages still pending download
+    /// (`downloadState = 0`), short-circuiting via `message_download_pending` when none are pending.
+    public func pendingDownloadCounts(scope: MessageScope) throws -> (downloaded: Int, total: Int)? {
+        let (filter, args) = filterParts(scope: scope, search: nil)
+        return try dbPool.read { db in
+            let pending = try Int.fetchOne(
+                db, sql: "SELECT COUNT(*) FROM message m WHERE m.downloadState = 0 AND (\(filter))",
+                arguments: StatementArguments(args)) ?? 0
+            guard pending > 0 else { return nil }
+            let total = try Int.fetchOne(
+                db, sql: "SELECT COUNT(*) FROM message m WHERE \(filter)",
+                arguments: StatementArguments(args)) ?? 0
+            return (max(0, total - pending), total)
+        }
+    }
+
+    /// Which of `ids` are unread (`isSeen = 0`), queried via `json_each` without loading the whole store.
+    public func unreadIDs(among ids: [Int64]) throws -> Set<Int64> {
+        guard !ids.isEmpty else { return [] }
+        let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
+        return try dbPool.read { db in
+            Set(try Int64.fetchAll(
+                db,
+                sql: "SELECT m.id FROM json_each(?) j CROSS JOIN message m ON m.id = j.value WHERE NOT m.isSeen",
+                arguments: [list]))
         }
     }
 
@@ -2708,6 +2759,7 @@ final class IdentityCache: @unchecked Sendable {
     private let lock = NSLock()
     private var changes = 0
     private var kept: (generation: Int, identities: [IdentityRecord])?
+    private var keptAddresses: (generation: Int, addresses: Set<String>)?
 
     var generation: Int { lock.withLock { changes } }
 
@@ -2719,10 +2771,19 @@ final class IdentityCache: @unchecked Sendable {
         lock.withLock { if changes == generation { kept = (generation, identities) } }
     }
 
+    func addresses(at generation: Int) -> Set<String>? {
+        lock.withLock { keptAddresses.flatMap { $0.generation == generation && changes == generation ? $0.addresses : nil } }
+    }
+
+    func keepAddresses(_ addresses: Set<String>, at generation: Int) {
+        lock.withLock { if changes == generation { keptAddresses = (generation, addresses) } }
+    }
+
     func invalidate() {
         lock.withLock {
             changes += 1
             kept = nil
+            keptAddresses = nil
         }
     }
 }

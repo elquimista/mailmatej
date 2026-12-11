@@ -20,17 +20,51 @@ final class MailboxMenu: NSObject {
         choosable: @escaping (String) -> Bool = { _ in true }
     ) -> NSMenu {
         let menu = NSMenu()
-        clicks.attach(to: menu) { [weak self] item in
-            guard let key = item.representedObject as? String, choosable(key) else { return nil }
-            return { self?.choose(key) }
-        }
+        menu.autoenablesItems = false
         let titleItem = NSMenuItem(title: "None", action: nil, keyEquivalent: "")  // The pull-down's own title.
+        // Resolve only the selected mailbox's title/icon eagerly; defer building the full menu tree
+        // until the user actually clicks the pull-down (`menuNeedsUpdate`).
+        func findSelected(_ nodes: [SidebarNode], path: [SidebarNode]) -> Bool {
+            for node in nodes where Self.isListed(node) {
+                if node.scope?.key == selection {
+                    titleItem.title = title?(node, path) ?? node.title
+                    titleItem.image = MailboxColors.menuImage(key: node.key, symbol: node.symbol)
+                    return true
+                }
+                if findSelected(node.children, path: path + [node]) { return true }
+            }
+            return false
+        }
+        for root in roots {
+            if findSelected(root.children, path: []) { break }
+        }
         menu.addItem(titleItem)
+
+        var populated = false
+        clicks.attach(
+            to: menu,
+            onNeedsUpdate: { [weak self] menu in
+                guard let self, !populated else { return }
+                populated = true
+                self.populate(menu, roots: roots, selection: selection, disabled: disabled, title: title, titleItem: titleItem)
+            },
+            onParent: { [weak self] item in
+                guard let key = item.representedObject as? String, choosable(key) else { return nil }
+                return { self?.choose(key) }
+            }
+        )
+        return menu
+    }
+
+    private func populate(
+        _ menu: NSMenu, roots: [SidebarNode], selection: String, disabled: Set<String>,
+        title: ((SidebarNode, [SidebarNode]) -> String)?, titleItem: NSMenuItem
+    ) {
         func menuItem(for node: SidebarNode, path: [SidebarNode]) -> NSMenuItem {
             let item = NSMenuItem(title: node.title, action: #selector(chosen(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = node.scope?.key
-            item.image = MailboxColors.menuImage(key: node.key, symbol: node.symbol)  // the symbol chosen for it
+            item.image = MailboxColors.menuImage(key: node.key, symbol: node.symbol)
             if let key = node.scope?.key, disabled.contains(key) {
                 item.isEnabled = false
                 item.action = nil
@@ -40,7 +74,7 @@ final class MailboxMenu: NSObject {
                 titleItem.title = title?(node, path) ?? node.title
                 titleItem.image = item.image
             }
-            let children = node.children.filter(Self.isListed)
+            let children = node.children.filter { Self.isListed($0) }
             if !children.isEmpty {
                 let submenu = NSMenu()
                 submenu.delegate = clicks
@@ -50,18 +84,16 @@ final class MailboxMenu: NSObject {
             }
             return item
         }
-        menu.autoenablesItems = false
         for root in roots {
             if root !== roots.first { menu.addItem(.separator()) }
             menu.addItem(.sectionHeader(title: root.title))
             for node in root.children where Self.isListed(node) { menu.addItem(menuItem(for: node, path: [])) }
         }
-        return menu
     }
 
     /// Dynamic submailboxes (a smart mailbox's, a special mailbox's per value) come and go with the
     /// mail, so they aren't offered.
-    private static func isListed(_ node: SidebarNode) -> Bool {
+    private nonisolated static func isListed(_ node: SidebarNode) -> Bool {
         switch node.scope?.base {
         case .smartValue?, .smartAccount?, .smartAccountValue?, .value?, nil: false
         default: true
@@ -82,7 +114,8 @@ final class MailboxMenu: NSObject {
 /// menu's submenus too.
 @MainActor
 final class MenuParentClicks: NSObject, NSMenuDelegate {
-    private var onParent: (NSMenuItem) -> (() -> Void)? = { _ in nil }
+    private var onParent: @MainActor (NSMenuItem) -> (@MainActor () -> Void)? = { _ in nil }
+    private var onNeedsUpdate: (@MainActor (NSMenu) -> Void)?
     private weak var rootMenu: NSMenu?
     private var highlighted: NSMenuItem?
     private var timer: Timer?
@@ -90,10 +123,18 @@ final class MenuParentClicks: NSObject, NSMenuDelegate {
     private var openingClick = false
 
     /// `onParent` returns what choosing the item does, or nil if it can't be chosen.
-    func attach(to menu: NSMenu, onParent: @escaping (NSMenuItem) -> (() -> Void)?) {
+    /// `onNeedsUpdate` populates lazy menus on first open.
+    func attach(to menu: NSMenu, onNeedsUpdate: (@MainActor (NSMenu) -> Void)? = nil, onParent: @MainActor @escaping (NSMenuItem) -> (@MainActor () -> Void)?) {
         menu.delegate = self
         rootMenu = menu
+        self.onNeedsUpdate = onNeedsUpdate
         self.onParent = onParent
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === rootMenu, let populate = onNeedsUpdate else { return }
+        onNeedsUpdate = nil
+        populate(menu)
     }
 
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {

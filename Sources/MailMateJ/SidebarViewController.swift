@@ -572,14 +572,18 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// same, else the outline reloaded, keeping expansion and selection.
     private func apply(_ fresh: [SidebarNode]) {
         defer { if Self.main === self { NotificationCenter.default.post(name: Self.treeDidChange, object: self) } }
+        var freshScopes: [String: MessageScope] = [:]
+        var freshParents: [String: String] = [:]
         func record(_ nodes: [SidebarNode], parent: String?) {
             for n in nodes {
-                if let scope = n.scope { MailboxColors.scopes[n.key] = scope }
-                MailboxColors.parents[n.key] = parent
+                if let scope = n.scope { freshScopes[n.key] = scope }
+                if let parent { freshParents[n.key] = parent }
                 record(n.children, parent: n.key)
             }
         }
         record(fresh, parent: nil)
+        MailboxColors.scopes = freshScopes
+        MailboxColors.parents = freshParents
         // Usually only counts and states changed: update the rows in place, so nothing is reloaded or
         // re-expanded (which made expanding a row stutter while mail synced). Rebuild when rows come or go.
         if Self.keys(fresh) == Self.keys(roots) {
@@ -1874,7 +1878,15 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let read = NSMenuItem(title: "Mark All Messages as Read", action: #selector(markAllReadClicked(_:)), keyEquivalent: "")
         read.target = self
         read.representedObject = node
-        if ((try? model.store.count(scope: scope, counting: .unread)) ?? 0) == 0 { read.action = nil }
+        let unread: Int
+        if let counted = (Self.main?.smartCounter ?? smartCounter)?.unreadCount(scope: scope) {
+            unread = counted
+        } else if node.badge > 0, DisplayedCounts.kind(for: node.key) == .unread {
+            unread = node.badge
+        } else {
+            unread = (try? model.store.count(scope: scope, counting: .unread)) ?? 0
+        }
+        if unread == 0 { read.action = nil }
         return [read] + (emptyItem(node).map { [$0] } ?? [])
     }
 
@@ -2047,9 +2059,17 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         panel.orderFront(nil)
     }
 
+    private var pendingCustomColorTask: Task<Void, Never>?
+
     @objc private func customColorChanged(_ panel: NSColorPanel) {
         guard let key = customColorKey else { return }
-        MailboxColors.set(.custom(panel.color), for: key)
+        let color = panel.color
+        pendingCustomColorTask?.cancel()
+        pendingCustomColorTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            MailboxColors.set(.custom(color), for: key)
+        }
     }
 
     // MARK: Symbol

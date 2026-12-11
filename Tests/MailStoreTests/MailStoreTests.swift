@@ -1547,6 +1547,51 @@ import Testing
         }
         #expect(Set(kws) == Set(["$seen", "$flagged", "$custom"]))
     }
+
+    @Test func phase4FuzzyPreparedCachingPendingCountsAndUnreadChunk() throws {
+        // 1. FuzzyMatch.Prepared + Query + Scratch matches FuzzyMatch.score across ASCII & Unicode inputs.
+        let candidates = [
+            ["postmaster@mail.example Inbox", "Inbox postmaster@mail.example", "postmaster ▸ Inbox"],
+            ["peter.ostwald@xample.com Inbox", "Inbox peter.ostwald@xample.com", "peter ▸ Inbox"],
+            ["Café Archive", "Archive Café", "Work ▸ Café Archive"],
+            ["Unified Search Results"],
+        ]
+        let prepared = candidates.map(FuzzyMatch.Prepared.init)
+        var scratch = FuzzyMatch.Scratch()
+        for q in ["", "postin", "post in", "inpost", "postzin", "café", "arch", "CAF ARCH"] {
+            let parsed = FuzzyMatch.Query(q)
+            for (texts, prep) in zip(candidates, prepared) {
+                #expect(FuzzyMatch.score(parsed, in: prep, scratch: &scratch) == FuzzyMatch.score(q, in: texts))
+            }
+        }
+
+        // 2. myAddresses() caching + invalidation on replaceIdentities & jmapIdentitiesByEmail().
+        #expect(try store.myAddresses() == ["me@example.com"])
+        try store.replaceIdentities(accountId: "acc", [
+            (remoteId: "id1", name: "Me", email: "Alias@Example.com"),
+            (remoteId: "id2", name: "Work", email: "work@example.com"),
+        ])
+        #expect(try store.myAddresses() == ["me@example.com", "alias@example.com", "work@example.com"])
+        let jmapByEmail = try store.jmapIdentitiesByEmail()
+        #expect(jmapByEmail["alias@example.com"]?.identityId == "id1")
+        #expect(jmapByEmail["work@example.com"]?.identityId == "id2")
+
+        // 3. pendingDownloadCounts short-circuits to nil when nothing is pending, and unreadIDs(among:) scopes cleanly.
+        try store.upsertMessages(accountId: "acc", [
+            message("p1", from: "a@x.com", at: 100),
+            message("p2", from: "b@x.com", at: 200, keywords: ["$seen"]),
+        ])
+        let ids = try store.messageIDsByRemoteID(accountId: "acc", remoteIds: ["p1", "p2"])
+        let c0 = try #require(try store.pendingDownloadCounts(scope: .allMessages))
+        #expect(c0 == (0, 2))
+        try store.setDownloadState(1, messageIds: [ids["p1"]!])
+        let c1 = try #require(try store.pendingDownloadCounts(scope: .allMessages))
+        #expect(c1 == (1, 2))
+        try store.setDownloadState(1, messageIds: [ids["p2"]!])
+        #expect(try store.pendingDownloadCounts(scope: .allMessages) == nil)
+        #expect(try store.unreadIDs(among: [ids["p1"]!, ids["p2"]!]) == [ids["p1"]!])
+        #expect(try store.unreadIDs(among: []).isEmpty)
+    }
 }
 
 final class Counter: @unchecked Sendable {

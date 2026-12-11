@@ -234,7 +234,12 @@ final class RulesPane: NSObject, EditorPane, NSOutlineViewDataSource, NSOutlineV
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let id = (item as? NSNumber)?.int64Value, let rule = rules.first(where: { $0.id == id }) else { return nil }
-        let cell = RuleListCell()
+        let cellId = NSUserInterfaceItemIdentifier("rule.list.cell")
+        let cell = outlineView.makeView(withIdentifier: cellId, owner: self) as? RuleListCell ?? {
+            let v = RuleListCell()
+            v.identifier = cellId
+            return v
+        }()
         cell.checkbox.state = rule.definition.enabled ? .on : .off
         cell.checkbox.target = self
         cell.checkbox.action = #selector(ruleToggled(_:))
@@ -278,12 +283,12 @@ final class RulesPane: NSObject, EditorPane, NSOutlineViewDataSource, NSOutlineV
         let label = NSTextField(labelWithString: "Description:")
         label.sizeToFit()
         descriptionField.stringValue = rule.definition.name
-        let conditionsEditor = SmartRuleEditor(
-            kind: .conditions, context: SmartRuleContext(model: model, editing: -1, mailboxKey: mailboxKey))
+        let ruleContext = SmartRuleContext(model: model, editing: -1, mailboxKey: mailboxKey)
+        let conditionsEditor = SmartRuleEditor(kind: .conditions, context: ruleContext)
         conditionsEditor.onChange = { [weak self] _ in self?.changed() }
         conditionsEditor.onResize = { [weak self] in self?.layoutDetail() }
         conditionsEditor.load(rule.definition.condition)
-        let actionsEditor = RuleActionEditor(context: SmartRuleContext(model: model, editing: -1, mailboxKey: mailboxKey))
+        let actionsEditor = RuleActionEditor(context: ruleContext)
         actionsEditor.onChange = { [weak self] in self?.changed() }
         actionsEditor.onResize = { [weak self] in self?.layoutDetail() }
         actionsEditor.load(rule.definition.actions)

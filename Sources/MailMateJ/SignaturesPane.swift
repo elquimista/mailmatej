@@ -61,6 +61,7 @@ final class SignaturesPane: NSViewController, NSTableViewDataSource, NSTableView
     private let table = NSTableView()
     private let removeButton = NSButton()
     private var signatures: [SignatureRecord] = []
+    private var gmailAccountIds: Set<String> = []
     private var editor: SignatureEditor?
 
     init(model: AppModel) {
@@ -169,6 +170,7 @@ final class SignaturesPane: NSViewController, NSTableViewDataSource, NSTableView
 
     private func reload() {
         let selected = table.selectedRow >= 0 && table.selectedRow < signatures.count ? signatures[table.selectedRow].id : nil
+        gmailAccountIds = Set(((try? model.store.accounts()) ?? []).filter(\.isGmail).map(\.id))
         let fresh = model.signatures()
         guard fresh != signatures else { return updateButtons() }
         signatures = fresh
@@ -184,7 +186,7 @@ final class SignaturesPane: NSViewController, NSTableViewDataSource, NSTableView
     }
 
     private func isGmail(_ signature: SignatureRecord) -> Bool {
-        signature.server.flatMap { try? model.store.account(id: $0.accountId) }?.isGmail == true
+        signature.server.map { gmailAccountIds.contains($0.accountId) } ?? false
     }
 
     /// − deletes the selected signature; Gmail's are deleted in Gmail.
@@ -418,6 +420,9 @@ final class SignatureEditor: NSWindowController, NSTextFieldDelegate {
     private let original: SignatureRecord?
     private let start: SignatureRecord
     private let gmail: Bool
+    /// Cached once when the sheet opens so typing in Address(es) runs zero SQLite queries.
+    private let jmapIdentities: [String: SignatureRecord.Server]
+    private let takenServers: Set<SignatureRecord.Server>
     private let nameField = NSTextField()
     private let addressField = NSTextField()
     private let serverCheckbox = NSButton(checkboxWithTitle: "Keep on the server", target: nil, action: nil)
@@ -434,9 +439,13 @@ final class SignatureEditor: NSWindowController, NSTextFieldDelegate {
         self.model = model
         self.gmail = gmail
         // A copy (made by Duplicate) has an id no signature has yet: it's new.
-        let exists = signature.map { s in model.signatures().contains { $0.id == s.id } } ?? false
+        let allSignatures = model.signatures()
+        let exists = signature.map { s in allSignatures.contains { $0.id == s.id } } ?? false
         original = exists ? signature : nil
         start = signature ?? SignatureRecord(id: UUID().uuidString, name: "", text: "")
+        jmapIdentities = gmail ? [:] : ((try? model.store.jmapIdentitiesByEmail()) ?? [:])
+        let originalId = original?.id
+        takenServers = Set(allSignatures.compactMap { $0.id == originalId ? nil : $0.server })
         let window = EditorPanel(
             contentRect: NSRect(x: 0, y: 0, width: 396, height: 327), styleMask: [.titled, .resizable], backing: .buffered,
             defer: false)
@@ -586,10 +595,9 @@ final class SignatureEditor: NSWindowController, NSTextFieldDelegate {
     private var serverPlace: SignatureRecord.Server? {
         let address = addressField.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         guard !address.isEmpty, !address.contains(where: { "*,{} ".contains($0) }),
-            let place = try? model.store.jmapIdentity(email: address)
+            let place = jmapIdentities[address]
         else { return nil }
-        let taken = model.signatures().contains { $0.server == place && $0.id != original?.id }
-        return taken ? nil : place
+        return takenServers.contains(place) ? nil : place
     }
 
     private func update() {

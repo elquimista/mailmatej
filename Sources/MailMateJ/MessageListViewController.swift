@@ -103,7 +103,9 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             let listAffected = (note.userInfo?[MailboxColors.listAffectedKey] as? Bool) ?? true
             MainActor.assumeIsolated {  // Rows take their mailboxes' new colors (skip when only a non-list color/symbol changed).
                 guard let self, self.isViewLoaded, listAffected else { return }
+                self.colorGeneration += 1
                 self.rowColors.removeAll()
+                self.colorRequested.removeAll()
                 self.tableView.reloadData()
             }
         })
@@ -445,7 +447,9 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
         ids = newIDs
         cache.removeAll(keepingCapacity: true)
+        colorGeneration += 1
         rowColors.removeAll(keepingCapacity: true)
+        colorRequested.removeAll(keepingCapacity: true)
         suppressSelection = true
         tableView.reloadData()
         let indexes = IndexSet(Self.rows(of: wanted, in: newIDs))
@@ -546,6 +550,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
             let keep = Set(ids[keepLow..<keepHigh])
             cache = cache.filter { keep.contains($0.key) }
             rowColors = rowColors.filter { keep.contains($0.key) }
+            colorRequested = colorRequested.filter { keep.contains($0) }
         }
         let lower = max(0, index - Self.blockSize / 3)
         let upper = min(ids.count, lower + Self.blockSize)
@@ -553,12 +558,30 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         for row in (try? store.rows(ids: block)) ?? [] {
             cache[row.id] = row
         }
-        rowColors.merge(MailboxColors.listColors(for: block, store: store, viewing: colorKey)) { _, new in new }
+        let queries = MailboxColors.listColorQueries(viewing: colorKey)
+        if !queries.isEmpty {
+            let unrequested = block.filter { colorRequested.insert($0).inserted }
+            if !unrequested.isEmpty {
+                let gen = colorGeneration
+                let store = self.store
+                Task { [weak self] in
+                    let resolved = await Task.detached(priority: .userInitiated) {
+                        MailboxColors.resolveListColors(for: unrequested, store: store, queries: queries)
+                    }.value
+                    guard let self, self.colorGeneration == gen, !resolved.isEmpty else { return }
+                    self.rowColors.merge(resolved) { _, new in new }
+                    let changedRows = IndexSet(Self.rows(of: Array(resolved.keys), in: self.ids))
+                    if !changedRows.isEmpty { self.redrawRows(changedRows) }
+                }
+            }
+        }
         return cache[ids[index]]
     }
 
-    /// Text colors of rows in mailboxes that use their color in the message list (fetched with the rows).
+    /// Text colors of rows in mailboxes that use their color in the message list (fetched asynchronously).
     private var rowColors: [Int64: NSColor] = [:]
+    private var colorRequested: Set<Int64> = []
+    private var colorGeneration = 0
     /// The sidebar mailbox this list shows, whose colored submailboxes color its rows (nil: none).
     var colorKey: String?
 

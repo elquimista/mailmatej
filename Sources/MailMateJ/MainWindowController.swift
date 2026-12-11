@@ -105,6 +105,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
 
         window.contentViewController = buildLayout()
         window.tabbingIdentifier = Self.tabbingID
+        window.undoManager?.levelsOfUndo = 25
         // Assigning the content view controller resizes the window to its (empty) content; restore a real size.
         // The first viewer keeps its frame for the next launch; another is placed by `openViewer`.
         if !first || !window.setFrameUsingName("MainWindow") {
@@ -704,11 +705,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// (new mail, re-sorting) whatever the user selected in the pane stays selected.
     private func reloadCorrespondence(for id: Int64?, keepSelection: Bool = false) {
         correspondenceReads += 1  // one read off the main thread before this is out of date
-        showCorrespondence(
-            id.flatMap {
-                Self.readCorrespondence(
-                    of: $0, store: model.store, myAddresses: model.myAddresses, sort: correspondence.sort, threads: showsThreads)
-            }, for: id, keepSelection: keepSelection)
+        guard let id else {
+            correspondenceReloadID = nil
+            return showCorrespondence(nil, for: nil, keepSelection: keepSelection)
+        }
+        let (read, store, mine, sort, threads) = (correspondenceReads, model.store, model.myAddresses, correspondence.sort, showsThreads)
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.readCorrespondence(of: id, store: store, myAddresses: mine, sort: sort, threads: threads)
+            }.value
+            if read == correspondenceReads {
+                showCorrespondence(found, for: id, keepSelection: keepSelection)
+            }
+        }
     }
 
     /// `reloadCorrespondence` for a change in the store (new mail, marks): read off the main thread, coalesced
@@ -898,7 +907,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         // Counted off the main thread, coalesced so 0.5 s ticks don't pile up full-scope queries.
         let (generation, store, scope) = (progressGeneration, model.store, scope)
         Task {
-            let counts = await Task.detached(priority: .utility) { try? store.downloadCounts(scope: scope) }.value
+            let counts = await Task.detached(priority: .utility) { try? store.pendingDownloadCounts(scope: scope) }.value
             progressLoading = false
             if generation == progressGeneration {
                 if let counts, counts.total > 0, counts.downloaded < counts.total {
@@ -1494,7 +1503,22 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
         if collapsed {
             expandedThreads.remove(thread)
-            let root = rootID ?? list.threadRows.values.first { $0.thread == thread && $0.depth == 0 }?.id
+            var root = rootID
+            if root == nil {
+                // Walk up from the selected row in O(thread length) before falling back to a full scan.
+                if let selectedRow = list.tableView.selectedRowIndexes.first, selectedRow < list.ids.count {
+                    for i in stride(from: selectedRow, through: 0, by: -1) {
+                        if let info = list.threadRows[list.ids[i]], info.thread == thread, info.depth == 0 {
+                            root = info.id
+                            break
+                        }
+                        if list.threadRows[list.ids[i]]?.thread != thread { break }
+                    }
+                }
+                if root == nil {
+                    root = list.threadRows.values.first { $0.thread == thread && $0.depth == 0 }?.id
+                }
+            }
             let selected = list.selectedIDs
             if let root, selected.contains(where: { list.threadRows[$0]?.thread == thread && list.threadRows[$0]?.depth == 1 }) {
                 selectAfterThreads = Array(Set(selected.filter { list.threadRows[$0]?.thread != thread } + [root]))
@@ -2020,6 +2044,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             selection: list.selectedIDs, anchor: list.scrollAnchor, following: list.followsNewest,
             correspondenceSelection: correspondence.selectedIDs, correspondenceAnchor: correspondence.scrollAnchor,
             displayed: messageView.displayedMessageID)
+        if remembered.count > 100 {
+            for key in remembered.keys where key != scope {
+                remembered.removeValue(forKey: key)
+                if remembered.count <= 80 { break }
+            }
+        }
     }
 
     @objc private func showFlagMenu(_ sender: NSButton) {
@@ -3209,27 +3239,46 @@ extension MainWindowController {
     @objc func previousUnreadThread(_ sender: Any?) { moveToUnread(down: false, threads: true) }
 
     /// The next or previous unread message, or thread with unread mail, in the list.
+    /// Checks chunks of 512 candidate IDs along the search direction instead of loading every unread ID in the store.
     fileprivate func moveToUnread(down: Bool, threads: Bool) {
         let rows = activeList
-        let unread = (try? model.store.unreadMessageIDs()) ?? []
+        let count = rows.ids.count
+        guard count > 0 else { return NSSound.beep() }
         let selected = rows.tableView.selectedRowIndexes
-        let start = down ? (selected.last ?? -1) : (selected.first ?? rows.ids.count)
-        func matches(_ index: Int) -> Bool {
-            let id = rows.ids[index]
-            let row = rows.threadRows[id]
-            if threads {
-                // A thread's first row stands for the thread: unread if any of its messages is.
-                guard (row?.depth ?? 0) == 0 else { return false }
-                return unread.contains(id) || row?.anyUnread == true
+        let start = down ? (selected.last ?? -1) : (selected.first ?? count)
+        let chunkSize = 512
+        var cursor = down ? start + 1 : start - 1
+        while down ? cursor < count : cursor >= 0 {
+            let chunkEnd = down ? min(count, cursor + chunkSize) : max(-1, cursor - chunkSize)
+            var candidateIndices: [Int] = []
+            candidateIndices.reserveCapacity(chunkSize)
+            var candidateIDs: [Int64] = []
+            candidateIDs.reserveCapacity(chunkSize)
+            var idx = cursor
+            while idx != chunkEnd {
+                let id = rows.ids[idx]
+                let row = rows.threadRows[id]
+                if threads {
+                    if (row?.depth ?? 0) == 0 {
+                        if row?.anyUnread == true { return selectRow(idx) }
+                        candidateIndices.append(idx)
+                        candidateIDs.append(id)
+                    }
+                } else {
+                    if row.map(rows.hidesUnread) == true { return selectRow(idx) }
+                    candidateIndices.append(idx)
+                    candidateIDs.append(id)
+                }
+                idx += down ? 1 : -1
             }
-            // A folded row stands for the unread reply hidden under it.
-            return unread.contains(id) || (row.map(rows.hidesUnread) ?? false)
+            if !candidateIDs.isEmpty, let unread = try? model.store.unreadIDs(among: candidateIDs), !unread.isEmpty {
+                for (i, id) in zip(candidateIndices, candidateIDs) where unread.contains(id) {
+                    return selectRow(i)
+                }
+            }
+            cursor = chunkEnd
         }
-        let match: Int? = down
-            ? stride(from: start + 1, to: rows.ids.count, by: 1).first(where: matches)
-            : stride(from: start - 1, through: 0, by: -1).first(where: matches)
-        guard let match else { return NSSound.beep() }
-        selectRow(match)
+        NSSound.beep()
     }
 
     /// The first message of the selected message's thread.
