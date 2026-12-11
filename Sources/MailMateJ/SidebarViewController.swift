@@ -910,7 +910,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         var debugRowViews: String {
             var views = 0
             outline.enumerateAvailableRowViews { rowView, _ in
-                func count(_ v: NSView) -> Int { 1 + v.subviews.map(count).reduce(0, +) }
+                @MainActor func count(_ v: NSView) -> Int {
+                    var total = 1
+                    for sub in v.subviews { total += count(sub) }
+                    return total
+                }
                 views += count(rowView)
             }
             let rows = outline.rows(in: outline.visibleRect)
@@ -1484,7 +1488,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             let position = index - start
             let at = index == -1 ? placed.count : (position > old ? position - 1 : position)
             try? model.store.placeSpecialMailbox(key: key, inside: parent, index: at)
-        case .unified, .smart where target.key == "header.mailboxes":
+        case .unified where target.key == "header.mailboxes",
+             .smart where target.key == "header.mailboxes":
             if node.kind == .unified, let key = node.scope?.key {  // out of any smart mailbox it was in
                 try? model.store.placeSpecialMailbox(key: key, inside: nil, index: 0)
             }
@@ -2281,6 +2286,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         /// Opens `menu` in the window and captures it, as it shows on screen, to `path`.
         private func debugCapture(_ menu: NSMenu, path: String) {
             guard let window = view.window else { return }
+            nonisolated(unsafe) let capturedMenu = menu
             let timer = Timer(timeInterval: 0.8, repeats: false) { _ in
                 let pid = ProcessInfo.processInfo.processIdentifier
                 let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -2293,7 +2299,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
                     try? capture.run()
                     capture.waitUntilExit()
                 }
-                menu.cancelTracking()
+                MainActor.assumeIsolated { capturedMenu.cancelTracking() }
             }
             RunLoop.main.add(timer, forMode: .common)
             NSApp.activate()
@@ -2805,7 +2811,7 @@ final class SidebarCellText: NSView {
 
         /// The badge's width, which the name stays 6 pt clear of whether it shows or not (as the hidden
         /// badge view kept its place).
-        var badgeWidth: CGFloat { SidebarCellText.badgeWidth(count) }
+        @MainActor var badgeWidth: CGFloat { SidebarCellText.badgeWidth(count) }
     }
 
     var look = Look() {

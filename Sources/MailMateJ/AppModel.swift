@@ -1969,7 +1969,7 @@ final class AppModel {
         /// without touching the keychain (their passwords are derived from the name).
         private func addDevAccountsIfRequested() {
             guard let names = ProcessInfo.processInfo.environment["MMJ_DEV_ACCOUNTS"] else { return }
-            for (i, name) in names.split(separator: ",").enumerated() {
+            for name in names.split(separator: ",") {
                 let existing = try? store.account(id: "dev-\(name)")
                 let record = AccountRecord(
                     id: "dev-\(name)", name: "\(name.capitalized) (local)",

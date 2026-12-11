@@ -109,8 +109,10 @@ final class SettingsTabs: NSTabViewController {
             context.duration = window.animationResizeTime(frame)
             window.animator().setFrame(frame, display: true)
         } completionHandler: { [weak self] in
-            self?.resizing = false
-            self?.tabView.isHidden = false
+            MainActor.assumeIsolated {
+                self?.resizing = false
+                self?.tabView.isHidden = false
+            }
         }
     }
 

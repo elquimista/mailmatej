@@ -8,7 +8,7 @@ let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as
 
 /// How long after the process started each step of launching was done, in the system log (category
 /// "launch"), so a slow launch can be looked into; with MMJ_DEBUG_LAUNCH, on the console too.
-nonisolated(unsafe) let launchStarted = ContinuousClock.now
+let launchStarted = ContinuousClock.now
 private let launchLogger = Logger(subsystem: "app.mailmatej", category: "launch")
 #if DEBUG
     /// MMJ_DEBUG_LAUNCH_SLEEP="<stage>:<seconds>": that long a pause at a stage of launching ("main",
@@ -107,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let (store, waits) = (AppModel.shared.store, Waits())
             Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
                 let start = ContinuousClock.now
-                try? store.dbPool.writeWithoutTransaction { _ in }
+                store.dbPool.writeWithoutTransaction { _ in }
                 let ms = Double(start.duration(to: .now).components.attoseconds) / 1e15 + Double(start.duration(to: .now).components.seconds) * 1000
                 waits.all.append(ms)
                 if ms > 20 { NSLog("MMJ write wait: \(String(format: "%.0f", ms)) ms") }
@@ -151,8 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         capture.waitUntilExit()
                         NSLog("MMJ about: \(NSStringFromRect(panel.frame))")
                         // Its credits scrolled to the end, captured to <png>-end.png.
-                        func textView(in view: NSView) -> NSTextView? {
-                            view as? NSTextView ?? view.subviews.lazy.compactMap(textView(in:)).first
+                        @MainActor func textView(in view: NSView) -> NSTextView? {
+                            if let tv = view as? NSTextView { return tv }
+                            for sub in view.subviews {
+                                if let found = textView(in: sub) { return found }
+                            }
+                            return nil
                         }
                         if let credits = panel.contentView.flatMap(textView(in:)) {
                             credits.scrollToEndOfDocument(nil)
@@ -1501,7 +1505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         /// (every sidebar's Inbox count follows), keys typed in one window (only it acts), then the first
         /// window closed (another sidebar counts; the closed one is let go). Snapshots each window.
         private func debugViewers() async {
-            weak var first = MainWindowController.viewers.first
+            weak let first = MainWindowController.viewers.first
             func log(_ step: String) {
                 NSLog("MMJ viewers \(step): \(MainWindowController.viewers.count) — " + MainWindowController.viewers.map(\.debugViewer).joined(separator: " | "))
             }
@@ -1544,12 +1548,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     writeSnapshot(of: viewer.window, to: path.replacingOccurrences(of: ".png", with: "-viewer\(index + 1).png"))
                 }
             }
-            weak var tab = MainWindowController.viewers[1]
-            weak var other = MainWindowController.viewers[2]
+            weak let tab = MainWindowController.viewers[1]
+            weak let other = MainWindowController.viewers[2]
             // Keys in the third window only: g i (Go to Inbox) there; the tab stays on Sent.
             other?.debugOpenInViewer(key: "unified.sent", asTab: false)
             try? await Task.sleep(for: .seconds(1.5))
-            weak var fourth = MainWindowController.viewers[3]
+            weak let fourth = MainWindowController.viewers[3]
             type("gi", in: fourth?.window)
             try? await Task.sleep(for: .seconds(1))
             log("g i typed in the fourth")

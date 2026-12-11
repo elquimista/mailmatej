@@ -521,6 +521,7 @@ protocol EditorPane: AnyObject {
 }
 
 /// MailMate's small labels above the rule editors ("Hold down ⌥ to create compounds"): 11 pt.
+@MainActor
 func smallLabel(_ text: String) -> NSTextField {
     let label = NSTextField(labelWithString: text)
     label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)

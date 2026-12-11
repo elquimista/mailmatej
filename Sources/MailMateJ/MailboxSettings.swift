@@ -7,7 +7,7 @@ import Foundation
 enum MailboxSettings {
     static let didForget = Notification.Name("MailboxSettingsDidForget")
     /// `didForget`'s sidebar key: the mailbox forgotten, with the submailboxes made inside it.
-    static let forgottenKey = "key"
+    nonisolated static let forgottenKey = "key"
 
     /// By key: color, symbol, displayed count and whether it counts submailboxes, columns, Submailboxes tab.
     private static let byKey = [

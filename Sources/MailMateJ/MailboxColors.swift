@@ -201,6 +201,7 @@ enum MailboxColors {
 
     /// Puts a mailbox's icon in its color (the accent when none was chosen): `image` gets the
     /// multicolor configuration where needed.
+    @MainActor
     static func style(_ imageView: NSImageView, key: String, symbol: String) {
         let image = MailboxSymbols.symbol(for: key).flatMap { MailboxSymbols.image($0) } ?? MailboxSymbols.image(symbol)
         switch color(for: key) {
@@ -426,7 +427,7 @@ enum MailboxSymbols {
     }
 
     /// Every SF Symbol name this system has, A to Z, as MailMate's Symbols panel lists them.
-    nonisolated(unsafe) static let allNames: [String] = {
+    static let allNames: [String] = {
         let url = URL(fileURLWithPath: "/System/Library/CoreServices/CoreGlyphs.bundle/Contents/Resources/name_availability.plist")
         guard let data = try? Data(contentsOf: url),
             let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],

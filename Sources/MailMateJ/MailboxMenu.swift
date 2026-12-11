@@ -114,7 +114,7 @@ final class MailboxMenu: NSObject {
 /// menu's submenus too.
 @MainActor
 final class MenuParentClicks: NSObject, NSMenuDelegate {
-    private var onParent: @MainActor (NSMenuItem) -> (@MainActor () -> Void)? = { _ in nil }
+    private var onParent: @MainActor (NSMenuItem) -> (@MainActor @Sendable () -> Void)? = { _ in nil }
     private var onNeedsUpdate: (@MainActor (NSMenu) -> Void)?
     private weak var rootMenu: NSMenu?
     private var highlighted: NSMenuItem?
@@ -124,7 +124,11 @@ final class MenuParentClicks: NSObject, NSMenuDelegate {
 
     /// `onParent` returns what choosing the item does, or nil if it can't be chosen.
     /// `onNeedsUpdate` populates lazy menus on first open.
-    func attach(to menu: NSMenu, onNeedsUpdate: (@MainActor (NSMenu) -> Void)? = nil, onParent: @MainActor @escaping (NSMenuItem) -> (@MainActor () -> Void)?) {
+    func attach(
+        to menu: NSMenu,
+        onNeedsUpdate: (@MainActor (NSMenu) -> Void)? = nil,
+        onParent: @MainActor @escaping (NSMenuItem) -> (@MainActor @Sendable () -> Void)?
+    ) {
         menu.delegate = self
         rootMenu = menu
         self.onNeedsUpdate = onNeedsUpdate
