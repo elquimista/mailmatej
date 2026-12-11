@@ -349,13 +349,19 @@ enum Schema {
         }
 
         m.registerMigration("v22-slim-search-index") { db in
-            // The search index without its own copy of the text (nothing reads it back: searches only
-            // find rows), nor the whole text again beside its unquoted and quoted parts (searched together
-            // they find the same). Built from the index as it is, so nothing is read or split again.
+            // The search index without the duplicate whole-body column (unquoted + quoted cover it).
+            // SQLite >= 3.43 (macOS 14.4+) supports contentless_delete=1 so FTS doesn't duplicate text;
+            // older system SQLite (e.g. macOS 12 Monterey's 3.37.0) falls back to standard FTS5.
+            let version = (try? String.fetchOne(db, sql: "SELECT sqlite_version()")) ?? ""
+            let parts = version.split(separator: ".").compactMap { Int($0) }
+            let supportsContentlessDelete = parts.count >= 2 && (parts[0] > 3 || (parts[0] == 3 && parts[1] >= 43))
+            let ftsOptions = supportsContentlessDelete
+                ? "content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2'"
+                : "tokenize = 'unicode61 remove_diacritics 2'"
             try db.execute(sql: """
                 CREATE VIRTUAL TABLE message_fts_new USING fts5(
                     subject, addresses, unquoted, quoted,
-                    content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2'
+                    \(ftsOptions)
                 );
                 INSERT INTO message_fts_new (rowid, subject, addresses, unquoted, quoted)
                     SELECT rowid, subject, addresses, unquoted, quoted FROM message_fts;

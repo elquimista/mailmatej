@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MailMateJ",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v12)],
     products: [
         .executable(name: "MailMateJ", targets: ["MailMateJ"]),
         .executable(name: "mmj-sync", targets: ["mmj-sync"]),

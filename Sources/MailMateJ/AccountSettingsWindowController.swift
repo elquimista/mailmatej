@@ -298,7 +298,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         detectTask?.cancel()
         guard editing == nil, let address = emailAddresses.first else { return }
         detectTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
+            try? await Task.mmjSleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
             let detected = await Self.detectType(address)
             guard !Task.isCancelled, let self else { return }
@@ -486,13 +486,13 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                     try await model.updateAccount(editing, with: draft)
                 } else {
                     try await model.addGmailAccount(draft, loginHint: emailAddresses.first)
-                    NSApp.activate()  // back from the browser
+                    NSApp.activate(ignoringOtherApps: true)  // back from the browser
                 }
                 close()
             } catch GoogleOAuthError.cancelled {
-                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
             } catch {
-                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
                 showError(AppModel.describe(error))
             }
         }

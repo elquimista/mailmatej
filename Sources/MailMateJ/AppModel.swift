@@ -55,9 +55,9 @@ final class AppModel {
     private var observation: StoreObservation?
     private var refreshScheduled = false
     /// When the UI last read the store: commits before it are shown already.
-    private var refreshedAt = ContinuousClock.now
+    private var refreshedAt = MonotonicClock.now
     /// The newest commit seen, for the refresh scheduled for it.
-    private var latestCommit = ContinuousClock.now
+    private var latestCommit = MonotonicClock.now
     private(set) var dockCounters: DockCounters?
 
     static func bootstrap() throws {
@@ -68,7 +68,8 @@ final class AppModel {
         let env = ProcessInfo.processInfo.environment
         // Each build flavor keeps its own data: ~/Library/Application Support/<app name>.
         let directory = env["MMJ_DATA_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? URL.applicationSupportDirectory.appendingPathComponent(appName, isDirectory: true)
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent(appName, isDirectory: true)
         store = try MailStore(directory: directory)
         coordinator = SyncCoordinator(
             store: store,
@@ -88,7 +89,7 @@ final class AppModel {
     func start() {
         try? store.removePendingMailboxes()  // new ones the app quit before their servers made
         observation = store.observeChanges {
-            let committed = ContinuousClock.now  // called as the commit ends, before any refresh that follows it
+            let committed = MonotonicClock.now  // called as the commit ends, before any refresh that follows it
             Task { @MainActor in AppModel.shared?.scheduleRefresh(committed: committed) }
         }
         myAddresses = (try? store.myAddresses()) ?? []
@@ -109,7 +110,7 @@ final class AppModel {
             addDevAccountsIfRequested()
             if ProcessInfo.processInfo.environment["MMJ_KEYCHAIN_SELFTEST"] != nil { keychainSelfTest() }
         #endif
-        var pollInterval: Duration = .seconds(300)
+        var pollInterval: CompatDuration = .seconds(300)
         #if DEBUG
             if let seconds = Int(ProcessInfo.processInfo.environment["MMJ_DEBUG_POLL_SECONDS"] ?? "") { pollInterval = .seconds(seconds) }
         #endif
@@ -774,7 +775,7 @@ final class AppModel {
         Task {
             #if DEBUG
                 if let seconds = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_SLOW_WORK"] ?? "") {
-                    try? await Task.sleep(for: .seconds(seconds))  // a slow server, to test quitting meanwhile
+                    try? await Task.mmjSleep(for: .seconds(seconds))  // a slow server, to test quitting meanwhile
                 }
             #endif
             await work()
@@ -1721,7 +1722,7 @@ final class AppModel {
         guard !statusPostScheduled else { return }
         statusPostScheduled = true
         Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.mmjSleep(for: .milliseconds(500))
             statusPostScheduled = false
             NotificationCenter.default.post(name: .syncStatusDidChange, object: nil)
         }
@@ -1771,12 +1772,12 @@ final class AppModel {
     /// Coalesces bursts of commits (e.g. during an initial sync) into at most ~3 UI refreshes per second.
     /// Commits a `refreshNow` has shown since (an action's own, refreshed at once) need no refresh again,
     /// which would rebuild the sidebars a second time just after.
-    private func scheduleRefresh(committed: ContinuousClock.Instant) {
+    private func scheduleRefresh(committed: MonotonicClock.Instant) {
         latestCommit = max(latestCommit, committed)
         guard !refreshScheduled, committed > refreshedAt else { return }
         refreshScheduled = true
         Task {
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.mmjSleep(for: .milliseconds(300))
             refreshScheduled = false
             guard latestCommit > refreshedAt else { return }
             refreshedAt = .now
@@ -1886,11 +1887,11 @@ final class AppModel {
                 let started = Date()
                 NSLog("MMJ remote change: changing it in Gmail now")
                 while Date().timeIntervalSince(started) < 90, (try? store.rows(ids: [id]))?.first?.isSeen == wasSeen {
-                    try? await Task.sleep(for: .milliseconds(200))
+                    try? await Task.mmjSleep(for: .milliseconds(200))
                 }
                 let seen = (try? store.rows(ids: [id]))?.first?.isSeen
                 NSLog("MMJ remote change: made \(wasSeen ? "unread" : "read") in Gmail, shown here after \(String(format: "%.1f", Date().timeIntervalSince(started))) s (seen now \(String(describing: seen)))")
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.mmjSleep(for: .seconds(3))
             }
         }
     #endif
@@ -1920,7 +1921,7 @@ final class AppModel {
             NSLog("MMJ remote arrival: \(subjects.count) added in Gmail now")
             var found: [String: String] = [:]  // subject: remote id
             while Date().timeIntervalSince(started) < 120, found.count < subjects.count {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.mmjSleep(for: .milliseconds(200))
                 let shown = ((try? store.messageIDs(scope: .account(accountId))) ?? []).prefix(500).compactMap { id in
                     (try? self.store.detail(id: id)).flatMap { subjects.contains($0.subject) ? ($0.subject, $0.remoteId) : nil }
                 }

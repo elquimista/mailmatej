@@ -388,7 +388,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     private func reconfigureVisibleRows() {
         #if DEBUG
-            let started = ContinuousClock.now
+            let started = MonotonicClock.now
             defer {
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_STATUS_TIMING"] != nil {
                     NSLog("MMJ visible rows configured in \(started.duration(to: .now))")
@@ -745,17 +745,17 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         /// main thread took and the row's badge 80 ms and 1 s after; with `full`, a whole reload's time first.
         func debugChooseCount(key: String, kind: String, full: Bool) async {
             if full {
-                let start = ContinuousClock.now
+                let start = MonotonicClock.now
                 reload()
                 NSLog("MMJ count choice: a full reload takes \(start.duration(to: .now))")
             }
-            let start = ContinuousClock.now
+            let start = MonotonicClock.now
             DisplayedCounts.set(DisplayedCounts.Kind(rawValue: kind), for: key)
             rebuild()
             NSLog("MMJ count choice \(key)=\(kind): main thread \(start.duration(to: .now)), badge \(find(key, in: roots)?.badge ?? -1)")
-            try? await Task.sleep(for: .milliseconds(80))
+            try? await Task.mmjSleep(for: .milliseconds(80))
             NSLog("MMJ count choice \(key)=\(kind): badge 80 ms after \(find(key, in: roots)?.badge ?? -1)")
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             NSLog("MMJ count choice \(key)=\(kind): badge settled \(find(key, in: roots)?.badge ?? -1)")
         }
 
@@ -808,7 +808,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         /// Renames `key` to `name` as typed, refreshing the rows meanwhile as a download does (and, with
         /// `rebuild`, adding a smart mailbox, which rebuilds them), then Return; logs what the field showed.
         func debugRenameWhileRefreshing(key: String, name: String, rebuild: Bool) {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             view.window?.makeKeyAndOrderFront(nil)
             beginRename(key: key, thenEdit: false)
             guard let node = find(key, in: roots), case let row = outline.row(forItem: node), row >= 0,
@@ -982,7 +982,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// had them (`SavedSidebar`) at once, and counts them again off the main thread.
     func selectInitial() {
         #if DEBUG
-            let start = ContinuousClock.now
+            let start = MonotonicClock.now
             defer {
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_LAUNCH"] != nil {
                     NSLog("MMJ launch sidebar: \(start.duration(to: .now)) on the main thread; rows \(debugBadges)")
@@ -1014,7 +1014,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
     }
 
-    private var lastSaved: ContinuousClock.Instant?
+    private var lastSaved: MonotonicClock.Instant?
 
     /// Opens the rows above a node to show it, without remembering them as opened: rows stay as the
     /// user left them, so a mailbox the app selects itself (Inbox when the last one is gone, Go to Mailbox,
@@ -1860,11 +1860,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         Task {
             do {
                 try await model.takeOnline(accountId: accountId)
-                NSApp.activate()  // back from the browser, if it went there
+                NSApp.activate(ignoringOtherApps: true)  // back from the browser, if it went there
             } catch GoogleOAuthError.cancelled {
-                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
             } catch {
-                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
                 guard let window = view.window else { return }
                 let alert = NSAlert()
                 alert.messageText = "Couldn’t sign in again."
@@ -2018,7 +2018,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         add("Multicolor", MailboxColors.multicolorSwatch, .multicolor)
         add("Custom…", MailboxColors.customSwatch, nil)
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "System Colors"))
+        menu.addItem(.mmjSectionHeader(title: "System Colors"))
         for (name, title) in MailboxColor.systemColors {
             add(title, MailboxColors.swatch { MailboxColor.systemColor(name) ?? .gray }, .system(name), indented: true)
         }
@@ -2071,7 +2071,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let color = panel.color
         pendingCustomColorTask?.cancel()
         pendingCustomColorTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.mmjSleep(for: .milliseconds(50))
             guard !Task.isCancelled else { return }
             MailboxColors.set(.custom(color), for: key)
         }
@@ -2302,7 +2302,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
                 MainActor.assumeIsolated { capturedMenu.cancelTracking() }
             }
             RunLoop.main.add(timer, forMode: .common)
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             menu.popUp(positioning: nil, at: NSPoint(x: 40, y: 200), in: window.contentView)
         }
@@ -2441,7 +2441,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let parentId: Int64? = if case .mailbox(let id)? = node.scope { id } else { nil }
         if renaming != nil { view.window?.makeFirstResponder(outline) }  // a name being edited is done first
         #if DEBUG
-            let started = ContinuousClock.now
+            let started = MonotonicClock.now
         #endif
         guard let made = model.addMailbox(accountId: accountId, inside: parentId) else { return }
         // Once the rows are rebuilt with it (the store change).

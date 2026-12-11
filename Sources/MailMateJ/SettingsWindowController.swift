@@ -16,7 +16,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private init() {
         tabs.tabStyle = .toolbar
         let pane = NSHostingController(rootView: CountersPane())
-        pane.sizingOptions = [.preferredContentSize]  // The window takes the pane's size.
+        if #available(macOS 13.0, *) {
+            pane.sizingOptions = [.preferredContentSize]  // The window takes the pane's size.
+        } else {
+            pane.preferredContentSize = pane.view.fittingSize
+        }
         pane.title = "Counters"
         let counters = NSTabViewItem(viewController: pane)
         counters.label = "Counters"
@@ -173,18 +177,21 @@ struct CountersPane: View {
             .padding(.top, 16)
 
             GroupBox {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 12) {
-                    GridRow {
-                        Text("Display:").gridColumnAlignment(.trailing)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Display:")
+                            .frame(width: 60, alignment: .trailing)
                         Toggle("In Dock", isOn: binding(\.showInDock))
                     }
-                    GridRow {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text("Mailbox:")
+                            .frame(width: 60, alignment: .trailing)
                         MailboxMenuButton(roots: roots, selection: binding(\.source))
                             .frame(width: 240)
                     }
-                    GridRow {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text("Count:")
+                            .frame(width: 60, alignment: .trailing)
                         Picker("Count", selection: binding(\.count)) {
                             ForEach(CountKind.allCases) { Text($0.title).tag($0) }
                         }

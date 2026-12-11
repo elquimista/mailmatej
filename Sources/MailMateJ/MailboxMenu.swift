@@ -86,7 +86,7 @@ final class MailboxMenu: NSObject {
         }
         for root in roots {
             if root !== roots.first { menu.addItem(.separator()) }
-            menu.addItem(.sectionHeader(title: root.title))
+            menu.addItem(.mmjSectionHeader(title: root.title))
             for node in root.children where Self.isListed(node) { menu.addItem(menuItem(for: node, path: [])) }
         }
     }

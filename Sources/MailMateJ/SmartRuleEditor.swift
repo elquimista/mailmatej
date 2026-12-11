@@ -160,7 +160,7 @@ final class SmartRuleContext {
         let sources: SmartSources
     }
 
-    @MainActor private static var suggestions: [SuggestionsKey: (values: [String], at: ContinuousClock.Instant)] = [:]
+    @MainActor private static var suggestions: [SuggestionsKey: (values: [String], at: MonotonicClock.Instant)] = [:]
     @MainActor private static var inFlightSuggestions: [SuggestionsKey: Task<[String], Never>] = [:]
 
 }
@@ -550,7 +550,7 @@ final class SmartRuleEditor: NSView, NSComboBoxDelegate, NSComboBoxDataSource, N
         }
         if row.field.kind == .text {
             menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Options"))
+            menu.addItem(.mmjSectionHeader(title: "Options"))
             for (title, option) in [("Case Sensitive", SmartOptions.caseSensitive), ("All Body Parts", .allBodyParts)] {
                 let item = NSMenuItem(title: title, action: #selector(optionToggled(_:)), keyEquivalent: "")
                 item.target = self

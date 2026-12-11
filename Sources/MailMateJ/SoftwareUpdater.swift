@@ -1,3 +1,4 @@
+import MailStore
 import AppKit
 import MailSync
 import Security
@@ -83,10 +84,10 @@ final class SoftwareUpdater {
     /// The daily check: a minute after launch, then each hour sees whether a day has passed.
     func start() {
         Task {
-            try? await Task.sleep(for: .seconds(60))
+            try? await Task.mmjSleep(for: .seconds(60))
             while !Task.isCancelled {
                 checkIfDue()
-                try? await Task.sleep(for: .seconds(3600))
+                try? await Task.mmjSleep(for: .seconds(3600))
             }
         }
     }

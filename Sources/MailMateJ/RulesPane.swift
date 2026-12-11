@@ -680,11 +680,11 @@ final class RuleActionEditor: NSView, NSTextFieldDelegate {
             popup.menu?.addItem(item)
             if value == selected { popup.select(item) }
         }
-        popup.menu?.addItem(.sectionHeader(title: "Standard"))
+        popup.menu?.addItem(.mmjSectionHeader(title: "Standard"))
         for keyword in RuleKeyword.allCases { add(keyword.title, keyword.rawValue) }
         let others = context.otherKeywords
         if !others.isEmpty {
-            popup.menu?.addItem(.sectionHeader(title: "Other"))
+            popup.menu?.addItem(.mmjSectionHeader(title: "Other"))
             for keyword in others { add(keyword, keyword) }
         }
         if popup.selectedItem?.representedObject as? String != selected, !selected.isEmpty { add(selected, selected) }

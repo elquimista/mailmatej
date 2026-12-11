@@ -6,7 +6,7 @@ import Testing
 
 @Suite struct SyncCoordinatorTests {
     @Test func theTimedCheckLeavesAccountsToWorkingPush() {
-        let now = ContinuousClock.now
+        let now = MonotonicClock.now
         func left(signal: Int?, synced: Int?) -> Bool {  // seconds ago
             SyncCoordinator.leftToPush(
                 lastSignal: signal.map { now - .seconds($0) }, lastSynced: synced.map { now - .seconds($0) }, now: now)
@@ -19,7 +19,7 @@ import Testing
     }
 
     @Test func accountsWithWorkingPushAreStillAskedForChanges() {
-        let now = ContinuousClock.now
+        let now = MonotonicClock.now
         func due(signal: Int?, looked: Int?) -> Bool {  // seconds ago
             SyncCoordinator.stateCheckDue(
                 lastSignal: signal.map { now - .seconds($0) }, lastLooked: looked.map { now - .seconds($0) }, now: now,
