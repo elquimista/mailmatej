@@ -5,8 +5,8 @@ import Foundation
 /// entities decoded and whitespace collapsed. `byExpressions` says it in regular expressions; `scanned`
 /// does the same in a pass over the bytes for each, about ten times as fast (a newsletter's HTML took
 /// half a millisecond the other way), and leaves to the expressions what it can't be sure of (`Unsure`).
-enum HTMLText {
-    static func plainText(_ html: String) -> String {
+public enum HTMLText {
+    public static func plainText(_ html: String) -> String {
         (try? scanned(html)) ?? byExpressions(html)
     }
 
@@ -15,7 +15,7 @@ enum HTMLText {
     /// (`plainText`, for searching, joins them, and starts no line where a block starts). Table cells are
     /// spaced, other tags dropped, style and script dropped with what's in them, the HTML's own line
     /// breaks and runs of spaces are a space (and nothing between blocks), and entities are decoded.
-    static func lines(_ html: String) -> String {
+    public static func lines(_ html: String) -> String {
         let edge: Character = "\u{1}"
         var s = html.replacingOccurrences(of: #"(?is)<!--.*?-->|<(style|script|head|title)\b.*?</\1>"#, with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"[ \t\r\n\f]+"#, with: " ", options: .regularExpression)
@@ -41,6 +41,8 @@ enum HTMLText {
         return shown.drop { $0.isEmpty }.reversed().drop { $0.isEmpty }.reversed().joined(separator: "\n")
     }
 
+    private static let namedEntityRegex = try! NSRegularExpression(pattern: "&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);")
+
     /// Named entities a signature is likely to have, and numeric ones; others stay as they are.
     private static func decodingEntities(_ s: String) -> String {
         let named: [String: String] = [
@@ -48,11 +50,10 @@ enum HTMLText {
             "trade": "™", "mdash": "—", "ndash": "–", "hellip": "…", "middot": "·", "bull": "•", "lsquo": "‘",
             "rsquo": "’", "ldquo": "“", "rdquo": "”", "laquo": "«", "raquo": "»",
         ]
-        guard let entity = try? NSRegularExpression(pattern: "&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);") else { return s }
         let ns = s as NSString
         var out = ""
         var at = 0
-        for match in entity.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+        for match in namedEntityRegex.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
             let name = ns.substring(with: match.range(at: 1))
             let code = name.hasPrefix("#x") || name.hasPrefix("#X")
                 ? UInt32(name.dropFirst(2), radix: 16) : name.hasPrefix("#") ? UInt32(name.dropFirst()) : nil
@@ -63,7 +64,7 @@ enum HTMLText {
         return out + ns.substring(from: at)
     }
 
-    static func byExpressions(_ html: String) -> String {
+    public static func byExpressions(_ html: String) -> String {
         var s = html.replacingOccurrences(
             of: #"(?is)<(style|script|head|title)\b.*?</\1>"#, with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: #"(?i)<(br|/p|/div|/tr|/li|/h\d)\b[^>]*>"#, with: "\n", options: .regularExpression)
@@ -80,10 +81,10 @@ enum HTMLText {
     /// than ASCII (ſ is s to them, ﬆ is st, and whether a name ends depends on the letter or mark after
     /// it; \d is any decimal digit), or an entity's (Foundation's search takes the Greek question mark
     /// for a semicolon, and has its own idea of what may follow &#39;).
-    struct Unsure: Error {}
+    public struct Unsure: Error {}
 
     /// `byExpressions`, each expression a pass over the bytes.
-    static func scanned(_ html: String) throws -> String {
+    public static func scanned(_ html: String) throws -> String {
         var bytes = Array(html.utf8)
         bytes = try droppingBlocks(bytes)
         bytes = try breakingLines(bytes)

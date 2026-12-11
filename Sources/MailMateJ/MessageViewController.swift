@@ -45,7 +45,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     private var previewURLs: [URL] = []
     /// Whether the page shows the buttons' ⌥ variants (⌥ is held).
     private var showsOptionVariants = false
-    private var flagsMonitor: Any?
+    nonisolated(unsafe) private var flagsMonitor: Any?
     /// The user clicked Load for the message on screen.
     private var loadRemoteForCurrent = false
 
@@ -63,6 +63,11 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
+        NotificationCenter.default.removeObserver(self)
+    }
 
     /// A message page's settings: three independent locks on scripts (JavaScript off, `script-src 'none'`
     /// in the page CSP, a content rule blocking script loads), and the app's own scripts, in their own

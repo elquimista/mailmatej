@@ -1,4 +1,5 @@
 import Foundation
+import MailStore
 import Testing
 
 @testable import MailSync

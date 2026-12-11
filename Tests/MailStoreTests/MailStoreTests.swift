@@ -1382,6 +1382,31 @@ import Testing
         #expect(MailStore.sortSubject("Re: Fwd: [3] Hello") == "[3] hello")
         #expect(MailStore.sortSubject("AW: RE[2]: Plan") == "plan")
     }
+
+    @Test func perfIndexesAndTargetedLookups() throws {
+        let plans: [(sql: String, args: StatementArguments, index: String)] = [
+            ("SELECT blobId FROM message WHERE accountId = ? AND blobId = ?", ["acc", "b1"], "message_account_blob"),
+            ("SELECT blobId FROM message_part WHERE blobId = ?", ["p1"], "message_part_blob"),
+            ("SELECT threadId FROM message WHERE accountId = ? AND messageIdHeader = ? LIMIT 1", ["acc", "m@x"], "message_account_msgid"),
+            ("SELECT id FROM message WHERE accountId = ? AND inReplyTo = ?", ["acc", "m@x"], "message_account_inreplyto"),
+            ("SELECT 1 FROM message WHERE accountId = ? AND downloadState = 0 LIMIT 1", ["acc"], "message_download_pending"),
+        ]
+        for item in plans {
+            let plan = try store.dbPool.read { db in
+                try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN \(item.sql)", arguments: item.args)
+                    .map { $0["detail"] as String }.joined()
+            }
+            #expect(plan.contains(item.index), "\(item.sql): \(plan)")
+        }
+
+        try store.upsertMessages(accountId: "acc", [message("1", from: "a@x.com", at: 100), message("2", from: "b@x.com", at: 200)])
+        #expect(try store.hasPendingDownloads(accountId: "acc"))
+        #expect(try store.existingRemoteIDs(accountId: "acc", among: ["1", "3"]) == ["1"])
+        #expect(try store.existingRemoteIDs(accountId: "acc", among: []).isEmpty)
+        let ids = try store.messageIDsByRemoteID(accountId: "acc", remoteIds: ["1", "2"])
+        try store.setDownloadState(1, messageIds: Array(ids.values))
+        #expect(try !store.hasPendingDownloads(accountId: "acc"))
+    }
 }
 
 final class Counter: @unchecked Sendable {

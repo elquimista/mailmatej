@@ -157,7 +157,10 @@ final class SignaturesPane: NSViewController, NSTableViewDataSource, NSTableView
     }
 
     // Servers' signatures change with their accounts' syncs.
-    @objc private func storeChanged(_ notification: Notification) { reload() }
+    @objc private func storeChanged(_ notification: Notification) {
+        guard isViewLoaded, view.window?.isVisible == true else { return }
+        reload()
+    }
 
     override func viewWillAppear() {
         super.viewWillAppear()

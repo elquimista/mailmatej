@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 /// URL patterns for remote content. Each is valid both as a WebKit content-rule `url-filter`
 /// (a limited regex dialect: no `|`, no groups) and as an `NSRegularExpression`, so the counts
@@ -131,37 +130,54 @@ public enum MessageHTML {
 
     // MARK: Fonts
 
+    private static let sansSerifRegex = try! NSRegularExpression(pattern: #"(?i)(?<![\w-])sans-serif(?![\w-])"#)
+    private static let styleBlockRegex = try! NSRegularExpression(pattern: #"(?is)(<style\b[^>]*>)(.*?)(</style>)"#)
+    private static let styleOrFaceAttrRegex = try! NSRegularExpression(pattern: #"(?i)(\s(?:style|face)\s*=\s*)("[^"]*"|'[^']*')"#)
+    private static let cidRegex = try! NSRegularExpression(pattern: #"(?i)\bcid:([^"'\s)>]+)"#)
+    private static let cidAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return allowed
+    }()
+
     /// Puts `Helvetica` in front of the generic `sans-serif` in CSS (style attributes, `<style>` blocks,
     /// `<font face>`). In WebKit inside an app, bold `sans-serif` falls back to a synthesized bold that
     /// looks heavy; the message page maps `Helvetica` to its real faces, so this keeps bold text crisp.
     static func pinGenericSansSerif(_ html: String) -> String {
         func pin(_ css: String) -> String {
-            replace(#"(?i)(?<![\w-])sans-serif(?![\w-])"#, in: css) { _ in "Helvetica, sans-serif" }
+            replace(sansSerifRegex, in: css) { _ in "Helvetica, sans-serif" }
         }
-        var out = replace(#"(?is)(<style\b[^>]*>)(.*?)(</style>)"#, in: html) { m in m[1] + pin(m[2]) + m[3] }
-        out = replace(#"(?i)(\s(?:style|face)\s*=\s*)("[^"]*"|'[^']*')"#, in: out) { m in m[1] + pin(m[2]) }
+        var out = replace(styleBlockRegex, in: html) { m in m[1] + pin(m[2]) + m[3] }
+        out = replace(styleOrFaceAttrRegex, in: out) { m in m[1] + pin(m[2]) }
         return out
     }
 
     // MARK: Embedded images
 
     static func rewriteCIDs(_ html: String, messageId: Int64) -> String {
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#")
-        return replace(#"(?i)\bcid:([^"'\s)>]+)"#, in: html) { match in
+        replace(cidRegex, in: html) { match in
             let cid = match[1].removingPercentEncoding ?? match[1]
-            return "\(cidScheme)://\(messageId)/" + (cid.addingPercentEncoding(withAllowedCharacters: allowed) ?? cid)
+            return "\(cidScheme)://\(messageId)/" + (cid.addingPercentEncoding(withAllowedCharacters: cidAllowed) ?? cid)
         }
     }
 
     // MARK: Remote resources
+
+    private static let remoteURLPattern = #"(?:https?|ftp|wss?):[^"'\s>)]+"#
+    private static let remoteAttrRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(src|background|poster|data)\s*=\s*["']?\s*("# + remoteURLPattern + ")")
+    private static let stylesheetRegexes = [
+        #"(?i)<link\b[^>]*\bhref\s*=\s*["']?\s*("# + remoteURLPattern + ")",
+        #"(?i)url\(\s*["']?\s*("# + remoteURLPattern + ")",
+        #"(?i)@import\s+["']("# + remoteURLPattern + ")",
+    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let srcsetRegex = try! NSRegularExpression(pattern: #"(?i)\bsrcset\s*=\s*["']([^"']*)["']"#)
 
     /// The remote resources the HTML refers to, each once, in its order, with what refers to them as
     /// MailMate names it: "<tag> <attribute>" ("img src", "td background"), "img srcset", or
     /// "stylesheet" (a `<link>`, `@import`, or CSS `url()`, a stylesheet's fonts and images too).
     static func remoteResources(in html: String) -> [(url: String, kind: String)] {
         var found: [(at: Int, url: String, kind: String)] = []
-        let remote = #"(?:https?|ftp|wss?):[^"'\s>)]+"#
         // An attribute's tag: the name after the nearest "<" before it.
         let text = html as NSString
         func tag(before location: Int) -> String {
@@ -171,17 +187,13 @@ public enum MessageHTML {
             let name = rest.prefix { $0.isLetter || $0.isNumber || $0 == "-" }
             return name.isEmpty ? "element" : name.lowercased()
         }
-        for (at, groups) in located(#"(?i)\b(src|background|poster|data)\s*=\s*["']?\s*("# + remote + ")", in: html) {
+        for (at, groups) in located(remoteAttrRegex, in: html, ns: text) {
             found.append((at, groups[2], "\(tag(before: at)) \(groups[1].lowercased())"))
         }
-        for pattern in [
-            #"(?i)<link\b[^>]*\bhref\s*=\s*["']?\s*("# + remote + ")",
-            #"(?i)url\(\s*["']?\s*("# + remote + ")",
-            #"(?i)@import\s+["']("# + remote + ")",
-        ] {
-            for (at, groups) in located(pattern, in: html) { found.append((at, groups[1], "stylesheet")) }
+        for regex in stylesheetRegexes {
+            for (at, groups) in located(regex, in: html, ns: text) { found.append((at, groups[1], "stylesheet")) }
         }
-        for (at, groups) in located(#"(?i)\bsrcset\s*=\s*["']([^"']*)["']"#, in: html) {
+        for (at, groups) in located(srcsetRegex, in: html, ns: text) {
             for candidate in groups[1].split(separator: ",") {
                 if let url = candidate.split(whereSeparator: \.isWhitespace).first, url.contains("://") {
                     found.append((at, String(url), "img srcset"))
@@ -202,14 +214,29 @@ public enum MessageHTML {
         return pixel ? .trackingPixel : nil
     }
 
+    private static let imgTagRegex = try! NSRegularExpression(pattern: #"(?i)<img\b[^>]*>"#)
+    private static let imgSrcRegex = try! NSRegularExpression(pattern: #"(?i)\bsrc\s*=\s*["']?\s*((?:https?|ftp):[^"'\s>]+)"#)
+    private static let imgAltRegex = try! NSRegularExpression(pattern: #"(?i)\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+    private static let imgSrcsetAttrRegex = try! NSRegularExpression(pattern: #"(?i)\s+srcset\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#)
+    private static let styleAttrRegex = try! NSRegularExpression(pattern: #"(?i)\bstyle\s*=\s*["']([^"']*)["']"#)
+    private static let widthAttrRegex = try! NSRegularExpression(pattern: #"(?i)\swidth\s*="#)
+    private static let widthCSSRegex = try! NSRegularExpression(pattern: #"(?i)(^|[;\s])width\s*:"#)
+    private static let heightAttrRegex = try! NSRegularExpression(pattern: #"(?i)\sheight\s*="#)
+    private static let heightCSSRegex = try! NSRegularExpression(pattern: #"(?i)(^|[;\s])height\s*:"#)
+    private static let tinyWidthAttrRegex = try! NSRegularExpression(pattern: #"(?i)\bwidth\s*=\s*["']?\s*[01](?:px)?\s*(?:["'\s/>])"#)
+    private static let tinyHeightAttrRegex = try! NSRegularExpression(pattern: #"(?i)\bheight\s*=\s*["']?\s*[01](?:px)?\s*(?:["'\s/>])"#)
+    private static let hiddenStyleRegex = try! NSRegularExpression(pattern: #"(?i)display\s*:\s*none|visibility\s*:\s*hidden"#)
+    private static let tinyWidthCSSRegex = try! NSRegularExpression(pattern: #"(?i)\bwidth\s*:\s*[01]px"#)
+    private static let tinyHeightCSSRegex = try! NSRegularExpression(pattern: #"(?i)\bheight\s*:\s*[01]px"#)
+
     /// Rewrites remote `<img>` sources. Hidden or 0–1 px images (classic open-tracking pixels) get an
     /// empty image and are recorded in `pixels`. Other remote images get the placeholder box when
     /// blocked (always, if strictly blocked), with the original URL as a tooltip.
     static func replaceRemoteImages(_ html: String, blockRemote: Bool, pixels: inout Set<String>) -> String {
         var found = Set<String>()
-        let result = replace(#"(?i)<img\b[^>]*>"#, in: html) { match in
+        let result = replace(imgTagRegex, in: html) { match in
             var tag = match[0]
-            guard let src = matches(#"(?i)\bsrc\s*=\s*["']?\s*((?:https?|ftp):[^"'\s>]+)"#, in: tag).first?[1] else {
+            guard let src = firstGroup(imgSrcRegex, in: tag) else {
                 return tag
             }
             if isTrackingPixel(tag) {
@@ -217,35 +244,31 @@ public enum MessageHTML {
                 return tag.replacingOccurrences(of: src, with: "data:,")
             }
             guard blockRemote || RemoteContentRules.isStrict(src) else { return tag }
-            let alt = htmlUnescape(matches(#"(?i)\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#, in: tag).first
-                .map { $0[1] + $0[2] + $0[3] } ?? "")
-            tag = replace(#"(?i)\s+srcset\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#, in: tag) { _ in "" }
+            let alt = htmlUnescape(firstGroups(imgAltRegex, in: tag).map { $0[1] + $0[2] + $0[3] } ?? "")
+            tag = replace(imgSrcsetAttrRegex, in: tag) { _ in "" }
             tag = tag.replacingOccurrences(of: src, with: blockedImagePlaceholder(alt: alt))
             var extra = "data-mmj-blocked title=\"Blocked: \(src.replacingOccurrences(of: "\"", with: "&quot;"))\""
-            let style = matches(#"(?i)\bstyle\s*=\s*["']([^"']*)["']"#, in: tag).first?[1] ?? ""
+            let style = firstGroup(styleAttrRegex, in: tag) ?? ""
             let size = placeholderSize(alt: alt)
-            if matches(#"(?i)\swidth\s*="#, in: tag).isEmpty && matches(#"(?i)(^|[;\s])width\s*:"#, in: style).isEmpty {
+            if !hasMatch(widthAttrRegex, in: tag) && !hasMatch(widthCSSRegex, in: style) {
                 extra += " width=\"\(size.width)\""
             }
-            if matches(#"(?i)\sheight\s*="#, in: tag).isEmpty && matches(#"(?i)(^|[;\s])height\s*:"#, in: style).isEmpty {
+            if !hasMatch(heightAttrRegex, in: tag) && !hasMatch(heightCSSRegex, in: style) {
                 extra += " height=\"\(size.height)\""
             }
-            return tag.replacingOccurrences(of: #"(?i)^<img\b"#, with: "<img \(extra)", options: .regularExpression)
+            return "<img \(extra)" + tag.dropFirst(4)
         }
         pixels.formUnion(found)
         return result
     }
 
     static func isTrackingPixel(_ tag: String) -> Bool {
-        let tiny = #"\s*=\s*["']?\s*[01](?:px)?\s*(?:["'\s/>])"#
-        if !matches(#"(?i)\bwidth"# + tiny, in: tag).isEmpty && !matches(#"(?i)\bheight"# + tiny, in: tag).isEmpty {
+        if hasMatch(tinyWidthAttrRegex, in: tag) && hasMatch(tinyHeightAttrRegex, in: tag) {
             return true
         }
-        if let style = matches(#"(?i)\bstyle\s*=\s*["']([^"']*)["']"#, in: tag).first?[1] {
-            if !matches(#"(?i)display\s*:\s*none|visibility\s*:\s*hidden"#, in: style).isEmpty { return true }
-            if !matches(#"(?i)\bwidth\s*:\s*[01]px"#, in: style).isEmpty
-                && !matches(#"(?i)\bheight\s*:\s*[01]px"#, in: style).isEmpty
-            {
+        if let style = firstGroup(styleAttrRegex, in: tag) {
+            if hasMatch(hiddenStyleRegex, in: style) { return true }
+            if hasMatch(tinyWidthCSSRegex, in: style) && hasMatch(tinyHeightCSSRegex, in: style) {
                 return true
             }
         }
@@ -254,38 +277,36 @@ public enum MessageHTML {
 
     // MARK: Regex helpers
 
-    /// Each pattern compiled once: `prepare` runs them per style attribute and per image, thousands of
-    /// times for a newsletter. (A fixed set of patterns, so it stays small.)
-    private static let compiled = Mutex<[String: NSRegularExpression]>([:])
+    private static func hasMatch(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
 
-    private static func regex(_ pattern: String) -> NSRegularExpression {
-        compiled.withLock { cache in
-            if let regex = cache[pattern] { return regex }
-            let regex = try! NSRegularExpression(pattern: pattern)
-            cache[pattern] = regex
-            return regex
-        }
+    private static func firstGroup(_ regex: NSRegularExpression, in text: String) -> String? {
+        guard let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), m.numberOfRanges > 1,
+            let r = Range(m.range(at: 1), in: text)
+        else { return nil }
+        return String(text[r])
+    }
+
+    private static func firstGroups(_ regex: NSRegularExpression, in text: String) -> [String]? {
+        guard let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: text).map { String(text[$0]) } ?? "" }
     }
 
     /// Each match's location (UTF-16 offset) and groups.
-    private static func located(_ pattern: String, in text: String) -> [(Int, [String])] {
-        regex(pattern).matches(in: text, range: NSRange(text.startIndex..., in: text)).map { m in
+    private static func located(_ regex: NSRegularExpression, in text: String, ns: NSString) -> [(Int, [String])] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { m in
             (m.range.location, (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: text).map { String(text[$0]) } ?? "" })
         }
     }
 
-    private static func matches(_ pattern: String, in text: String) -> [[String]] {
-        let regex = regex(pattern)
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { m in
-            (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: text).map { String(text[$0]) } ?? "" }
-        }
-    }
-
-    private static func replace(_ pattern: String, in text: String, with transform: ([String]) -> String) -> String {
-        let regex = regex(pattern)
+    private static func replace(_ regex: NSRegularExpression, in text: String, with transform: ([String]) -> String) -> String {
+        let all = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard !all.isEmpty else { return text }
         var result = ""
+        result.reserveCapacity(text.utf8.count)
         var last = text.startIndex
-        for m in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        for m in all {
             guard let range = Range(m.range, in: text) else { continue }
             let groups = (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: text).map { String(text[$0]) } ?? "" }
             result += text[last..<range.lowerBound] + transform(groups)

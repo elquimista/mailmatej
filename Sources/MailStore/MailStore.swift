@@ -24,6 +24,12 @@ public final class MailStore: Sendable {
         var config = Configuration()
         config.label = "MailStore"
         config.prepareDatabase { db in
+            // Larger page cache, in-memory temp B-trees and memory-mapped reads for big stores.
+            try db.execute(sql: """
+                PRAGMA cache_size = -32768;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA mmap_size = 268435456;
+                """)
             // The last `n` labels of an address's domain ("x@a.b.example.co.uk", 2 → "co.uk"), for smart
             // mailboxes' Top-, Second- and Third-Level.
             db.add(function: DatabaseFunction("mmj_domain_level", argumentCount: 2, pure: true) { values in
@@ -50,6 +56,7 @@ public final class MailStore: Sendable {
         }
         dbPool = try DatabasePool(path: directory.appendingPathComponent("mail.sqlite").path, configuration: config)
         try Schema.migrator.migrate(dbPool)
+        try? dbPool.writeWithoutTransaction { db in try db.execute(sql: "PRAGMA optimize") }
         blobs = BlobStore(root: directory.appendingPathComponent("Messages", isDirectory: true))
         try refreshSmartCatalog()
     }
@@ -781,24 +788,28 @@ public final class MailStore: Sendable {
                 let find = try db.cachedStatement(sql: "SELECT id FROM message WHERE accountId = ? AND remoteId = ?")
                 let keywords = try db.cachedStatement(sql: "SELECT keyword FROM message_keyword WHERE messageId = ?")
                 let boxes = try db.cachedStatement(sql: "SELECT mailboxId FROM message_mailbox WHERE messageId = ?")
+                let addKeyword = try db.cachedStatement(
+                    sql: "INSERT OR IGNORE INTO message_keyword (messageId, keyword) VALUES (?, ?)")
+                let removeKeyword = try db.cachedStatement(
+                    sql: "DELETE FROM message_keyword WHERE messageId = ? AND keyword = ?")
+                let clearBoxes = try db.cachedStatement(sql: "DELETE FROM message_mailbox WHERE messageId = ?")
+                let addBox = try db.cachedStatement(sql: "INSERT INTO message_mailbox (messageId, mailboxId) VALUES (?, ?)")
                 for (remoteId, state) in chunk {
                     guard let id = try Int64.fetchOne(find, arguments: [accountId, remoteId]) else { continue }
                     let have = Set(try String.fetchAll(keywords, arguments: [id]))
                     for keyword in managed where have.contains(keyword) != state.keywords.contains(keyword) {
                         let on = state.keywords.contains(keyword)
-                        try db.execute(
-                            sql: on ? "INSERT OR IGNORE INTO message_keyword (messageId, keyword) VALUES (?, ?)"
-                                : "DELETE FROM message_keyword WHERE messageId = ? AND keyword = ?",
-                            arguments: [id, keyword])
+                        try (on ? addKeyword : removeKeyword).execute(arguments: [id, keyword])
                         if let column = Self.keywordColumns[keyword] {
-                            try db.execute(sql: "UPDATE message SET \(column) = ? WHERE id = ?", arguments: [on, id])
+                            let update = try db.cachedStatement(sql: "UPDATE message SET \(column) = ? WHERE id = ?")
+                            try update.execute(arguments: [on, id])
                         }
                     }
                     let wantedBoxes = Set(state.mailboxes.compactMap { mailboxIds[$0] })
                     guard Set(try Int64.fetchAll(boxes, arguments: [id])) != wantedBoxes else { continue }
-                    try db.execute(sql: "DELETE FROM message_mailbox WHERE messageId = ?", arguments: [id])
+                    try clearBoxes.execute(arguments: [id])
                     for box in wantedBoxes {
-                        try db.execute(sql: "INSERT INTO message_mailbox (messageId, mailboxId) VALUES (?, ?)", arguments: [id, box])
+                        try addBox.execute(arguments: [id, box])
                     }
                 }
             }
@@ -835,12 +846,14 @@ public final class MailStore: Sendable {
                 try db.execute(sql: "DELETE FROM message WHERE accountId = ? AND remoteId IN (\(marks))", arguments: arguments)
             }
         }
-        let files: (raw: [String], parts: [String]) = try write { db in
-            if !moves.isEmpty { try Self.renumberThreads(db, moves) }
-            // A server can share a blob between messages: what another message still has stays.
-            let stillUsed = try Self.blobIds(db, accountId: accountId, among: raw.union(parts))
-            return (Array(raw.subtracting(stillUsed)), Array(parts.subtracting(stillUsed)))
+        if !moves.isEmpty {
+            try write { db in try Self.renumberThreads(db, moves) }
         }
+        // A server can share a blob between messages: what another message still has stays.
+        let stillUsed = try dbPool.read { db in
+            try Self.blobIds(db, accountId: accountId, among: raw.union(parts))
+        }
+        let files = (raw: Array(raw.subtracting(stillUsed)), parts: Array(parts.subtracting(stillUsed)))
         // Their raw copies and kept parts go with them.
         for blobId in files.raw { blobs.remove(accountId: accountId, blobId: blobId) }
         for blobId in files.parts { try? FileManager.default.removeItem(at: blobs.partURL(accountId: accountId, blobId: blobId)) }
@@ -853,10 +866,13 @@ public final class MailStore: Sendable {
         let list = String(decoding: try JSONEncoder().encode(Array(candidates)), as: UTF8.self)
         return Set(try String.fetchAll(
             db, sql: """
-                SELECT blobId FROM message WHERE accountId = ? AND blobId IN (SELECT value FROM json_each(?))
-                UNION SELECT p.blobId FROM message_part p JOIN message m ON m.id = p.messageId
-                WHERE m.accountId = ? AND p.blobId IN (SELECT value FROM json_each(?))
-                """, arguments: [accountId, list, accountId, list]))
+                SELECT m.blobId FROM json_each(?) j
+                CROSS JOIN message m ON m.accountId = ? AND m.blobId = j.value
+                UNION SELECT p.blobId FROM json_each(?) j
+                CROSS JOIN message_part p ON p.blobId = j.value
+                CROSS JOIN message m ON m.id = p.messageId
+                WHERE m.accountId = ?
+                """, arguments: [list, accountId, list, accountId]))
     }
 
     // MARK: Full download
@@ -874,6 +890,15 @@ public final class MailStore: Sendable {
             self.blobId = blobId
             self.size = size
             self.hasBody = hasBody
+        }
+    }
+
+    /// Whether the account has any message waiting to be downloaded (uses `message_download_pending`).
+    public func hasPendingDownloads(accountId: String) throws -> Bool {
+        try dbPool.read { db in
+            try Bool.fetchOne(
+                db, sql: "SELECT 1 FROM message WHERE accountId = ? AND downloadState = 0 LIMIT 1",
+                arguments: [accountId]) == true
         }
     }
 
@@ -955,20 +980,28 @@ public final class MailStore: Sendable {
     }
 
     public func saveBody(messageId: Int64, _ body: MessageBody, parts: [MessagePart] = []) throws {
+        // Compress and split text outside the writer lock so UI clicks don't wait on CPU work.
+        let packedHTML = Self.packed(body.html)
+        let packedText = Self.packed(body.text)
+        let split = QuotedText.split(text: body.text, html: body.html)
+        let fetchedAt = Date().timeIntervalSince1970
         try write { db in
-            try db.execute(
-                sql: "INSERT OR REPLACE INTO message_body (messageId, html, text, fetchedAt) VALUES (?, ?, ?, ?)",
-                arguments: [messageId, Self.packed(body.html), Self.packed(body.text), Date().timeIntervalSince1970])
-            try db.execute(sql: "DELETE FROM message_part WHERE messageId = ?", arguments: [messageId])
-            for (position, p) in parts.enumerated() {
-                try db.execute(
-                    sql: """
-                        INSERT OR REPLACE INTO message_part (messageId, blobId, cid, type, name, size, position)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                    arguments: [messageId, p.blobId, p.cid.map(MessagePart.normalizeCID), p.type, p.name, p.size, position])
+            let save = try db.cachedStatement(
+                sql: "INSERT OR REPLACE INTO message_body (messageId, html, text, fetchedAt) VALUES (?, ?, ?, ?)")
+            try save.execute(arguments: [messageId, packedHTML, packedText, fetchedAt])
+            let clearParts = try db.cachedStatement(sql: "DELETE FROM message_part WHERE messageId = ?")
+            try clearParts.execute(arguments: [messageId])
+            if !parts.isEmpty {
+                let addPart = try db.cachedStatement(sql: """
+                    INSERT OR REPLACE INTO message_part (messageId, blobId, cid, type, name, size, position)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """)
+                for (position, p) in parts.enumerated() {
+                    try addPart.execute(
+                        arguments: [messageId, p.blobId, p.cid.map(MessagePart.normalizeCID), p.type, p.name, p.size, position])
+                }
             }
-            try Self.indexText(db, messageId: messageId, text: body.text, html: body.html)
+            try Self.indexText(db, messageId: messageId, split: split)
         }
     }
 
@@ -978,7 +1011,12 @@ public final class MailStore: Sendable {
     static func indexText(
         _ db: Database, messageId: Int64, text: String?, html: String?, headers: (subject: String, addresses: String)? = nil
     ) throws {
-        let split = QuotedText.split(text: text, html: html)
+        try indexText(db, messageId: messageId, split: QuotedText.split(text: text, html: html), headers: headers)
+    }
+
+    static func indexText(
+        _ db: Database, messageId: Int64, split: QuotedText.Split, headers: (subject: String, addresses: String)? = nil
+    ) throws {
         guard !split.all.isEmpty else { return }
         var headers = headers
         if headers == nil, let subject = try String.fetchOne(db, sql: "SELECT subject FROM message WHERE id = ?", arguments: [messageId]) {
@@ -988,8 +1026,9 @@ public final class MailStore: Sendable {
             headers = (subject, addresses.joined(separator: " "))
         }
         guard let headers else { return }  // a message gone meanwhile
-        try db.execute(
-            sql: "INSERT OR REPLACE INTO message_fts (rowid, subject, addresses, unquoted, quoted) VALUES (?, ?, ?, ?, ?)",
+        let addFTS = try db.cachedStatement(
+            sql: "INSERT OR REPLACE INTO message_fts (rowid, subject, addresses, unquoted, quoted) VALUES (?, ?, ?, ?, ?)")
+        try addFTS.execute(
             arguments: [messageId, headers.subject, headers.addresses, String(split.unquoted.prefix(100_000)),
                         String(split.quoted.prefix(100_000))])
     }
@@ -1059,10 +1098,11 @@ public final class MailStore: Sendable {
 
     public func refs(ids: [Int64]) throws -> [MessageRef] {
         guard !ids.isEmpty else { return [] }
+        let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
         return try dbPool.read { db in
             try Row.fetchAll(
-                db, sql: "SELECT id, accountId, remoteId FROM message WHERE id IN (\(Self.placeholders(ids.count)))",
-                arguments: StatementArguments(ids)
+                db, sql: "SELECT id, accountId, remoteId FROM message WHERE id IN (SELECT value FROM json_each(?))",
+                arguments: [list]
             ).map { MessageRef(id: $0["id"], accountId: $0["accountId"], remoteId: $0["remoteId"]) }
         }
     }
@@ -1075,14 +1115,15 @@ public final class MailStore: Sendable {
     /// Which of these messages are in a mailbox with this role.
     public func messageIDs(_ ids: [Int64], inRole role: String) throws -> Set<Int64> {
         guard !ids.isEmpty else { return [] }
+        let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
         return try dbPool.read { db in
             Set(try Int64.fetchAll(
                 db,
                 sql: """
                     SELECT DISTINCT mm.messageId FROM message_mailbox mm JOIN mailbox b ON b.id = mm.mailboxId
-                    WHERE b.role = ? AND mm.messageId IN (\(Self.placeholders(ids.count)))
+                    WHERE b.role = ? AND mm.messageId IN (SELECT value FROM json_each(?))
                     """,
-                arguments: StatementArguments([role] as [any DatabaseValueConvertible] + ids)))
+                arguments: [role, list]))
         }
     }
 
@@ -1116,12 +1157,11 @@ public final class MailStore: Sendable {
         try write { db in
             try Self.countInMailboxes(db, ids, sign: -1)
             try db.execute(
-                sql: "DELETE FROM message_mailbox WHERE messageId IN (\(Self.placeholders(messageIds.count)))",
-                arguments: StatementArguments(messageIds))
-            for id in messageIds {
-                try db.execute(
-                    sql: "INSERT INTO message_mailbox (messageId, mailboxId) VALUES (?, ?)", arguments: [id, mailboxId])
-            }
+                sql: "DELETE FROM message_mailbox WHERE messageId IN (SELECT value FROM json_each(?))",
+                arguments: [ids])
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO message_mailbox (messageId, mailboxId) SELECT value, ? FROM json_each(?)",
+                arguments: [mailboxId, ids])
             try Self.countInMailboxes(db, ids, sign: 1)
         }
     }
@@ -1129,12 +1169,13 @@ public final class MailStore: Sendable {
     /// Each message's mailboxes (local ids), e.g. to put messages back where they were.
     public func mailboxIDs(messageIds: [Int64]) throws -> [Int64: [Int64]] {
         guard !messageIds.isEmpty else { return [:] }
+        let list = "[" + messageIds.map(String.init).joined(separator: ",") + "]"
         return try dbPool.read { db in
             var result: [Int64: [Int64]] = [:]
             for row in try Row.fetchAll(
                 db,
-                sql: "SELECT messageId, mailboxId FROM message_mailbox WHERE messageId IN (\(Self.placeholders(messageIds.count)))",
-                arguments: StatementArguments(messageIds))
+                sql: "SELECT messageId, mailboxId FROM message_mailbox WHERE messageId IN (SELECT value FROM json_each(?))",
+                arguments: [list])
             {
                 result[row["messageId"], default: []].append(row["mailboxId"])
             }
@@ -1237,6 +1278,17 @@ public final class MailStore: Sendable {
     public func remoteIDs(accountId: String) throws -> Set<String> {
         try dbPool.read { db in
             Set(try String.fetchAll(db, sql: "SELECT remoteId FROM message WHERE accountId = ?", arguments: [accountId]))
+        }
+    }
+
+    /// Which of `remoteIds` are already stored for `accountId` (O(|remoteIds|), not the whole account).
+    public func existingRemoteIDs(accountId: String, among remoteIds: Set<String>) throws -> Set<String> {
+        guard !remoteIds.isEmpty else { return [] }
+        let list = String(decoding: try JSONEncoder().encode(Array(remoteIds)), as: UTF8.self)
+        return try dbPool.read { db in
+            Set(try String.fetchAll(
+                db, sql: "SELECT remoteId FROM message WHERE accountId = ? AND remoteId IN (SELECT value FROM json_each(?))",
+                arguments: [accountId, list]))
         }
     }
 
@@ -1794,10 +1846,11 @@ public final class MailStore: Sendable {
     /// Which of these messages are in a list.
     public func ids(_ ids: [Int64], in scope: MessageScope) throws -> Set<Int64> {
         guard !ids.isEmpty else { return [] }
+        let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
         let (filter, args) = self.filter(scope: scope, search: nil)
         var arguments = args
-        arguments += StatementArguments(ids)
-        let sql = "SELECT m.id FROM message m WHERE \(filter) AND m.id IN (\(Self.placeholders(ids.count)))"
+        arguments += StatementArguments([list])
+        let sql = "SELECT m.id FROM message m WHERE \(filter) AND m.id IN (SELECT value FROM json_each(?))"
         return Set(try dbPool.read { db in try Int64.fetchAll(db, sql: sql, arguments: arguments) })
     }
 

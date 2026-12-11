@@ -24,6 +24,11 @@ public actor GmailAccountSync {
     private var labelIdsByName: [String: String] = [:]
     /// The labels as last stored, so a check that finds them unchanged writes nothing.
     private var storedLabels: [String]?
+    /// When labels were last fetched from Gmail (throttled so 10 s history checks don't refetch them).
+    private var lastLabelSync: Date?
+    private static let labelSyncInterval: TimeInterval = 300
+    /// Gmail system labels that aren't mailboxes (so seeing one in history doesn't trigger a label refresh).
+    private static let nonMailboxSystemLabels: Set<String> = ["UNREAD", "STARRED", "IMPORTANT", "CHAT"]
 
     public init(account: AccountRecord, tokens: GoogleTokenSource, store: MailStore, urlSession: URLSession = .shared) {
         self.account = account
@@ -90,7 +95,9 @@ public actor GmailAccountSync {
     ) async throws -> JMAPAccountSync.Result {
         var result = JMAPAccountSync.Result()
         imapUnavailable = false  // try IMAP again
-        result.mailboxes = try await syncLabels()
+        if lastLabelSync.map({ Date().timeIntervalSince($0) > Self.labelSyncInterval }) ?? true || (try? listsEverything()) == true {
+            result.mailboxes = try await syncLabels()
+        }
         if lastIdentitySync.map({ Date().timeIntervalSince($0) > JMAPAccountSync.identityInterval }) ?? true {
             do {
                 _ = try await syncIdentities()
@@ -185,6 +192,7 @@ public actor GmailAccountSync {
             add(label.id, name: name, parent: parent, role: nil, order: 10)
         }
         mailboxLabels = Set(mailboxes.map(\.remoteId))
+        lastLabelSync = Date()
         let signature = mailboxes.map { "\($0.remoteId)|\($0.parentRemoteId ?? "")|\($0.name)" }.sorted()
         guard signature != storedLabels else { return 0 }  // 0: nothing changed
         try store.applyMailboxes(accountId: account.id, upserts: mailboxes, destroyed: [], replaceAll: true)
@@ -461,7 +469,21 @@ public actor GmailAccountSync {
                 NSLog("MMJ gmail history since \(since): \(changed.count) changed, \(deleted.count) deleted, now \(latest ?? "-")")
             }
         #endif
-        let known = try store.remoteIDs(accountId: account.id)
+        guard !changed.isEmpty || !deleted.isEmpty else {
+            if let latest, latest != since { try store.setSyncState(latest, accountId: account.id, type: Self.historyState) }
+            return
+        }
+        // Refresh labels on demand if history mentions a user label we haven't seen yet.
+        let hasUnknownLabel = relabeled.values.contains { changes in
+            changes.contains { change in
+                change.labels.contains { id in
+                    !mailboxLabels.contains(id) && id != archiveLabel && !Self.nonMailboxSystemLabels.contains(id)
+                        && !id.hasPrefix("CATEGORY_")
+                }
+            }
+        }
+        if hasUnknownLabel { result.mailboxes += try await syncLabels() }
+        let known = try store.existingRemoteIDs(accountId: account.id, among: changed.union(deleted))
         if !changed.isEmpty {
             // New mail comes whole. Mail stored here whose labels changed (read, flagged, moved) changes
             // here as the history says, without fetching it again (a request and 5 quota units each:
@@ -475,7 +497,8 @@ public actor GmailAccountSync {
             let changed = Array(changed.subtracting(applied))
             let new = changed.filter { !known.contains($0) }
             let (refreshed, gone) = try await refresh(changed.filter { known.contains($0) && store.blobs.contains(accountId: account.id, blobId: $0) })
-            let headersOnly = changed.filter { known.contains($0) && !refreshed.contains($0) && !gone.contains($0) }
+            let handled = Set(refreshed).union(gone)
+            let headersOnly = changed.filter { known.contains($0) && !handled.contains($0) }
             let (metadata, missingMetadata) = try await fetch(headersOnly, format: .metadata)
             let messages = metadata.compactMap(incoming)
             try upsert(messages)
@@ -879,7 +902,8 @@ public actor GmailAccountSync {
     /// Fetches messages again (a change that didn't go through: back to Gmail's state).
     public func restore(remoteIds: [String]) async throws {
         let (refreshed, gone) = try await refresh(remoteIds.filter { store.blobs.contains(accountId: account.id, blobId: $0) })
-        let (found, missing) = try await fetch(remoteIds.filter { !refreshed.contains($0) && !gone.contains($0) }, format: .metadata)
+        let handled = Set(refreshed).union(gone)
+        let (found, missing) = try await fetch(remoteIds.filter { !handled.contains($0) }, format: .metadata)
         try upsert(found.compactMap(incoming))
         if !(missing + gone).isEmpty { try store.deleteMessages(accountId: account.id, remoteIds: missing + gone) }
     }
@@ -1055,7 +1079,8 @@ public actor GmailAccountSync {
             }
             try store.setDownloadState(1, messageIds: done)
             // What IMAP didn't have goes through the API (a few at a time, it's slow).
-            pending = Array(pending.filter { !done.contains($0.id) }.prefix(limit))
+            let doneSet = Set(done)
+            pending = Array(pending.filter { !doneSet.contains($0.id) }.prefix(limit))
             if pending.isEmpty { return .init(processed: done.count, failed: 0) }
         }
         let accountId = account.id

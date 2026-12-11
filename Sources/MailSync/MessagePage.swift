@@ -112,13 +112,18 @@ public enum MessagePage {
             + "img-src data: \(MessageHTML.cidScheme):\(https); font-src data:\(https); media-src \(MessageHTML.cidScheme):"
     }
 
+    private static let darkSchemeRegex = try! NSRegularExpression(pattern: #"prefers-color-scheme\s*:\s*dark"#, options: .caseInsensitive)
+    private static let lightSchemeRegex = try! NSRegularExpression(pattern: #"prefers-color-scheme\s*:\s*light"#, options: .caseInsensitive)
+
     /// An email's dark-mode rules made never to apply, and its light-mode ones always: a frame follows its
     /// web view's appearance whatever its own `color-scheme`, so a light-only email in a dark stack would
     /// otherwise switch to its dark styles (white text on its own white). Media queries keep their logic:
     /// `(prefers-color-scheme: dark)` becomes `(max-width: 0px)`, never true of a frame on screen.
     public static func lightOnly(_ html: String) -> String {
-        html.replacingOccurrences(of: #"(?i)prefers-color-scheme\s*:\s*dark"#, with: "max-width: 0px", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)prefers-color-scheme\s*:\s*light"#, with: "min-width: 0px", options: .regularExpression)
+        let first = darkSchemeRegex.stringByReplacingMatches(
+            in: html, range: NSRange(location: 0, length: (html as NSString).length), withTemplate: "max-width: 0px")
+        return lightSchemeRegex.stringByReplacingMatches(
+            in: first, range: NSRange(location: 0, length: (first as NSString).length), withTemplate: "min-width: 0px")
     }
 
     /// MailMate's stacked messages have their text 8 px in (its single message's, 14).
@@ -171,27 +176,36 @@ public enum MessagePage {
         return out
     }
 
+    private static let imgTagRegex = try! NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: .caseInsensitive)
+    private static let tinyAttrRegex = try! NSRegularExpression(
+        pattern: #"\b(width|height)\s*=\s*["']?\s*[0-2](px)?\s*["'\s/>]"#, options: .caseInsensitive)
+    private static let tinyStyleRegex = try! NSRegularExpression(
+        pattern: #"(width|height)\s*:\s*[0-2](px)?\s*[;"']"#, options: .caseInsensitive)
+
     /// Whether HTML shows a picture (an image not declared 1 or 2 px wide or tall, which a tracking pixel
     /// is). MailMate keeps such HTML on white even without colours: pictures, often on white themselves,
     /// look wrong on a dark page. (Seen at 1x: a Markdown message with an embedded picture stays white,
     /// one whose only image is a tracking pixel goes dark.)
     static func hasPictures(_ html: String) -> Bool {
-        var rest = html[...]
-        while let tag = rest.range(of: #"<img\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
-            let img = String(rest[tag])
-            let tiny = img.range(of: #"(?i)\b(width|height)\s*=\s*["']?\s*[0-2](px)?\s*["'\s/>]"#, options: .regularExpression) != nil
-                || img.range(of: #"(?i)(width|height)\s*:\s*[0-2](px)?\s*[;"']"#, options: .regularExpression) != nil
-            if !tiny { return true }
-            rest = rest[tag.upperBound...]
+        let ns = html as NSString
+        var found = false
+        imgTagRegex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
+            guard let range = match?.range else { return }
+            let tiny = tinyAttrRegex.firstMatch(in: html, range: range) != nil
+                || tinyStyleRegex.firstMatch(in: html, range: range) != nil
+            if !tiny {
+                found = true
+                stop.pointee = true
+            }
         }
-        return false
+        return found
     }
 
     /// Whether HTML leaves all colours to the reader, so it can be shown light-on-dark as MailMate does.
     /// Any colour counts, as in MailMate: colour, background or bgcolor, but also a colour value in any
     /// other style (Gmail's quote bar, `border-left: 1px solid rgb(204,204,204)`, keeps a reply on white).
     static func hasNoColors(_ html: String) -> Bool {
-        html.range(of: colorPattern, options: .regularExpression) == nil
+        colorRegex.firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)) == nil
     }
 
     private static let namedColors =
@@ -199,14 +213,14 @@ public enum MessagePage {
         + "magenta|pink|brown|gold|beige|ivory|indigo|violet|crimson|coral|salmon|khaki|tan|lavender|turquoise|"
         + "(?:light|dark|dim|slate|steel|royal|sky|dodger|cornflower|midnight|forest|sea|hot|deep)[a-z]+"
     private static let colorPattern =
-        #"(?i)(color|background)\s*[:=]|bgcolor|<body[^>]*\btext\s*="#
+        #"(?i)(?:color|background)\s*[:=]|bgcolor|<body[^>]*\btext\s*="#
         // A colour value in a style declaration (a property name, then no "/", so not a URL): rgb(), hsl()
-        // and the like, or a hex code.
-        + #"|[a-z-]+\s*:[^;"'{}<>/]*\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\s*\("#
-        + #"|[a-z-]+\s*:[^;"'{}<>/]*#[0-9a-f]{3,8}\b"#
+        // and the like, or a hex code. Possessive quantifier avoids backtracking on every word in the HTML.
+        + #"|\b[a-z-]++\s*+:[^;"'{}<>/]*(?:\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\s*\(|#[0-9a-f]{3,8}\b)"#
         // A named colour in a border, outline, shadow, underline or SVG paint.
-        + #"|(?:border|outline|shadow|decoration|column-rule|fill|stroke)[a-z-]*\s*:[^;"'{}<>]*\b(?:"#
+        + #"|(?:border|outline|shadow|decoration|column-rule|fill|stroke)[a-z-]*+\s*+:[^;"'{}<>]*\b(?:"#
         + namedColors + #")\b"#
+    private static let colorRegex = try! NSRegularExpression(pattern: colorPattern)
 
     /// A plain-text body as HTML: one block per line, and runs of quoted lines ("> ...") as quote blocks
     /// with the markers removed, nested per level, as MailMate shows them.

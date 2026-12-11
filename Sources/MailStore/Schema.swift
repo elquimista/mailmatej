@@ -396,6 +396,16 @@ enum Schema {
                 """)
         }
 
+        m.registerMigration("v25-perf-indexes") { db in
+            // Avoids full account/part scans in deleteMessages blob-sharing checks and Message-ID lookups.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS message_account_blob ON message(accountId, blobId);
+                CREATE INDEX IF NOT EXISTS message_part_blob ON message_part(blobId);
+                CREATE INDEX IF NOT EXISTS message_account_msgid ON message(accountId, messageIdHeader);
+                CREATE INDEX IF NOT EXISTS message_account_inreplyto ON message(accountId, inReplyTo);
+                """)
+        }
+
         return m
     }
 }

@@ -60,7 +60,8 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     private let widths: [Column: CGFloat]
     /// Dates as "47 hours ago", "11 days ago" (MailMate's Correspondence pane) instead of day and time.
     private let relativeDates: Bool
-    private var relativeTimer: Timer?
+    nonisolated(unsafe) private var relativeTimer: Timer?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private(set) var ids: [Int64] = []
     private var cache: [Int64: MessageRow] = [:]
     private var suppressSelection = false
@@ -98,14 +99,20 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         self.relativeDates = relativeDates
         sort = Self.savedSort(autosaveName) ?? defaultSort
         super.init(nibName: nil, bundle: nil)
-        NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
+        observers.append(NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {  // Rows take their mailboxes' new colors.
                 guard let self, self.isViewLoaded else { return }
                 self.rowColors.removeAll()
                 self.cache.removeAll()
                 self.tableView.reloadData()
             }
-        }
+        })
+    }
+
+    deinit {
+        relativeTimer?.invalidate()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -319,7 +326,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     private var lastClipOrigin: NSPoint?
 
     /// Whether the end new mail arrives at is in view (with no rows, it is).
-    var showsNewestEnd: Bool { ids.isEmpty || isFullyVisible(sort.ascending ? ids.last : ids.first) }
+    var showsNewestEnd: Bool { ids.isEmpty || isRowFullyVisible(sort.ascending ? ids.count - 1 : 0) }
 
     /// How a reload that brought new mail scrolls: to the end it arrives at while following it (sorted by
     /// date), otherwise keeping the user's position.
@@ -346,7 +353,13 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
     /// Whether the message's row is entirely in view (not cut off or under the column header).
     func isFullyVisible(_ id: Int64?) -> Bool {
-        guard let id, let row = ids.firstIndex(of: id), let span = rowSpan else { return false }
+        guard let id, let row = ids.firstIndex(of: id) else { return false }
+        return isRowFullyVisible(row)
+    }
+
+    /// Whether `row` is entirely in view (O(1): avoids scanning `ids` on every scroll frame).
+    private func isRowFullyVisible(_ row: Int) -> Bool {
+        guard row >= 0, row < ids.count, let span = rowSpan else { return false }
         // Vertically only: rows can be a little wider than the visible area (column widths).
         let rect = tableView.rect(ofRow: row)
         return rect.minY + 1 >= span.top && rect.maxY - 1 <= span.bottom
@@ -408,7 +421,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         }
         // The toggled row's chevron turns.
         redrawRows([row])
-        tableView.selectRowIndexes(IndexSet(selecting.compactMap { newIDs.firstIndex(of: $0) }), byExtendingSelection: false)
+        tableView.selectRowIndexes(IndexSet(Self.rows(of: selecting, in: newIDs)), byExtendingSelection: false)
         suppressSelection = false
         return true
     }

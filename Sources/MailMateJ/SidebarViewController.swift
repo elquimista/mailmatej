@@ -85,13 +85,14 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     private var savesOnQuit = false
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     private func saveOnQuit() {
         guard !savesOnQuit else { return }
         savesOnQuit = true
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) {
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) {
             [weak self] _ in MainActor.assumeIsolated { self?.saveForNextLaunch(now: true) }
-        }
+        })
     }
 
     /// Opens a mailbox in another viewer window: a new tab (true) or window (false). Set in viewer windows.
@@ -163,30 +164,34 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         super.init(nibName: nil, bundle: nil)
         // Posted on the main thread; at once, before the sidebar shows the new mailbox. Each sidebar keeps
         // its own rows open, so the forgotten mailbox's are taken out of each.
-        NotificationCenter.default.addObserver(forName: MailboxSettings.didForget, object: nil, queue: nil) { [weak self] note in
+        observers.append(NotificationCenter.default.addObserver(forName: MailboxSettings.didForget, object: nil, queue: nil) { [weak self] note in
             guard let key = note.userInfo?[MailboxSettings.forgottenKey] as? String else { return }
             MainActor.assumeIsolated {
                 self?.expandedKeys = self?.expandedKeys.filter { $0 != key && !$0.hasPrefix(key + ".") } ?? []
             }
-        }
-        NotificationCenter.default.addObserver(
+        })
+        observers.append(NotificationCenter.default.addObserver(
             forName: .submailboxSettingsDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.rebuild() }
-        }
-        NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.restyleVisibleRows() }
-        }
+        })
         // The names stay solid whatever the window's focus: they're drawn in a color of their own, not
         // blended with the sidebar (see SidebarCellText), so nothing is set again when it changes.
-        NotificationCenter.default.addObserver(forName: Self.expansionDidChange, object: nil, queue: nil) { [weak self] note in
+        observers.append(NotificationCenter.default.addObserver(forName: Self.expansionDidChange, object: nil, queue: nil) { [weak self] note in
             guard let key = note.userInfo?["key"] as? String, let expanded = note.userInfo?["expanded"] as? Bool else { return }
             let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
                 guard let self, let partner = self.expansionPartner, sender == ObjectIdentifier(partner) else { return }
                 self.follow(key, expanded: expanded)
             }
-        }
+        })
+    }
+
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
 
     /// The partner's row opened or closed by the user: this one's too, so a viewer's sidebar and the
@@ -1614,9 +1619,9 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// Keeps a row open or closed across launches (the last sidebar changed is what the next launch
     /// starts with), and tells the partner sidebar when the user did it.
     private func remember(_ key: String, expanded: Bool) {
+        guard !isReloading, !following else { return }
         if expanded { expandedKeys.insert(key) } else { expandedKeys.remove(key) }
         UserDefaults.standard.set(Array(expandedKeys), forKey: Self.expandedDefaultsKey)
-        guard !isReloading, !following else { return }
         NotificationCenter.default.post(name: Self.expansionDidChange, object: self, userInfo: ["key": key, "expanded": expanded])
     }
 

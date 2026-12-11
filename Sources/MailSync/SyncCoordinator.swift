@@ -814,6 +814,13 @@ public actor SyncCoordinator {
     /// Starts downloading the account's messages that aren't stored locally yet (no-op if running).
     public func startDownloads(_ accountId: String) {
         guard downloadTasks[accountId] == nil, statuses[accountId]?.isOffline != true else { return }
+        if (try? store.hasPendingDownloads(accountId: accountId)) != true {
+            // Nothing waiting to download: skip spawning a loop, scanning the whole account, and waking the UI.
+            if let current = statuses[accountId], current.isDownloading || current.downloaded < current.total {
+                reportDownloadProgress(accountId, active: false)
+            }
+            return
+        }
         if let gmail = gmailEngines[accountId] {
             downloadTasks[accountId] = Task {
                 // No pause between batches: Gmail's limit is per request, and the requests pace themselves.
@@ -881,10 +888,14 @@ public actor SyncCoordinator {
 
     private func reportDownloadProgress(_ accountId: String, active: Bool) {
         guard let progress = try? store.downloadProgress(accountId: accountId) else { return }
+        let downloading = active && progress.downloaded < progress.total
         var status = statuses[accountId] ?? AccountSyncStatus(accountId: accountId, phase: .idle, lastSuccess: nil)
+        guard status.downloaded != progress.downloaded || status.total != progress.total || status.isDownloading != downloading else {
+            return
+        }
         status.downloaded = progress.downloaded
         status.total = progress.total
-        status.isDownloading = active && progress.downloaded < progress.total
+        status.isDownloading = downloading
         statuses[accountId] = status
         onStatus(status)
     }
