@@ -1,5 +1,6 @@
 import AppKit
 import MailStore
+import Synchronization
 
 /// A mailbox's icon color, as MailMate's Color menu sets it.
 enum MailboxColor: Equatable {
@@ -78,11 +79,30 @@ enum MailboxColor: Equatable {
 /// Mailbox colors by sidebar key, kept in the app's preferences.
 enum MailboxColors {
     static let didChange = Notification.Name("MailboxColorsDidChange")
+    /// Set to `true` in `didChange` userInfo when list text colors may have changed.
+    static let listAffectedKey = "listAffected"
     static let defaultsKey = "MailboxColors"
+
+    private static let colorsCache = Mutex<[String: String]?>(nil)
+    private static let listCache = Mutex<[String]?>(nil)
+
+    static func invalidateCache() {
+        colorsCache.withLock { $0 = nil }
+        listCache.withLock { $0 = nil }
+    }
+
+    private static func storedColors() -> [String: String] {
+        colorsCache.withLock { cached in
+            if let cached { return cached }
+            let loaded = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+            cached = loaded
+            return loaded
+        }
+    }
 
     /// The color chosen for a mailbox or source, or nil for its default (accent, as in MailMate).
     static func color(for key: String) -> MailboxColor? {
-        (UserDefaults.standard.dictionary(forKey: defaultsKey)?[key] as? String).flatMap(MailboxColor.init(stored:))
+        storedColors()[key].flatMap(MailboxColor.init(stored:))
     }
 
     // MARK: Use Color in Message List
@@ -90,7 +110,14 @@ enum MailboxColors {
     static let listDefaultsKey = "MailboxColorsInList"
 
     /// Mailboxes whose messages show their text in the mailbox's color, in the order they were set.
-    static var listColoredKeys: [String] { UserDefaults.standard.stringArray(forKey: listDefaultsKey) ?? [] }
+    static var listColoredKeys: [String] {
+        listCache.withLock { cached in
+            if let cached { return cached }
+            let loaded = UserDefaults.standard.stringArray(forKey: listDefaultsKey) ?? []
+            cached = loaded
+            return loaded
+        }
+    }
 
     static func usesColorInList(_ key: String) -> Bool { listColoredKeys.contains(key) }
 
@@ -98,7 +125,8 @@ enum MailboxColors {
         var keys = listColoredKeys.filter { $0 != key }
         if on { keys.append(key) }
         UserDefaults.standard.set(keys, forKey: listDefaultsKey)
-        NotificationCenter.default.post(name: didChange, object: nil)
+        listCache.withLock { $0 = keys }
+        NotificationCenter.default.post(name: didChange, object: nil, userInfo: [listAffectedKey: true])
     }
 
     /// The list each sidebar mailbox shows, and the mailbox it sits inside, by key (kept current by the
@@ -144,10 +172,11 @@ enum MailboxColors {
     }
 
     static func set(_ color: MailboxColor, for key: String) {
-        var all = UserDefaults.standard.dictionary(forKey: defaultsKey) ?? [:]
+        var all = storedColors()
         all[key] = color.stored
         UserDefaults.standard.set(all, forKey: defaultsKey)
-        NotificationCenter.default.post(name: didChange, object: nil)
+        colorsCache.withLock { $0 = all }
+        NotificationCenter.default.post(name: didChange, object: nil, userInfo: [listAffectedKey: usesColorInList(key)])
     }
 
     /// Puts a mailbox's icon in its color (the accent when none was chosen): `image` gets the
@@ -349,17 +378,31 @@ enum MailboxSymbols {
         symbol.draw(in: NSRect(origin: origin, size: symbol.size))
     }
 
+    private static let symbolsCache = Mutex<[String: String]?>(nil)
+
+    static func invalidateCache() { symbolsCache.withLock { $0 = nil } }
+
+    private static func storedSymbols() -> [String: String] {
+        symbolsCache.withLock { cached in
+            if let cached { return cached }
+            let loaded = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+            cached = loaded
+            return loaded
+        }
+    }
+
     /// The symbol chosen for a mailbox, or nil for its default.
     static func symbol(for key: String) -> String? {
-        UserDefaults.standard.dictionary(forKey: defaultsKey)?[key] as? String
+        storedSymbols()[key]
     }
 
     /// nil goes back to the mailbox's default symbol.
     static func set(_ symbol: String?, for key: String) {
-        var all = UserDefaults.standard.dictionary(forKey: defaultsKey) ?? [:]
+        var all = storedSymbols()
         all[key] = symbol
         UserDefaults.standard.set(all, forKey: defaultsKey)
-        NotificationCenter.default.post(name: MailboxColors.didChange, object: nil)
+        symbolsCache.withLock { $0 = all }
+        NotificationCenter.default.post(name: MailboxColors.didChange, object: nil, userInfo: [MailboxColors.listAffectedKey: false])
     }
 
     /// Every SF Symbol name this system has, A to Z, as MailMate's Symbols panel lists them.

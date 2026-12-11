@@ -99,11 +99,11 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         self.relativeDates = relativeDates
         sort = Self.savedSort(autosaveName) ?? defaultSort
         super.init(nibName: nil, bundle: nil)
-        observers.append(NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {  // Rows take their mailboxes' new colors.
-                guard let self, self.isViewLoaded else { return }
+        observers.append(NotificationCenter.default.addObserver(forName: MailboxColors.didChange, object: nil, queue: .main) { [weak self] note in
+            let listAffected = (note.userInfo?[MailboxColors.listAffectedKey] as? Bool) ?? true
+            MainActor.assumeIsolated {  // Rows take their mailboxes' new colors (skip when only a non-list color/symbol changed).
+                guard let self, self.isViewLoaded, listAffected else { return }
                 self.rowColors.removeAll()
-                self.cache.removeAll()
                 self.tableView.reloadData()
             }
         })
@@ -219,6 +219,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         menu.delegate = self
         table.menu = menu
         headerMenu.delegate = self
+        refreshVisibleColumns()
         applyColumns()
         table.dataSource = self
         table.delegate = self
@@ -284,11 +285,20 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
     // MARK: Data
 
+    /// Bumped whenever the list's rows or selection change (for O(1) validation caches).
+    private(set) var selectionVersion = 0
+
+    var hasSelection: Bool { !tableView.selectedRowIndexes.isEmpty }
+    var selectionCount: Int { tableView.selectedRowIndexes.count }
+
     var selectedIDs: [Int64] {
         tableView.selectedRowIndexes.compactMap { $0 < ids.count ? ids[$0] : nil }
     }
 
-    var selectedID: Int64? { selectedIDs.count == 1 ? selectedIDs[0] : nil }
+    var selectedID: Int64? {
+        guard tableView.selectedRowIndexes.count == 1, let row = tableView.selectedRowIndexes.first, row < ids.count else { return nil }
+        return ids[row]
+    }
 
     /// How many messages the selection stands for, as MailMate counts them: a folded row its replies too.
     var selectedMessageCount: Int {
@@ -422,6 +432,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         // The toggled row's chevron turns.
         redrawRows([row])
         tableView.selectRowIndexes(IndexSet(Self.rows(of: selecting, in: newIDs)), byExtendingSelection: false)
+        selectionVersion += 1
         suppressSelection = false
         return true
     }
@@ -439,6 +450,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         tableView.reloadData()
         let indexes = IndexSet(Self.rows(of: wanted, in: newIDs))
         tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+        selectionVersion += 1
         suppressSelection = false
 
         switch scroll {
@@ -529,8 +541,11 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         guard index < ids.count else { return nil }
         if let row = cache[ids[index]] { return row }
         if cache.count > Self.cacheLimit {
-            cache.removeAll(keepingCapacity: true)
-            rowColors.removeAll(keepingCapacity: true)
+            let keepLow = max(0, index - Self.cacheLimit / 4)
+            let keepHigh = min(ids.count, index + Self.cacheLimit / 4)
+            let keep = Set(ids[keepLow..<keepHigh])
+            cache = cache.filter { keep.contains($0.key) }
+            rowColors = rowColors.filter { keep.contains($0.key) }
         }
         let lower = max(0, index - Self.blockSize / 3)
         let upper = min(ids.count, lower + Self.blockSize)
@@ -556,9 +571,15 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     }
 
     private let headerMenu = NSMenu()
+    private let columnLayout = MessageRowColumnLayout()
+    private var visibleColumns: [Column] = []
 
     /// From, To or Subject: the one that holds the threads, as MailMate's outline column.
     private static let textColumns: [Column] = [.from, .to, .subject]
+
+    private func refreshVisibleColumns() {
+        visibleColumns = columns.filter { isShown($0) }
+    }
 
     private func applyColumns() {
         guard isViewLoaded, let columnsMailbox else { return }
@@ -576,12 +597,20 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         let after = tableView.tableColumns.filter { !$0.isHidden }
         if before != after { layOut(leaving: before, for: after, total: total) }
         tableView.columnAutoresizingStyle = style
-        if before != after { columnsChanged(nil) }
+        refreshVisibleColumns()
         let threads = Self.textColumns.first { shown.contains($0) && columns.contains($0) } ?? .subject
         if threads != threadColumn {
             threadColumn = threads
             updateThreadHeader()
+            columnLayout.invalidate()
             tableView.reloadData()
+        } else if before != after {
+            columnLayout.invalidate()
+            tableView.enumerateAvailableRowViews { view, index in
+                guard let rowView = view as? MessageRowView, index < self.ids.count else { return }
+                rowView.content = self.content(at: index)
+                rowView.redraw()
+            }
         }
     }
 
@@ -735,6 +764,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
         let view = tableView.makeView(withIdentifier: Self.rowViewID, owner: nil) as? MessageRowView
             ?? MessageRowView(identifier: Self.rowViewID)
         view.table = tableView
+        view.columnLayout = columnLayout
         view.content = content(at: index)
         return view
     }
@@ -743,8 +773,9 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     private func content(at index: Int) -> MessageRowView.Content {
         guard let row = row(at: index) else { return MessageRowView.Content() }
         let unread = showsUnread(row)
-        var cells: [String: MessageRowView.Cell] = [:]
-        for column in columns { cells[column.rawValue] = cell(column, row, unread: unread) }
+        let active = visibleColumns.isEmpty ? columns : visibleColumns
+        var cells: [String: MessageRowView.Cell] = Dictionary(minimumCapacity: active.count)
+        for column in active { cells[column.rawValue] = cell(column, row, unread: unread) }
         return MessageRowView.Content(cells: cells, font: Self.font(bold: unread), color: rowColors[row.id])
     }
 
@@ -795,6 +826,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
 
     /// The columns moved, changed width, or came or went: the rows draw their cells in their new places.
     @objc private func columnsChanged(_ notification: Notification?) {
+        columnLayout.invalidate()
         tableView.enumerateAvailableRowViews { view, _ in (view as? MessageRowView)?.redraw() }
     }
 
@@ -837,6 +869,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     func tableViewSelectionIsChanging(_ notification: Notification) {
         // Only for the mouse: for the arrow keys this comes before the selection moves.
         guard !suppressSelection, [.leftMouseDown, .leftMouseDragged].contains(NSApp.currentEvent?.type) else { return }
+        selectionVersion += 1
         let selection = selectedIDs
         guard selection != reportedWhileChanging else { return }
         reportedWhileChanging = selection
@@ -844,6 +877,7 @@ final class MessageListViewController: NSViewController, NSTableViewDataSource, 
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        selectionVersion += 1
         guard !suppressSelection else { return }
         defer { reportedWhileChanging = nil }
         if reportedWhileChanging == selectedIDs { return }  // Already reported on mouse-down.

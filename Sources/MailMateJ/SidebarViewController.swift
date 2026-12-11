@@ -301,12 +301,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         guard showsStatus else { return }
         let busyIDs = model.busyMailboxIDs
         var busyRoles = Set<String>()
+        var mailboxAccounts: [Int64: String] = [:]
 
         func selfBusy(_ node: SidebarNode) -> Bool {
             switch node.kind {
             case .account: return node.accountId.map(model.isBusy) ?? false
             case .mailbox:
-                if case .mailbox(let id)? = node.scope?.base { return busyIDs.contains(id) }
+                if case .mailbox(let id)? = node.scope?.base {
+                    if let accountId = node.accountId { mailboxAccounts[id] = accountId }
+                    return busyIDs.contains(id)
+                }
                 return false
             default: return false
             }
@@ -331,8 +335,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         guard let unified = roots.first(where: { $0.key == "header.mailboxes" }) else { return reconfigureVisibleRows() }
         // Smart mailboxes: by the busy accounts whose mail their Mailboxes tab brings in by name (an
         // account, one of its mailboxes being downloaded, or another smart mailbox), Any/All/None followed.
-        let smart = Dictionary(((try? model.store.smartMailboxes()) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let mailboxAccounts = Dictionary(((try? model.store.mailboxes()) ?? []).map { ($0.id, $0.accountId) }, uniquingKeysWith: { a, _ in a })
+        // Uses the in-memory catalog and the mailbox->account map built above (zero SQLite per status tick).
+        let smart = Dictionary(model.store.cachedSmartMailboxes().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         /// nil: the smart mailbox names no account (it lists Inbox, say).
         var busyBySmart: [Int64: Set<String>?] = [:]
         func busyAccounts(_ id: Int64, visited: Set<Int64> = []) -> Set<String>? {
@@ -452,6 +456,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// are built off the main thread, so actions and selections don't wait for them; the rows are
     /// updated when it's done. One build at a time: changes meanwhile make one more after it.
     func reloadInBackground() {
+        // Non-main viewer sidebars follow `Self.main` via `treeDidChange` once its background build finishes.
+        if let main = Self.main, main !== self { return }
         guard Self.main === self, showsStatus else { return reload() }
         if isBuilding {
             buildAgain = true
@@ -1571,8 +1577,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
     }
 
+    private static let rowViewIdentifier = NSUserInterfaceItemIdentifier("SidebarRow")
+
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        (item as? SidebarNode)?.kind == .header ? nil : SidebarRowView()
+        guard (item as? SidebarNode)?.kind != .header else { return nil }
+        if let reused = outlineView.makeView(withIdentifier: Self.rowViewIdentifier, owner: self) as? SidebarRowView {
+            return reused
+        }
+        let row = SidebarRowView()
+        row.identifier = Self.rowViewIdentifier
+        return row
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -2626,10 +2640,12 @@ final class SidebarCell: NSTableCellView {
 
     private var isOffline = false
 
+    private static let warningIcon = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Sync error")
+
     /// What the icon was last made from. Rows are configured again with every sync status change (in
     /// every viewer), and a new image is drawn again: the same icon keeps the image it has.
     private struct IconSource: Equatable {
-        let key: String, symbol: String, chosen: String?, color: MailboxColor?, offline: Bool
+        let key: String, symbol: String, chosen: String?, color: MailboxColor?, offline: Bool, warning: Bool
     }
     private var iconSource: IconSource?
 
@@ -2637,14 +2653,17 @@ final class SidebarCell: NSTableCellView {
     func configure(_ node: SidebarNode, plain: Bool = false) {
         isOffline = node.isOffline && !plain
         if let warning = node.warning, !plain {
-            iconSource = nil
-            imageView?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Sync error")
-            imageView?.contentTintColor = .systemOrange
+            let source = IconSource(key: node.key, symbol: "", chosen: nil, color: nil, offline: false, warning: true)
+            if source != iconSource {
+                iconSource = source
+                imageView?.image = Self.warningIcon
+                imageView?.contentTintColor = .systemOrange
+            }
             toolTip = warning
         } else {
             let source = IconSource(
                 key: node.key, symbol: node.symbol, chosen: MailboxSymbols.symbol(for: node.key),
-                color: MailboxColors.color(for: node.key), offline: isOffline)
+                color: MailboxColors.color(for: node.key), offline: isOffline, warning: false)
             if let imageView, source != iconSource || imageView.image == nil {
                 iconSource = source
                 MailboxColors.style(imageView, key: node.key, symbol: node.symbol)
@@ -2769,7 +2788,22 @@ final class SidebarCellText: NSView {
         var badgeWidth: CGFloat { SidebarCellText.badgeWidth(count) }
     }
 
-    var look = Look() { didSet { if look != oldValue { needsDisplay = true } } }
+    var look = Look() {
+        didSet {
+            guard look != oldValue else { return }
+            if look.count != oldValue.count || cachedBadgeText == nil {
+                let text = Self.digits(look.count)
+                let size = text.size()
+                cachedBadgeText = text
+                cachedBadgeTextSize = size
+                cachedBadgeWidth = max(18, ceil(size.width) + 12)
+            }
+            needsDisplay = true
+        }
+    }
+    private var cachedBadgeText: NSAttributedString?
+    private var cachedBadgeTextSize: NSSize = .zero
+    private var cachedBadgeWidth: CGFloat = 18
     /// While the name is being edited in a field over it.
     var editing = false { didSet { if editing != oldValue { needsDisplay = true } } }
 
@@ -2791,7 +2825,7 @@ final class SidebarCellText: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if !editing { drawTitle(in: titleFrame) }
-        if look.showsBadge { Self.drawBadge(look.count, in: badgeFrame) }
+        if look.showsBadge { drawBadge(in: badgeFrame) }
     }
 
     // MARK: Name
@@ -2801,29 +2835,31 @@ final class SidebarCellText: NSView {
         let field = NSTextField(labelWithString: "")
         return field.cell?.copy() as? NSTextFieldCell ?? NSTextFieldCell(textCell: "")
     }()
+    private static let titleFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    private static var cachedTitleHeight: CGFloat = 0
 
     /// The label's frame (2 pt past where the name lines up, on each side): as wide as the name, up to
     /// 6 pt before the badge; its own height, centred in the row.
     private var titleFrame: NSRect {
         let scale = window?.backingScaleFactor ?? 2
-        let cell = Self.label
-        cell.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        cell.lineBreakMode = .byClipping
-        cell.stringValue = look.title
-        let size = cell.cellSize
-        let width = (size.width * scale).rounded(.up) / scale
-        let height = (size.height * scale).rounded(.up) / scale
+        if Self.cachedTitleHeight == 0 {
+            let cell = Self.label
+            cell.font = Self.titleFont
+            cell.lineBreakMode = .byClipping
+            cell.stringValue = "Xy"
+            Self.cachedTitleHeight = (cell.cellSize.height * scale).rounded(.up) / scale
+        }
         let x = look.titleX - 2
-        let room = bounds.width - 6 - look.badgeWidth - 6 + 2 - x
+        let room = bounds.width - 6 - cachedBadgeWidth - 6 + 2 - x
         return backingAlignedRect(
-            NSRect(x: x, y: (bounds.height - height) / 2, width: max(0, min(width, room)), height: height),
+            NSRect(x: x, y: (bounds.height - Self.cachedTitleHeight) / 2, width: max(0, room), height: Self.cachedTitleHeight),
             options: .alignAllEdgesNearest)
     }
 
     private func drawTitle(in frame: NSRect) {
         guard frame.width > 0 else { return }
         let cell = Self.label
-        cell.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        cell.font = Self.titleFont
         cell.textColor = titleColor
         cell.lineBreakMode = look.offline ? .byTruncatingMiddle : .byTruncatingTail
         cell.backgroundStyle = cellStyle
@@ -2833,7 +2869,14 @@ final class SidebarCellText: NSView {
 
     /// The name alone, for a dragged row's image.
     func titleImage() -> (image: NSImage, frame: NSRect)? {
-        let frame = titleFrame
+        let scale = window?.backingScaleFactor ?? 2
+        let cell = Self.label
+        cell.font = Self.titleFont
+        cell.lineBreakMode = .byClipping
+        cell.stringValue = look.title
+        let fullWidth = (cell.cellSize.width * scale).rounded(.up) / scale
+        var frame = titleFrame
+        frame.size.width = min(frame.width, fullWidth)
         guard frame.width > 0 else { return nil }
         let image = NSImage(size: frame.size, flipped: true) { [self] rect in
             drawTitle(in: rect)
@@ -2849,8 +2892,7 @@ final class SidebarCellText: NSView {
     /// translucent black digits, so it looks right on both the sidebar and the selection color. 6 pt from
     /// the row's right edge, centred in it.
     private var badgeFrame: NSRect {
-        let width = look.badgeWidth
-        return NSRect(x: bounds.width - 6 - width, y: (bounds.height - 18) / 2, width: width, height: 18)
+        NSRect(x: bounds.width - 6 - cachedBadgeWidth, y: (bounds.height - 18) / 2, width: cachedBadgeWidth, height: 18)
     }
 
     private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .bold)
@@ -2866,11 +2908,11 @@ final class SidebarCellText: NSView {
 
     static func badgeWidth(_ count: Int) -> CGFloat { max(18, ceil(digits(count).size().width) + 12) }
 
-    private static func drawBadge(_ count: Int, in frame: NSRect) {
-        badgeFill.setFill()
+    private func drawBadge(in frame: NSRect) {
+        Self.badgeFill.setFill()
         NSBezierPath(roundedRect: frame, xRadius: frame.height / 2, yRadius: frame.height / 2).fill()
-        let text = digits(count)
-        let size = text.size()
+        let text = cachedBadgeText ?? Self.digits(look.count)
+        let size = cachedBadgeText != nil ? cachedBadgeTextSize : text.size()
         text.draw(at: NSPoint(x: frame.minX + (frame.width - size.width) / 2, y: frame.minY + (frame.height - size.height) / 2))
     }
 }

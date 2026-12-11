@@ -37,6 +37,10 @@ enum MailboxSettings {
             defaults.set(all.filter { !isIt($0) }, forKey: name)
             forgot = true
         }
-        if forgot { NotificationCenter.default.post(name: didForget, object: nil, userInfo: [forgottenKey: key]) }
+        if forgot {
+            MailboxColors.invalidateCache()
+            MailboxSymbols.invalidateCache()
+            NotificationCenter.default.post(name: didForget, object: nil, userInfo: [forgottenKey: key])
+        }
     }
 }

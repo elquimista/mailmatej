@@ -286,6 +286,66 @@ public enum Compose {
         return halves.count == 2 && !halves[0].isEmpty && !halves[1].isEmpty
     }
 
+    /// Pre-sorted, pre-lowercased index of known addresses for fast per-keystroke completions.
+    public struct AddressIndex: Sendable {
+        public struct Entry: Sendable {
+            public let email: String
+            public let nameLower: String?
+            public let nameWords: [String]
+            public let formatted: String
+            public let formattedLower: String
+        }
+
+        public let entries: [Entry]
+
+        public init(_ known: [MailStore.KnownAddress]) {
+            let sorted = known.sorted { ($0.sentTo, $0.seen, $1.email) > ($1.sentTo, $1.seen, $0.email) }
+            self.entries = sorted.map { address in
+                let emailLower = address.email.lowercased()
+                let nameLower = address.name?.lowercased()
+                let words = nameLower.map {
+                    $0.split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "." }).map(String.init)
+                } ?? []
+                let formatted = Compose.format(EmailAddress(name: address.name, email: address.email))
+                return Entry(
+                    email: emailLower,
+                    nameLower: nameLower,
+                    nameWords: words,
+                    formatted: formatted,
+                    formattedLower: formatted.lowercased()
+                )
+            }
+        }
+    }
+
+    /// Addresses completing what's typed in an address field, using a prebuilt `AddressIndex`.
+    public static func completions(
+        for typed: String, in index: AddressIndex, excluding: Set<String> = [], limit: Int = 10
+    ) -> [String] {
+        let query = typed.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !query.isEmpty, limit > 0 else { return [] }
+        var leading: [String] = []
+        var other: [String] = []
+        leading.reserveCapacity(limit)
+        for entry in index.entries {
+            guard !excluding.contains(entry.email) else { continue }
+            let matched = entry.email.hasPrefix(query)
+                || entry.nameLower?.hasPrefix(query) == true
+                || entry.nameWords.contains { $0.hasPrefix(query) }
+            guard matched else { continue }
+            if entry.formattedLower.hasPrefix(query) {
+                leading.append(entry.formatted)
+                if leading.count == limit { return leading }
+            } else if other.count < limit - leading.count {
+                other.append(entry.formatted)
+            }
+        }
+        if leading.count + other.count <= limit {
+            return leading + other
+        }
+        return leading + other.prefix(limit - leading.count)
+    }
+
     /// Addresses completing what's typed in an address field, as MailMate offers them: those whose
     /// address or any word of whose name starts with it, formatted "Name <address>". Those that start
     /// with what's typed come first (only such a one can be completed inline); within each group, people

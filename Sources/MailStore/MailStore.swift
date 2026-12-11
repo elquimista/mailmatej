@@ -2062,6 +2062,48 @@ public final class MailStore: Sendable {
         }
     }
 
+    /// Batched `detail(id:)` for several messages in two SQL queries (messages + addresses).
+    public func details(ids: [Int64]) throws -> [Int64: MessageDetail] {
+        guard !ids.isEmpty else { return [:] }
+        let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
+        return try dbPool.read { db in
+            let messageRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT m.id, m.accountId, m.remoteId, m.blobId, m.subject, m.receivedAt, m.sentAt
+                    FROM json_each(?) j
+                    CROSS JOIN message m ON m.id = j.value
+                    """,
+                arguments: [list])
+            var addressesByMessage: [Int64: [IncomingMessage.Address]] = [:]
+            for r in try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT a.messageId, a.role, a.name, a.email
+                    FROM json_each(?) j
+                    CROSS JOIN address a ON a.messageId = j.value
+                    ORDER BY a.messageId, a.role, a.position
+                    """,
+                arguments: [list])
+            {
+                guard let role = AddressRole(rawValue: r["role"]) else { continue }
+                let messageId: Int64 = r["messageId"]
+                addressesByMessage[messageId, default: []].append(
+                    IncomingMessage.Address(role: role, name: r["name"], email: r["email"]))
+            }
+            var result: [Int64: MessageDetail] = Dictionary(minimumCapacity: messageRows.count)
+            for row in messageRows {
+                let id: Int64 = row["id"]
+                let sentAt: Double? = row["sentAt"]
+                result[id] = MessageDetail(
+                    id: id, accountId: row["accountId"], remoteId: row["remoteId"], blobId: row["blobId"],
+                    subject: row["subject"], receivedAt: Date(timeIntervalSince1970: row["receivedAt"]),
+                    sentAt: sentAt.map(Date.init(timeIntervalSince1970:)), addresses: addressesByMessage[id] ?? [])
+            }
+            return result
+        }
+    }
+
     public func body(messageId: Int64) throws -> MessageBody? {
         try dbPool.read { db in
             try Row.fetchOne(db, sql: "SELECT html, text FROM message_body WHERE messageId = ?", arguments: [messageId])

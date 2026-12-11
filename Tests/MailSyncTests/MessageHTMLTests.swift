@@ -86,4 +86,13 @@ import Testing
         let json = RemoteContentRules.contentRuleListJSON(["^https?:"])
         #expect(json.contains(#""url-filter":"^https?:""#))
     }
+
+    @Test func referencedContentIDsMatchesCaseInsensitively() {
+        let html = #"<img src="CID:Logo-1@Example.COM"><img src='cid:banner@host'><span>cid:other</span>"#
+        let found = MessageHTML.referencedContentIDs(
+            in: html, among: ["logo-1@example.com", "banner@host", "missing@host"])
+        #expect(found == ["logo-1@example.com", "banner@host"])
+        #expect(MessageHTML.referencedContentIDs(in: html, among: []).isEmpty)
+        #expect(MessageHTML.referencedContentIDs(in: "", among: ["a@b"]).isEmpty)
+    }
 }

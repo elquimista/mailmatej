@@ -68,10 +68,11 @@ final class MessageHeaderView: NSView {
 
     /// Where match `index` (counted as `currentMark`) is in this view.
     func markRect(_ index: Int) -> NSRect? {
+        let all = ensureMarkRects()
         var next = 0
-        for (value, ranges) in marks {
-            if index < next + ranges.count { return markRects(value, ranges)[index - next].reduce(NSRect.null) { $0.union($1) } }
-            next += ranges.count
+        for fieldRects in all {
+            if index < next + fieldRects.count { return fieldRects[index - next].reduce(NSRect.null) { $0.union($1) } }
+            next += fieldRects.count
         }
         return nil
     }
@@ -143,6 +144,7 @@ final class MessageHeaderView: NSView {
             addSubview(pair.label)
             addSubview(pair.value)
         }
+        hadMarks = false
         markValues()
         line = FadingLine()
         addSubview(line)
@@ -183,24 +185,48 @@ final class MessageHeaderView: NSView {
         needsLayout = true
     }
 
+    /// Whether any header field currently has highlight attributes applied.
+    private var hadMarks = false
+
     /// Marks what the search (or Find) finds in the values: black on grey, as MailMate marks it (and the
     /// message's text, see MessagePage's `mmj-mark`).
     private func markValues() {
+        cachedMarkRectsWidth = -1
+        if markTerms.isEmpty && !hadMarks {
+            marks = []
+            cachedMarkRects = []
+            currentMark = nil
+            return
+        }
         let marked = finding ? fieldViews.map(\.value) : searchedValues
+        var anyMarked = false
         marks = fieldViews.map(\.value).map { value in
             let text = value.stringValue
             let shown = NSMutableAttributedString(string: text, attributes: [.font: Self.font, .foregroundColor: Self.valueColor])
-            let ranges = marked.contains(value) ? SearchHighlight.ranges(of: markTerms, in: text, joiningSpaced: !finding) : []
+            let ranges = (!markTerms.isEmpty && marked.contains(value))
+                ? SearchHighlight.ranges(of: markTerms, in: text, joiningSpaced: !finding)
+                : []
+            if !ranges.isEmpty { anyMarked = true }
             for range in ranges { shown.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
             value.attributedStringValue = shown
             return (value, ranges)
         }
+        hadMarks = anyMarked
         currentMark = nil
         needsDisplay = true
     }
 
     /// The marked ranges of each searched value, their boxes drawn under the text (see `draw`).
     private var marks: [(value: NSTextField, ranges: [NSRange])] = []
+    private var cachedMarkRects: [[[NSRect]]] = []
+    private var cachedMarkRectsWidth: CGFloat = -1
+
+    private func ensureMarkRects() -> [[[NSRect]]] {
+        if cachedMarkRectsWidth == bounds.width { return cachedMarkRects }
+        cachedMarkRects = marks.map { markRects($0.value, $0.ranges) }
+        cachedMarkRectsWidth = bounds.width
+        return cachedMarkRects
+    }
 
     /// A value's marks, each its boxes (one a line): 16 px from the top of each line, on whole pixels, as
     /// MailMate's. (AppKit's own text background follows SF 13's 15.5 pt lines, so it falls half a pixel off.)
@@ -239,6 +265,7 @@ final class MessageHeaderView: NSView {
     override func layout() {
         super.layout()
         place(width: bounds.width, apply: true)
+        cachedMarkRectsWidth = -1
         if marks.contains(where: { !$0.ranges.isEmpty }) { needsDisplay = true }  // the marks follow the values
     }
 
@@ -296,9 +323,10 @@ final class MessageHeaderView: NSView {
             Self.bottomBorder.setFill()
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
         }
+        if marks.isEmpty { return }
         var index = 0
-        for (value, ranges) in marks {
-            for rects in markRects(value, ranges) {
+        for fieldRects in ensureMarkRects() {
+            for rects in fieldRects {
                 (index == currentMark ? Self.currentMarkBackground : Self.markBackground).setFill()
                 rects.forEach { $0.fill() }
                 index += 1

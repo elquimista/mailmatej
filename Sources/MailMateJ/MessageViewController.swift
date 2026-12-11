@@ -17,11 +17,11 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     private let placeholder = NSTextField(labelWithString: "No Message Selected")
     private let linkPreview = LinkPreviewView()
     private var webView: MessageWebView!
-    /// The raw source's page (View ▸ Show Raw Message), under the message's until it has drawn, so the
-    /// two change places at once.
-    private var rawView: MessageWebView!
+    /// The raw source's page (View ▸ Show Raw Message), created lazily on first use and kept under the
+    /// message's until it has drawn so the two change places at once.
+    private var rawView: MessageWebView?
     /// The web view on screen: the raw source's while it shows, else the message's.
-    private var shownWebView: MessageWebView { rawShown ? rawView : stackShown ? stack?.webView ?? webView : webView }
+    private var shownWebView: MessageWebView { (rawShown ? rawView : nil) ?? (stackShown ? stack?.webView : nil) ?? webView }
     private let header = MessageHeaderView()
     private let scroll = MessageScrollView()
     private let document = FlippedView()
@@ -48,6 +48,12 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     nonisolated(unsafe) private var flagsMonitor: Any?
     /// The user clicked Load for the message on screen.
     private var loadRemoteForCurrent = false
+    /// Last `loadRemote` state applied to `webView`'s content rule lists (nil until all rules are loaded).
+    private var appliedLoadRemote: Bool?
+    /// In-flight body fetch task, cancelled when switching messages or clearing.
+    private var loadTask: Task<Void, Never>?
+    /// In-flight raw source fetch/render task, cancelled on toggle or message switch.
+    private var rawTask: Task<Void, Never>?
 
     /// Blocks every network load. Attached unless the user loads remote content.
     private(set) static var blockAllRules: WKContentRuleList?
@@ -91,17 +97,6 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         webView = MessageWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.allowsMagnification = true
-        // Its page loads nothing at all (its CSP); no rules to change.
-        rawView = MessageWebView(frame: .zero, configuration: pageConfiguration())
-        rawView.navigationDelegate = self
-        rawView.isHidden = true
-        // WebKit starts a page's process with its first load (some 50 ms): done ahead, once the window has
-        // settled, so the first Show Raw Message is as quick as the rest.
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard let self, rawLoads == 0 else { return }
-            rawView.loadHTMLString("", baseURL: nil)
-        }
 
         header.onOpen = { [weak self] in self?.openAttachment($0) }
         header.onQuickLook = { [weak self] in self?.quickLookAttachment($0) }
@@ -135,7 +130,6 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         placeholder.textColor = .tertiaryLabelColor
         placeholder.alignment = .center
 
-        document.addSubview(rawView)  // under the message, until it has drawn
         document.addSubview(header)
         document.addSubview(webView)
         scroll.documentView = document
@@ -234,6 +228,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         window.mmjMarkIn = (root, terms, joinSpaced, first) => {
           const doc = root.ownerDocument;
           const fold = (s) => {
+            if (/^[\\x00-\\x7f]*$/.test(s)) return s.toLowerCase();
             let out = '';
             for (let i = 0; i < s.length; i++) {
               const code = s.charCodeAt(i);
@@ -322,6 +317,8 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     }
 
     private func markText(revealing: Bool) {
+        findGeneration += 1
+        let gen = findGeneration
         let terms = findText.map { [SearchHighlight($0, wordStart: false)] } ?? highlights
         shownWebView.callAsyncJavaScript(
             "return typeof mmjMark === 'function' ? mmjMark(terms, join) : -1;",
@@ -332,7 +329,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             #if DEBUG
                 NSLog("MMJ marked: \(marked)")
             #endif
-            guard let self, findText != nil else { return }
+            guard let self, gen == self.findGeneration, findText != nil else { return }
             textMatches = max(0, marked)
             showCurrentMatch(revealing: revealing)
         }
@@ -346,6 +343,9 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     private var findIndex = 0
     /// How many matches the page's text has (the headers count their own).
     private var textMatches = 0
+    /// Bumped on each mark/find pass so stale JS callbacks don't overwrite newer counts or scroll.
+    private var findGeneration = 0
+    private var findDebounceTask: Task<Void, Never>?
     /// What had the keyboard before the find bar, which gets it back after Done.
     private weak var beforeFind: NSResponder?
 
@@ -374,7 +374,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         func debugFind(_ text: String) {
             showFind()
             findBar.field.stringValue = text
-            find(text)
+            find(text, immediate: true)
         }
 
         /// Find's state: matches, the current one, and how far down the message is scrolled.
@@ -404,7 +404,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         }
         view.window?.makeFirstResponder(findBar.field)
         findBar.field.currentEditor()?.selectAll(nil)
-        find(findBar.field.stringValue)
+        find(findBar.field.stringValue, immediate: true)
     }
 
     /// Done (or Escape): the bar goes, the search's marks come back, the keyboard goes back where it was.
@@ -413,7 +413,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         let hadKeyboard = findBar.field.currentEditor() != nil
         findBar.isHidden = true
         scrollTop?.constant = 0
-        find("")
+        find("", immediate: true)
         // Back to what had it, if it's still in the window (a view, or a field's editor).
         let back = (beforeFind as? NSView).flatMap { $0.window === view.window ? $0 : nil } ?? shownWebView
         if hadKeyboard { view.window?.makeFirstResponder(back) }
@@ -423,6 +423,12 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// one, round to the first (last), brought into view.
     func findNext(forward: Bool) {
         if findBar.isHidden { showFind() }
+        if findDebounceTask != nil {
+            findDebounceTask?.cancel()
+            findDebounceTask = nil
+            markAll(revealing: true)
+            return
+        }
         let total = header.markCount + textMatches
         guard total > 0 else { return NSSound.beep() }
         findIndex = (findIndex + (forward ? 1 : total - 1)) % total
@@ -436,7 +442,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             guard !text.isEmpty else { return NSSound.beep() }
             findBar.field.stringValue = text
             findBar.rememberText()
-            if !findBar.isHidden { find(text) }
+            if !findBar.isHidden { find(text, immediate: true) }
         }
         // A header value's selection (its field editor), else the page's.
         if let editor = view.window?.firstResponder as? NSTextView, editor.isFieldEditor,
@@ -456,13 +462,24 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     }
 
     /// Finds `text` anew (the first match current); "" leaves the search's marks.
-    private func find(_ text: String) {
+    private func find(_ text: String, immediate: Bool = false) {
         let text: String? = text.isEmpty ? nil : text
         guard text != findText else { return }
+        findDebounceTask?.cancel()
+        findDebounceTask = nil
         (findText, findIndex) = (text, 0)
         findBar.showCount(nil)
         if text == nil { header.currentMark = nil }
-        markAll(revealing: true)
+        if immediate || text == nil {
+            markAll(revealing: true)
+        } else {
+            findDebounceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self else { return }
+                self.findDebounceTask = nil
+                self.markAll(revealing: true)
+            }
+        }
     }
 
     /// Shows how many matches there are and makes the current one yellow, bringing it into view.
@@ -476,10 +493,11 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         if inHeader, revealing, let rect = header.markRect(findIndex) { reveal(header.convert(rect, to: document)) }
         let inText = total > 0 && !inHeader ? findIndex - header.markCount : -1
         let page = shownWebView
+        let gen = findGeneration
         page.callAsyncJavaScript(
             "return typeof mmjCurrent === 'function' ? mmjCurrent(n) : null;", arguments: ["n": inText], in: nil, in: .defaultClient
         ) { [weak self] result in
-            guard let self, revealing, inText >= 0, let edges = (try? result.get()) as? [Double], edges.count == 2 else { return }
+            guard let self, gen == self.findGeneration, revealing, inText >= 0, let edges = (try? result.get()) as? [Double], edges.count == 2 else { return }
             let scale = page.magnification
             reveal(NSRect(x: 0, y: page.frame.minY + edges[0] * scale, width: 1, height: (edges[1] - edges[0]) * scale))
         }
@@ -504,7 +522,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// with its own view (`min-height: 120vh`); the raw source's own page doesn't, and runs long (a big
     /// attachment's base64 is thousands of lines).
     private func contentHeightChanged(_ height: Double, of page: WKWebView? = nil) {
-        if page === rawView {
+        if let rawView, page === rawView {
             rawHeight = min(CGFloat(height) * rawView.magnification, 10_000_000)
             return layoutDocument()
         }
@@ -517,7 +535,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// Measures the content once more when the page has loaded (the script reports changes after that),
     /// and marks what the search finds in it.
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === rawView { return rawPageLoaded() }
+        if let rawView, webView === rawView { return rawPageLoaded() }
         if !highlights.isEmpty || findText != nil { markText(revealing: false) }
         if let bar = shownBar, bar.loaded { countDownloadedPixels(bar) }
         webView.callAsyncJavaScript(
@@ -540,7 +558,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             scroll.reflectScrolledClipView(scroll.contentView)
             return
         }
-        if rawShown {
+        if rawShown, let rawView {
             rawView.frame = NSRect(x: 0, y: 0, width: width, height: max(rawHeight, visible))
             document.frame = rawView.frame
             return
@@ -551,7 +569,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         webView.frame = NSRect(x: 0, y: headerHeight, width: width, height: webHeight)
         document.frame = NSRect(x: 0, y: 0, width: width, height: headerHeight + webHeight)
         // Under them while it loads, already at its size: changing places redraws nothing.
-        rawView.frame = NSRect(x: 0, y: 0, width: width, height: max(rawHeight, visible))
+        rawView?.frame = NSRect(x: 0, y: 0, width: width, height: max(rawHeight, visible))
     }
 
     /// Shows a message; with none, the selection: several stacked as MailMate shows them (see
@@ -566,6 +584,8 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             return
         }
         guard messageID != currentID else { return }
+        loadTask?.cancel()
+        loadTask = nil
         hideStack()
         if messageID != rawID { endRaw() }  // another message shows formatted, as in MailMate
         scroll.contentView.scroll(to: .zero)  // a new message starts at its top
@@ -588,16 +608,18 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             return
         }
         showStatus("Loading…")
-        Task {
+        loadTask = Task {
             do {
                 let body = try await model.fetchBody(messageId: messageID, accountId: detail.accountId)
-                guard currentID == messageID else { return }
+                guard !Task.isCancelled, currentID == messageID else { return }
                 render(body)
+            } catch is CancellationError {
+                return
             } catch let offline as SyncCoordinator.AccountOffline {
-                guard currentID == messageID else { return }
+                guard !Task.isCancelled, currentID == messageID else { return }
                 showStatus(offline.localizedDescription)  // nothing went wrong
             } catch {
-                guard currentID == messageID else { return }
+                guard !Task.isCancelled, currentID == messageID else { return }
                 showStatus("Couldn’t load this message. " + AppModel.describe(error))
             }
         }
@@ -611,6 +633,8 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     }
 
     private func showPlaceholder(_ text: String) {
+        loadTask?.cancel()
+        loadTask = nil
         hideStack()
         currentID = nil
         endRaw()
@@ -640,6 +664,8 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
 
     /// The selected messages, stacked (a new set from its top).
     private func showStack(_ ids: [Int64]) {
+        loadTask?.cancel()
+        loadTask = nil
         if !stackShown {
             endRaw()
             renderGeneration += 1  // a page still being prepared doesn't show over this
@@ -658,9 +684,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         }
         let stack = stack ?? makeStack()
         stack.webView.isHidden = false
-        let before = stack.ids
-        stack.show(ids)
-        if stack.ids != before {
+        if stack.show(ids) {
             stackHeight = 0
             scroll.contentView.scroll(to: .zero)
         }
@@ -826,6 +850,17 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// Raw pages asked for: one that's been replaced or given up doesn't show.
     private var rawLoads = 0
 
+    /// Creates the raw-source web view lazily on first Show Raw Message so idle tabs don't each hold a WebContent process.
+    private func ensureRawView() -> MessageWebView {
+        if let rawView { return rawView }
+        let view = MessageWebView(frame: .zero, configuration: pageConfiguration())
+        view.navigationDelegate = self
+        view.isHidden = true
+        document.addSubview(view, positioned: .below, relativeTo: header)
+        rawView = view
+        return view
+    }
+
     /// View ▸ Show Raw Message, or Show Formatted Message while the source shows. The message stays
     /// on screen, untouched, until the source has drawn; going back shows it again at once.
     func toggleRawMessage() {
@@ -836,20 +871,25 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             if stale, let currentBody { render(currentBody) }
             return
         }
+        rawTask?.cancel()
         rawID = id
         rawLoads += 1
         let load = rawLoads
-        Task {
+        rawTask = Task {
             do {
                 let source = try await model.rawMessage(messageId: id)
+                guard !Task.isCancelled, load == rawLoads, showsRaw else { return }
                 let page = await Task.detached(priority: .userInitiated) { MessagePage.rawHTML(source) }.value
-                guard load == rawLoads, showsRaw else { return }
+                guard !Task.isCancelled, load == rawLoads, showsRaw else { return }
+                let view = ensureRawView()
                 rawHeight = 0
-                rawView.isHidden = false
+                view.isHidden = false
                 layoutDocument()
-                rawView.loadHTMLString(page, baseURL: nil)
+                view.loadHTMLString(page, baseURL: nil)
+            } catch is CancellationError {
+                return
             } catch {
-                guard load == rawLoads, showsRaw else { return }
+                guard !Task.isCancelled, load == rawLoads, showsRaw else { return }
                 rawID = nil
                 let alert = NSAlert()
                 alert.messageText = "Couldn’t show the raw message."
@@ -863,7 +903,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// the two change places. Its height comes as the page reports it.
     private func rawPageLoaded() {
         let load = rawLoads
-        guard showsRaw else { return }
+        guard showsRaw, let rawView else { return }
         let drawn = WKSnapshotConfiguration()
         drawn.rect = NSRect(x: 0, y: 0, width: rawView.bounds.width, height: scroll.contentView.bounds.height)
         rawView.takeSnapshot(with: drawn) { [weak self] _, _ in
@@ -880,14 +920,16 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
 
     /// The message again in place of its source (or none asked for any more), as it was.
     private func endRaw() {
+        rawTask?.cancel()
+        rawTask = nil
         guard rawID != nil || rawShown else { return }
         let wasShown = rawShown
         (rawID, rawShown, formattedStale) = (nil, false, false)
         rawLoads += 1
         header.isHidden = false
         webView.isHidden = false
-        rawView.isHidden = true
-        rawView.loadHTMLString("", baseURL: nil)
+        rawView?.isHidden = true
+        rawView?.loadHTMLString("", baseURL: nil)
         layoutDocument()
         guard wasShown else { return }
         scroll.contentView.scroll(to: .zero)
@@ -920,11 +962,15 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     }
 
     private func applyRules(loadRemote: Bool) {
+        guard appliedLoadRemote != loadRemote else { return }
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
         if let scripts = Self.scriptRules { controller.add(scripts) }
         if let strict = Self.strictRules { controller.add(strict) }
         if !loadRemote, let all = Self.blockAllRules { controller.add(all) }
+        if Self.scriptRules != nil && Self.strictRules != nil && Self.blockAllRules != nil {
+            appliedLoadRemote = loadRemote
+        }
     }
 
     /// Compiles the content-rule lists, in the background: call once at launch. Messages shown before
@@ -945,18 +991,35 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     /// The rules being compiled, until they're ready.
     private(set) static var preparingRules: Task<Void, Never>?
 
+    private static func ruleListHash(_ json: String) -> String {
+        var h: UInt64 = 14695981039346656037
+        for byte in json.utf8 {
+            h ^= UInt64(byte)
+            h &*= 1099511628211
+        }
+        return String(h, radix: 16)
+    }
+
+    private static func loadOrCompileRuleList(
+        store: WKContentRuleListStore, prefix: String, json: String
+    ) async throws -> WKContentRuleList? {
+        let identifier = "\(prefix)-\(ruleListHash(json))"
+        if let cached = try? await store.contentRuleList(forIdentifier: identifier) {
+            return cached
+        }
+        return try await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json)
+    }
+
     private static func compileBlockRules() async {
-        let store = WKContentRuleListStore.default()
+        guard let store = WKContentRuleListStore.default() else { return }
+        let remoteJSON = RemoteContentRules.contentRuleListJSON(RemoteContentRules.remotePatterns)
+        let strictJSON = RemoteContentRules.contentRuleListJSON(RemoteContentRules.strictPatterns)
+        let scriptJSON = #"[{"trigger":{"url-filter":".*","resource-type":["script"]},"action":{"type":"block"}}]"#
         do {
-            blockAllRules = try await store?.compileContentRuleList(
-                forIdentifier: "mmj-block-remote",
-                encodedContentRuleList: RemoteContentRules.contentRuleListJSON(RemoteContentRules.remotePatterns))
-            strictRules = try await store?.compileContentRuleList(
-                forIdentifier: "mmj-block-strict",
-                encodedContentRuleList: RemoteContentRules.contentRuleListJSON(RemoteContentRules.strictPatterns))
-            scriptRules = try await store?.compileContentRuleList(
-                forIdentifier: "mmj-block-scripts",
-                encodedContentRuleList: #"[{"trigger":{"url-filter":".*","resource-type":["script"]},"action":{"type":"block"}}]"#)
+            async let remote = loadOrCompileRuleList(store: store, prefix: "mmj-block-remote", json: remoteJSON)
+            async let strict = loadOrCompileRuleList(store: store, prefix: "mmj-block-strict", json: strictJSON)
+            async let scripts = loadOrCompileRuleList(store: store, prefix: "mmj-block-scripts", json: scriptJSON)
+            (blockAllRules, strictRules, scriptRules) = try await (remote, strict, scripts)
         } catch {
             NSLog("MailMateJ: could not compile remote-content rules: \(error)")
         }
@@ -965,11 +1028,14 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
     // MARK: Attachments
 
     /// The message's attachments: its saved parts, except images the body shows inline.
-    static func attachments(messageId: Int64, html: String?, store: MailStore) -> [MessagePart] {
-        let body = html?.lowercased() ?? ""
-        return ((try? store.parts(messageId: messageId)) ?? []).filter { part in
+    nonisolated static func attachments(messageId: Int64, html: String?, store: MailStore) -> [MessagePart] {
+        let parts = (try? store.parts(messageId: messageId)) ?? []
+        guard parts.contains(where: { $0.cid != nil }), let html, !html.isEmpty else { return parts }
+        let wanted = Set(parts.compactMap { $0.cid?.lowercased() })
+        let referenced = MessageHTML.referencedContentIDs(in: html, among: wanted)
+        return parts.filter { part in
             guard let cid = part.cid else { return true }
-            return !body.contains("cid:" + cid)
+            return !referenced.contains(cid.lowercased())
         }
     }
 

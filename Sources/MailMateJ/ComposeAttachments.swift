@@ -297,7 +297,7 @@ private final class AttachmentCell: NSTableCellView {
 /// full row tall.
 private final class StripedRowView: NSTableRowView {
     var striped = false {
-        didSet { needsDisplay = true }
+        didSet { if striped != oldValue { needsDisplay = true } }
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
@@ -365,6 +365,8 @@ final class ComposeTextView: NSTextView {
     var onPaste: (Pasted) -> Void = { _ in }
     /// Where Paste reads from: the clipboard (tests use one of their own).
     var pasteboard = NSPasteboard.general
+    /// Cached signature range provider from the compose controller; falls back to scanning `textStorage`.
+    var signatureRange: (() -> NSRange?)?
 
     enum Pasted: Equatable {
         /// Files copied in Finder.
@@ -388,24 +390,41 @@ final class ComposeTextView: NSTextView {
         return super.validateMenuItem(item)
     }
 
-    /// Whether pasting from `board` attaches something (files, or a picture without text), by its types
-    /// alone: cheap enough for every menu validation.
+    private static var attachesCache: (name: NSPasteboard.Name, changeCount: Int, result: Bool)?
+    private static let urlOnlyPattern = try! NSRegularExpression(pattern: #"^https?://\S+$"#)
+
+    /// Whether pasting from `board` attaches something (files, or a picture without text), cached per
+    /// pasteboard `changeCount` so repeated menu validations don't re-read or `stat()` clipboard contents.
     static func attaches(_ board: NSPasteboard) -> Bool {
-        if !files(on: board).isEmpty { return true }
-        guard !hasText(board) else { return false }
-        return board.availableType(from: [.init(UTType.jpeg.identifier), .png]) != nil || NSImage.canInit(with: board)
+        let count = board.changeCount
+        if let cached = attachesCache, cached.name == board.name, cached.changeCount == count {
+            return cached.result
+        }
+        let result: Bool
+        if board.availableType(from: [.fileURL]) != nil, !files(on: board).isEmpty {
+            result = true
+        } else if hasText(board) {
+            result = false
+        } else {
+            result = board.availableType(from: [.init(UTType.jpeg.identifier), .png]) != nil || NSImage.canInit(with: board)
+        }
+        attachesCache = (board.name, count, result)
+        return result
     }
 
     private static func files(on board: NSPasteboard) -> [URL] {
-        ((board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? [])
+        guard board.availableType(from: [.fileURL]) != nil else { return [] }
+        return ((board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? [])
             .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
     }
 
     /// Text to paste as text: any but a lone web address (a browser's Copy Image gives the picture's).
     private static func hasText(_ board: NSPasteboard) -> Bool {
-        guard let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        guard board.availableType(from: [.string]) != nil,
+            let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
         else { return false }
-        return text.range(of: #"^https?://\S+$"#, options: .regularExpression) == nil
+        let ns = text as NSString
+        return urlOnlyPattern.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) == nil
     }
 
     static func pasted(from board: NSPasteboard) -> Pasted? {
@@ -432,7 +451,8 @@ final class ComposeTextView: NSTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layoutManager, let textContainer,
-            let range = storage.range(of: .mmjSignature)
+            let range = (signatureRange.map { $0() } ?? storage.range(of: .mmjSignature)),
+            NSMaxRange(range) <= storage.length
         else { return }
         let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         var band = NSRect.null

@@ -275,6 +275,67 @@ public enum MessageHTML {
         return false
     }
 
+    /// Returns which lowercased Content-IDs from `wanted` appear as `cid:<id>` (case-insensitive) in `html`,
+    /// scanning UTF-8 bytes in a single pass without copying or lowercasing `html`.
+    public static func referencedContentIDs(in html: String, among wanted: Set<String>) -> Set<String> {
+        guard !wanted.isEmpty, html.utf8.count >= 4 else { return [] }
+        let candidates: [(id: String, bytes: [UInt8], isASCII: Bool)] = wanted.map { id in
+            let lower = id.lowercased()
+            let bytes = Array(lower.utf8)
+            return (lower, bytes, bytes.allSatisfy { $0 < 0x80 })
+        }
+        func scan(_ buf: UnsafeBufferPointer<UInt8>) -> Set<String> {
+            let count = buf.count
+            guard count >= 4 else { return [] }
+            var remaining = candidates
+            var found = Set<String>()
+            var i = 0
+            let limit = count - 4
+            while i <= limit {
+                if (buf[i] | 0x20) == 0x63 && (buf[i + 1] | 0x20) == 0x69
+                    && (buf[i + 2] | 0x20) == 0x64 && buf[i + 3] == 0x3A
+                {
+                    let start = i + 4
+                    var j = remaining.count - 1
+                    while j >= 0 {
+                        let cand = remaining[j]
+                        let len = cand.bytes.count
+                        if start + len <= count {
+                            let matched: Bool
+                            if cand.isASCII {
+                                var ok = true
+                                for k in 0..<len {
+                                    let b = buf[start + k]
+                                    let lowerB = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                                    if lowerB != cand.bytes[k] {
+                                        ok = false
+                                        break
+                                    }
+                                }
+                                matched = ok
+                            } else {
+                                let slice = UnsafeBufferPointer(rebasing: buf[start..<(start + len)])
+                                matched = String(decoding: slice, as: UTF8.self).lowercased() == cand.id
+                            }
+                            if matched {
+                                found.insert(cand.id)
+                                remaining.remove(at: j)
+                            }
+                        }
+                        j -= 1
+                    }
+                    if remaining.isEmpty { return found }
+                    i += 4
+                } else {
+                    i += 1
+                }
+            }
+            return found
+        }
+        var mutable = html
+        return mutable.withUTF8(scan)
+    }
+
     // MARK: Regex helpers
 
     private static func hasMatch(_ regex: NSRegularExpression, in text: String) -> Bool {

@@ -73,6 +73,13 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var signatureId: String?
     private var signatureTop = SignatureSettings.top
     private var signatureChosen = false
+    /// Cached range of `.mmjSignature` in `textView.textStorage`, kept in sync incrementally on edits.
+    private var cachedSignatureRange: NSRange?
+    private var signatureRangeDirty = true
+    /// Expected unmodified text of the active signature (avoids querying signatures on every edit).
+    private var expectedSignatureBlock: String?
+    /// Last committed valid primary recipient in To, so typing partial characters doesn't re-query history.
+    private var lastPrimaryRecipient: String?
     /// Set while the signature changes without asking: put in or out, or as the warning's OK made it.
     private var changingSignature = false
     /// Where the text cursor starts.
@@ -90,6 +97,8 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var sending = false
     /// The fields as the window opened, to tell whether the message was edited.
     private var savedState = ""
+    /// Fast dirty flag so typing doesn't concatenate the entire body on every keystroke.
+    private var edited = false
 
     // Drafts: a few seconds after each change the message is saved in its account's Drafts, replacing
     // the previous save, so a crash or Force Quit loses little. A draft it was opened from is kept as it
@@ -202,6 +211,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         textView.onDropFiles = { [weak self] urls, index in self?.drop(urls, at: index) }
         textView.onPaste = { [weak self] in self?.paste($0) }
+        textView.signatureRange = { [weak self] in self?.signatureRange }
 
         let content = FileDropView()
         content.onDropFiles = { [weak self] in self?.attach($0) }
@@ -478,11 +488,13 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             popup.action = #selector(popupChanged(_:))
         }
         openedDraft = setup.openedDraft
+        lastPrimaryRecipient = primaryRecipient
         startSignature()
         updateAttached()
         updateTitle()
         savedState = currentState
         draftState = savedState
+        edited = false
     }
 
     @objc private func popupChanged(_ sender: Any?) {
@@ -553,12 +565,23 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
                 name: AppModel.fileName(for: part), size: part.size,
                 icon: NSWorkspace.shared.icon(for: UTType(mimeType: part.type) ?? .data))
         }
-        let added = files.map { url in
-            ComposeAttachmentsView.Item(
-                name: url.lastPathComponent, size: (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+        let added = files.map { url -> ComposeAttachmentsView.Item in
+            let size: Int?
+            if let cached = fileSizes[url] {
+                size = cached
+            } else if let fetched = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                fileSizes[url] = fetched
+                size = fetched
+            } else {
+                size = nil
+            }
+            return ComposeAttachmentsView.Item(
+                name: url.lastPathComponent, size: size,
                 icon: thumbnails[url] ?? NSWorkspace.shared.icon(forFile: url.path))
         }
-        for url in files where thumbnails[url] == nil { makeThumbnail(url) }
+        for url in files where thumbnails[url] == nil && !inFlightThumbnails.contains(url) && !failedThumbnails.contains(url) {
+            makeThumbnail(url)
+        }
         attachmentsView.items = parts + added
         let sizes = attachmentsView.items.compactMap(\.size)
         let encoded = showsEncodedSize
@@ -584,19 +607,31 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Files' Quick Look thumbnails, once made: the picture fitted in 17 × 19 pt with a 1 pt white
     /// border, as MailMate shows images (measured at 1x).
     private var thumbnails: [URL: NSImage] = [:]
+    private var inFlightThumbnails: Set<URL> = []
+    private var failedThumbnails: Set<URL> = []
+    private var fileSizes: [URL: Int] = [:]
 
     private func makeThumbnail(_ url: URL) {
-        guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image) else { return }
+        guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image) else {
+            failedThumbnails.insert(url)
+            return
+        }
+        inFlightThumbnails.insert(url)
         let request = QLThumbnailGenerator.Request(
             fileAt: url, size: CGSize(width: 17, height: 19), scale: window?.backingScaleFactor ?? 2,
             representationTypes: .thumbnail)
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] thumbnail, _ in
-            guard let picture = thumbnail?.nsImage else { return }
-            let image = Self.framed(picture)
+            let image = thumbnail.map { Self.framed($0.nsImage) }
             DispatchQueue.main.async {
-                guard let self, self.files.contains(url) else { return }
-                self.thumbnails[url] = image
-                self.updateAttached()
+                guard let self else { return }
+                self.inFlightThumbnails.remove(url)
+                guard self.files.contains(url) else { return }
+                if let image {
+                    self.thumbnails[url] = image
+                    self.updateAttached()
+                } else {
+                    self.failedThumbnails.insert(url)
+                }
             }
         }
     }
@@ -681,7 +716,19 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func removeAttachments(_ rows: IndexSet) {
         let partCount = setup.attachments.count
         setup.attachments = setup.attachments.enumerated().filter { !rows.contains($0.offset) }.map(\.element)
-        files = files.enumerated().filter { !rows.contains($0.offset + partCount) }.map(\.element)
+        var kept: [URL] = []
+        for (offset, url) in files.enumerated() {
+            if rows.contains(offset + partCount) {
+                thumbnails.removeValue(forKey: url)
+                inFlightThumbnails.remove(url)
+                failedThumbnails.remove(url)
+                fileSizes.removeValue(forKey: url)
+                contentIDs.removeValue(forKey: url)
+            } else {
+                kept.append(url)
+            }
+        }
+        files = kept
         updateAttached()
         updateEdited()
     }
@@ -778,7 +825,13 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Address completion, as MailMate's (see AddressCompleter); AppKit's own is off.
     private lazy var completer = AddressCompleter { [weak self] typed, present in
         guard let self else { return [] }
-        return Compose.completions(for: typed, in: model.knownAddresses, excluding: present)
+        return Compose.completions(for: typed, in: model.knownAddressIndex, excluding: present)
+    }
+
+    /// First valid recipient address in To (lowercased), for detecting when signature history context changes.
+    private var primaryRecipient: String? {
+        guard let first = toField.addresses.first, Compose.isValid(first) else { return nil }
+        return first.email?.lowercased()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -787,13 +840,29 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
-        if notification.object is AddressTokenField { completer.close() }
+        if let field = notification.object as? AddressTokenField {
+            completer.close()
+            if field === toField {
+                let primary = primaryRecipient
+                if primary != lastPrimaryRecipient {
+                    lastPrimaryRecipient = primary
+                    signatureContextChanged()
+                }
+            }
+        }
     }
 
     func controlTextDidChange(_ notification: Notification) {
+        if completer.isApplying { return }
         if let field = notification.object as? AddressTokenField { completer.textChanged(in: field) }
         if (notification.object as? NSTextField) === subjectField { updateTitle() }
-        if (notification.object as? NSTextField) === toField { signatureContextChanged() }
+        if (notification.object as? NSTextField) === toField {
+            let primary = primaryRecipient
+            if primary != lastPrimaryRecipient {
+                lastPrimaryRecipient = primary
+                signatureContextChanged()
+            }
+        }
         updateEdited()
     }
 
@@ -809,8 +878,14 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     // MARK: Signatures
 
-    /// The signature's text, marked as the signature (see `ComposeTextView`).
-    private var signatureRange: NSRange? { textView.textStorage?.range(of: .mmjSignature) }
+    /// The signature's text, marked as the signature (see `ComposeTextView`), cached across edits.
+    private var signatureRange: NSRange? {
+        if signatureRangeDirty {
+            cachedSignatureRange = textView.textStorage?.range(of: .mmjSignature)
+            signatureRangeDirty = false
+        }
+        return cachedSignatureRange
+    }
 
     /// Where the quoted message starts (its attribution or Forwarded message line), in a reply or forward.
     private var quoteStart: Int? { textView.textStorage?.range(of: .mmjQuoted)?.location }
@@ -825,6 +900,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var signatureEdited: Bool {
         guard let range = signatureRange, let id = signatureId else { return false }
         let shown = (textView.string as NSString).substring(with: range)
+        if let expected = expectedSignatureBlock { return shown != expected }
         return model.signatures().first { $0.id == id }.map { shown != Self.block($0) } ?? true
     }
 
@@ -871,10 +947,14 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         defer { textView.undoManager?.enableUndoRegistration() }
         if setup.kind == nil {
             for signature in allowedSignatures() {
-                let range = (textView.string as NSString).range(of: Self.block(signature))
+                let block = Self.block(signature)
+                let range = (textView.string as NSString).range(of: block)
                 guard range.location != NSNotFound else { continue }
                 storage.addAttribute(.mmjSignature, value: signature.id, range: range)
                 signatureId = signature.id
+                expectedSignatureBlock = block
+                cachedSignatureRange = range
+                signatureRangeDirty = false
                 signatureChosen = true
                 break
             }
@@ -932,7 +1012,9 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         let text = { storage.string as NSString }
         let wasTop = signatureTop
         signatureId = signature?.id
+        expectedSignatureBlock = signature.map(Self.block)
         signatureTop = top
+        defer { signatureRangeDirty = true }
         if let range = signatureRange {
             if let block, top == wasTop || quoteStart == nil { return change(range, to: block) }
             // Out, with the blank line put in with it.
@@ -1047,19 +1129,6 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         SettingsWindowController.shared.showSignatures(new: nil)
     }
 
-    /// The HTML part for the text as written: Markdown's, with a signature's HTML variant in its place (a
-    /// plain-text message gets one only for such a signature, as in MailMate).
-    private func htmlPart() -> String? {
-        if let range = signatureRange, !signatureEdited, let id = signatureId,
-            let html = model.signatures().first(where: { $0.id == id })?.html
-        {
-            return isMarkdown
-                ? MarkdownMail.html(textView.string, signature: range, signatureHTML: html)
-                : MarkdownMail.plainHTML(textView.string, signature: range, signatureHTML: html)
-        }
-        return isMarkdown ? MarkdownMail.html(textView.string) : nil
-    }
-
     // MARK: Quotes
 
     /// Colours every line starting with ">" as a quote, as MailMate's editor does.
@@ -1067,12 +1136,47 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         _ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange,
         changeInLength delta: Int
     ) {
+        if editedMask.contains(.editedCharacters) {
+            let text = textStorage.string as NSString
+            let lines = text.paragraphRange(for: editedRange)
+            text.enumerateSubstrings(in: lines, options: [.byParagraphs, .substringNotRequired]) { _, range, enclosing, _ in
+                let quoted = range.length > 0 && text.character(at: range.location) == UInt16(UInt8(ascii: ">"))
+                textStorage.addAttribute(.foregroundColor, value: quoted ? quoteColor : NSColor.textColor, range: enclosing)
+            }
+        }
+        let totalLength = textStorage.length
+        MainActor.assumeIsolated {
+            updateCachedSignatureRange(editedMask: editedMask, editedRange: editedRange, delta: delta, length: totalLength)
+        }
+    }
+
+    private func updateCachedSignatureRange(
+        editedMask: NSTextStorageEditActions, editedRange: NSRange, delta: Int, length: Int
+    ) {
+        guard !signatureRangeDirty else { return }
+        if editedMask.contains(.editedAttributes), !editedMask.contains(.editedCharacters) {
+            signatureRangeDirty = true
+            return
+        }
         guard editedMask.contains(.editedCharacters) else { return }
-        let text = textStorage.string as NSString
-        let lines = text.paragraphRange(for: editedRange)
-        text.enumerateSubstrings(in: lines, options: [.byParagraphs, .substringNotRequired]) { _, range, enclosing, _ in
-            let quoted = range.length > 0 && text.character(at: range.location) == UInt16(UInt8(ascii: ">"))
-            textStorage.addAttribute(.foregroundColor, value: quoted ? quoteColor : NSColor.textColor, range: enclosing)
+        if textView.undoManager?.isUndoing == true || textView.undoManager?.isRedoing == true {
+            signatureRangeDirty = true
+            return
+        }
+        guard var sig = cachedSignatureRange else { return }
+        let oldStart = editedRange.location
+        let oldEnd = editedRange.location + editedRange.length - delta
+        if oldStart >= NSMaxRange(sig) {
+            return  // edit is strictly after the signature
+        } else if oldEnd <= sig.location {
+            sig.location += delta
+            if sig.location >= 0 && NSMaxRange(sig) <= length {
+                cachedSignatureRange = sig
+            } else {
+                signatureRangeDirty = true
+            }
+        } else {
+            signatureRangeDirty = true  // edit overlaps the signature
         }
     }
 
@@ -1161,14 +1265,31 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
     // MARK: Sending
 
     /// Why the message can't be sent (or saved), as an alert says it.
-    private struct Problem: Error {
+    private struct Problem: Error, Sendable {
         var message: String
         var detail: String?
     }
 
-    /// The message as written, from the chosen identity's account: to send, or (`asDraft`) to save as a
-    /// draft, which needn't be complete and keeps Markdown as typed.
-    private func outgoing(asDraft: Bool) throws -> (message: OutgoingMessage, accountId: String) {
+    private struct OutgoingPayload: Sendable {
+        struct FileSpec: Sendable {
+            var url: URL
+            var name: String
+            var type: String
+            var cid: String?
+        }
+
+        var message: OutgoingMessage
+        var accountId: String
+        var asDraft: Bool
+        var isMarkdown: Bool
+        var bodyText: String
+        var signatureRange: NSRange?
+        var signatureHTML: String?
+        var files: [FileSpec]
+    }
+
+    /// Validates and snapshots the composer state on `@MainActor` without blocking on disk I/O or Markdown rendering.
+    private func prepareOutgoing(asDraft: Bool) throws -> OutgoingPayload {
         guard let identity = chosenIdentity, let from = chosenFrom else {
             throw Problem(message: "Choose who the message is from.")
         }
@@ -1187,44 +1308,75 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
                 throw Problem(message: "The forwarded attachments can only be sent from the account the message is in.")
             }
         }
+        let body = textView.string
         var message = OutgoingMessage(
             identityId: identity.remoteId, from: from,
-            to: to, cc: cc, bcc: bcc, subject: subjectField.stringValue, text: textView.string,
+            to: to, cc: cc, bcc: bcc, subject: subjectField.stringValue, text: body,
             attachments: partsUsable ? setup.attachments : [], inReplyTo: setup.inReplyTo, references: setup.references)
-        if isMarkdown {
-            if asDraft {
-                message.draftFormat = "markdown"  // the text as typed
-            } else {
-                message.html = htmlPart()
-                message.text = MarkdownMail.plainText(textView.string)  // pictures as [ "name" ], as MailMate
-            }
-        } else if !asDraft {
-            message.html = htmlPart()
+        if isMarkdown, asDraft {
+            message.draftFormat = "markdown"  // the text as typed
         }
         message.replyTo = replyTo
         // The envelope sender is the identity's own address, whatever the From says (Customize…).
         message.mailFrom = identity.envelopeEmail ?? identity.email
-        do {
-            let shown = isMarkdown ? MarkdownMail.imageContentIDs(textView.string) : []
-            message.files = try files.map { url in
-                OutgoingFile(
-                    name: url.lastPathComponent,
-                    type: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
-                    data: try Data(contentsOf: url),
-                    // still in the text: inline (a draft keeps every picture's, to show it when reopened)
-                    cid: contentIDs[url].flatMap { asDraft || shown.contains($0) ? $0 : nil })
-            }
-        } catch {
-            throw Problem(message: "An attached file couldn’t be read.", detail: AppModel.describe(error))
+        var sigRange: NSRange?
+        var sigHTML: String?
+        if !asDraft, let range = signatureRange, !signatureEdited, let id = signatureId,
+            let html = model.signatures().first(where: { $0.id == id })?.html
+        {
+            sigRange = range
+            sigHTML = html
         }
-        return (message, identity.accountId)
+        let fileSpecs = files.map { url in
+            OutgoingPayload.FileSpec(
+                url: url,
+                name: url.lastPathComponent,
+                type: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+                cid: contentIDs[url])
+        }
+        return OutgoingPayload(
+            message: message, accountId: identity.accountId, asDraft: asDraft, isMarkdown: isMarkdown,
+            bodyText: body, signatureRange: sigRange, signatureHTML: sigHTML, files: fileSpecs)
+    }
+
+    /// Runs off `@MainActor`: renders Markdown HTML/plain text and reads attachment files from disk.
+    private nonisolated static func buildOutgoing(_ payload: OutgoingPayload) throws -> OutgoingMessage {
+        var message = payload.message
+        if !payload.asDraft {
+            if let range = payload.signatureRange, let html = payload.signatureHTML {
+                message.html = payload.isMarkdown
+                    ? MarkdownMail.html(payload.bodyText, signature: range, signatureHTML: html)
+                    : MarkdownMail.plainHTML(payload.bodyText, signature: range, signatureHTML: html)
+            } else if payload.isMarkdown {
+                message.html = MarkdownMail.html(payload.bodyText)
+            }
+            if payload.isMarkdown {
+                message.text = MarkdownMail.plainText(payload.bodyText)  // pictures as [ "name" ], as MailMate
+            }
+        }
+        if !payload.files.isEmpty {
+            let shown = payload.isMarkdown ? MarkdownMail.imageContentIDs(payload.bodyText) : []
+            do {
+                message.files = try payload.files.map { spec in
+                    OutgoingFile(
+                        name: spec.name,
+                        type: spec.type,
+                        data: try Data(contentsOf: spec.url),
+                        // still in the text: inline (a draft keeps every picture's, to show it when reopened)
+                        cid: spec.cid.flatMap { payload.asDraft || shown.contains($0) ? $0 : nil })
+                }
+            } catch {
+                throw Problem(message: "An attached file couldn’t be read.", detail: AppModel.describe(error))
+            }
+        }
+        return message
     }
 
     @objc func sendMessage(_ sender: Any?) {
         guard !sending, let window else { return }
-        let message: OutgoingMessage, accountId: String
+        let payload: OutgoingPayload
         do {
-            (message, accountId) = try outgoing(asDraft: false)
+            payload = try prepareOutgoing(asDraft: false)
         } catch let problem as Problem {
             return fail(problem.message, detail: problem.detail)
         } catch {
@@ -1239,8 +1391,11 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         Task {
             _ = await saveTask?.value  // a save under way: its draft goes too
             do {
+                let message = try await Task.detached(priority: .userInitiated) {
+                    try Self.buildOutgoing(payload)
+                }.value
                 try await model.send(
-                    message, accountId: accountId, original: setup.original,
+                    message, accountId: payload.accountId, original: setup.original,
                     replacingDrafts: [openedDraft, autosaved].compactMap { $0 })
                 sending = false
                 finished = true
@@ -1251,6 +1406,10 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
                         isReply: !setup.inReplyTo.isEmpty, isTop: signatureTop)
                 }
                 window.close()
+            } catch let problem as Problem {
+                sending = false
+                window.makeKeyAndOrderFront(nil)
+                fail(problem.message, detail: problem.detail)
             } catch {
                 #if DEBUG
                     NSLog("MMJ compose: send failed: \(AppModel.describe(error))")
@@ -1288,6 +1447,9 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             _ = await previous?.value
             guard !finished, !sending else { return nil }
             let state = currentState
+            let nowEdited = state != savedState
+            edited = nowEdited
+            window?.isDocumentEdited = nowEdited
             if state == draftState {
                 // Nothing new to save. Kept: what was autosaved replaces the draft it was opened from.
                 if final, autosaved != nil, let opened = openedDraft {
@@ -1297,9 +1459,13 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
                 return nil
             }
             do {
-                let (message, accountId) = try outgoing(asDraft: true)
+                let payload = try prepareOutgoing(asDraft: true)
+                let message = try await Task.detached(priority: .userInitiated) {
+                    try Self.buildOutgoing(payload)
+                }.value
+                guard !finished, !sending else { return nil }
                 let old = [autosaved, final ? openedDraft : nil].compactMap { $0 }
-                let saved = try await model.saveDraft(message, accountId: accountId, replacing: old)
+                let saved = try await model.saveDraft(message, accountId: payload.accountId, replacing: old)
                 guard !finished, !sending else {
                     model.discardDrafts([saved])  // not kept after all
                     return nil
@@ -1504,9 +1670,12 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private var isEdited: Bool { currentState != savedState }
 
-    /// Shows the edited dot in the close button, as MailMate does.
+    /// Shows the edited dot in the close button, as MailMate does, without copying the entire body on every keystroke.
     private func updateEdited() {
-        window?.isDocumentEdited = isEdited
+        if !edited || textView.undoManager?.isUndoing == true || textView.undoManager?.isRedoing == true {
+            edited = isEdited
+            window?.isDocumentEdited = edited
+        }
         scheduleAutosave()
     }
 

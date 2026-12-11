@@ -31,9 +31,11 @@ final class AppModel {
     let coordinator: SyncCoordinator
     private(set) var statuses: [String: AccountSyncStatus] = [:]
     private(set) var myAddresses: Set<String> = []
-    /// Addresses from stored mail, for completing address fields (loaded in the background).
+    /// Addresses from stored mail, for completing address fields (loaded and indexed in the background).
     private(set) var knownAddresses: [MailStore.KnownAddress] = []
+    private(set) var knownAddressIndex = Compose.AddressIndex([])
     private var knownAddressesLoaded: Date?
+    private var cachedSignatures: [SignatureRecord]?
 
     /// Reloads `knownAddresses` in the background (at launch, after sending, and when a compose window
     /// opens with them over 10 minutes old).
@@ -43,7 +45,11 @@ final class AppModel {
         let store = self.store
         Task.detached(priority: .utility) {
             guard let known = try? store.knownAddresses() else { return }
-            await MainActor.run { AppModel.shared?.knownAddresses = known }
+            let index = Compose.AddressIndex(known)
+            await MainActor.run {
+                AppModel.shared?.knownAddresses = known
+                AppModel.shared?.knownAddressIndex = index
+            }
         }
     }
     private var observation: StoreObservation?
@@ -378,7 +384,7 @@ final class AppModel {
     }
 
     /// What to show the user for an error: a plain sentence; debug builds append the raw error.
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         #if DEBUG
             ErrorText.friendly(error) + "\n\n" + ErrorText.technical(error)
         #else
@@ -671,6 +677,7 @@ final class AppModel {
     /// already, in its parent's), so the sidebar keeps its counts and the Dock its badges.
     func refreshNow(countsUnchanged: Bool = false) {
         refreshedAt = .now
+        cachedSignatures = nil
         if !countsUnchanged {
             myAddresses = (try? store.myAddresses()) ?? myAddresses
             dockCounters?.update()
@@ -918,8 +925,13 @@ final class AppModel {
 
     // MARK: Signatures
 
-    /// Every signature (see `MailStore.signatures`).
-    func signatures() -> [SignatureRecord] { (try? store.signatures()) ?? [] }
+    /// Every signature (see `MailStore.signatures`), cached until the store changes.
+    func signatures() -> [SignatureRecord] {
+        if let cachedSignatures { return cachedSignatures }
+        let loaded = (try? store.signatures()) ?? []
+        cachedSignatures = loaded
+        return loaded
+    }
 
     /// Saves a signature as edited, here at once: kept on this Mac, or (`server` set) as a JMAP identity's
     /// own, then on its server too. `previous` is it as it was (nil: new), to move it between this Mac
@@ -1694,6 +1706,7 @@ final class AppModel {
             refreshScheduled = false
             guard latestCommit > refreshedAt else { return }
             refreshedAt = .now
+            cachedSignatures = nil
             let started = Date()
             myAddresses = (try? store.myAddresses()) ?? myAddresses
             dockCounters?.update()

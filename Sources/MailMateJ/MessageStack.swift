@@ -20,6 +20,7 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
 
     /// The messages shown, oldest first.
     private(set) var ids: [Int64] = []
+    private var selectionSet: Set<Int64> = []
     private var page = ""
     /// Bumped with each new set of messages: work for an earlier one is dropped.
     private var generation = 0
@@ -32,10 +33,17 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
     private var parts: [Int64: [MessagePart]] = [:]
     private var files: [Int64: [MessageStackPage.Attachment]] = [:]
     private var shownDownloadAll = 0
+    private var appliedBlockAll: Bool?
     private var stopped = Set<ObjectIdentifier>()
+    private var loadTask: Task<Void, Never>?
+    private var downloadAllTask: Task<Void, Never>?
+    private var frameTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     /// Bodies being downloaded, a few at a time (a hundred at once would flood the server).
     private var fetching = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// Local body/HTML preparations in flight, bounded so 100 iframes don't stampede the pool.
+    private var preparing = 0
+    private var waitingPrepare: [CheckedContinuation<Void, Never>] = []
 
     init(model: AppModel) {
         self.model = model
@@ -64,39 +72,66 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
     }
 
     /// Shows these messages, oldest first as MailMate stacks them (the same ones again change nothing).
-    func show(_ selection: [Int64]) {
-        let rows = (try? model.store.rows(ids: selection)) ?? []
-        let ordered = rows.sorted { ($0.receivedAt, $0.id) < ($1.receivedAt, $1.id) }.map(\.id)
-        guard ordered != ids else { return }
+    /// Returns whether the selection changed.
+    @discardableResult
+    func show(_ selection: [Int64]) -> Bool {
+        let wanted = Set(selection)
+        guard wanted != selectionSet else { return false }
+        cancelWork()
         generation += 1
-        ids = ordered
+        selectionSet = wanted
+        ids = []
+        page = ""
         (accounts, remoteIDs, frameGenerations, bars, parts, files, shownDownloadAll) = ([:], [], [:], [:], [:], [:], 0)
-        partHandler.allowedMessageIDs = Set(ordered)
-        var cards: [MessageStackPage.Card] = []
-        for id in ordered {
-            guard let detail = try? model.store.detail(id: id) else { continue }
-            accounts[id] = detail.accountId
-            let fields = MessageViewController.fields(of: detail).map { MessageStackPage.Field($0.label, $0.value, searched: $0.searched) }
-            cards.append(MessageStackPage.Card(id: id, fields: fields))
-        }
-        page = MessageStackPage.html(cards: cards, detailsOpen: UserDefaults.standard.bool(forKey: "RemoteContentDetailsShown"))
+        partHandler.allowedMessageIDs = wanted
         webView.resetHover()
         let current = generation
-        Task {
+        let unique = Array(wanted)
+        let store = model.store
+        let detailsOpen = UserDefaults.standard.bool(forKey: "RemoteContentDetailsShown")
+        loadTask = Task {
+            let details = await Task.detached(priority: .userInitiated) {
+                (try? store.details(ids: unique)) ?? [:]
+            }.value
+            guard !Task.isCancelled, current == generation else { return }
+            let ordered = details.values.sorted { ($0.receivedAt, $0.id) < ($1.receivedAt, $1.id) }
+            ids = ordered.map(\.id)
+            var cards: [MessageStackPage.Card] = []
+            cards.reserveCapacity(ordered.count)
+            for detail in ordered {
+                accounts[detail.id] = detail.accountId
+                let fields = MessageViewController.fields(of: detail).map { MessageStackPage.Field($0.label, $0.value, searched: $0.searched) }
+                cards.append(MessageStackPage.Card(id: detail.id, fields: fields))
+            }
+            partHandler.allowedMessageIDs = Set(ids)
+            page = MessageStackPage.html(cards: cards, detailsOpen: detailsOpen)
             await applyRules()
-            guard current == generation else { return }
+            guard !Task.isCancelled, current == generation else { return }
             webView.load(URLRequest(url: URL(string: MessageStackPage.pageURL.absoluteString + "?\(current)")!))
         }
+        return true
     }
 
     /// Shows nothing (another view took its place).
     func clear() {
-        guard !ids.isEmpty else { return }
+        guard !selectionSet.isEmpty || !ids.isEmpty else { return }
+        cancelWork()
         generation += 1
+        selectionSet = []
         ids = []
         page = ""
+        (accounts, remoteIDs, frameGenerations, bars, parts, files, shownDownloadAll) = ([:], [], [:], [:], [:], [:], 0)
         partHandler.allowedMessageIDs = []
         webView.loadHTMLString("", baseURL: nil)
+    }
+
+    private func cancelWork() {
+        loadTask?.cancel()
+        loadTask = nil
+        downloadAllTask?.cancel()
+        downloadAllTask = nil
+        for task in frameTasks.values { task.cancel() }
+        frameTasks.removeAll()
     }
 
     // MARK: Remote content
@@ -110,11 +145,16 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
 
     private func applyRules() async {
         if let preparing = MessageViewController.preparingRules { await preparing.value }
+        let blockAll = remoteIDs.isEmpty
+        guard appliedBlockAll != blockAll else { return }
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
         if let scripts = MessageViewController.scriptRules { controller.add(scripts) }
         if let strict = MessageViewController.strictRules { controller.add(strict) }
-        if remoteIDs.isEmpty, let all = MessageViewController.blockAllRules { controller.add(all) }
+        if blockAll, let all = MessageViewController.blockAllRules { controller.add(all) }
+        if MessageViewController.scriptRules != nil && MessageViewController.strictRules != nil && MessageViewController.blockAllRules != nil {
+            appliedBlockAll = blockAll
+        }
     }
 
     /// Loads (or blocks again) the messages' remote content: their frames load anew.
@@ -142,15 +182,34 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
         bars.values.filter { !$0.loaded }.reduce(0) { $0 + $1.remote - $1.strict }
     }
 
-    /// Puts the message's attachments and bar in its card; every bar's Download All too when its count
-    /// changed.
+    /// Puts the message's attachments and bar in its card; updates other cards' Download All buttons
+    /// in place once via a short debounce instead of rebuilding every card's DOM on every frame load.
     private func fill(_ id: Int64) {
+        guard parts[id] != nil else { return }
         let total = downloadAll
-        let refill = total != shownDownloadAll ? ids.filter { $0 == id || bars[$0]?.loaded == false } : [id]
+        let html = MessageStackPage.extras(attachments: files[id] ?? [], bar: bars[id], downloadAll: total)
+        webView.callAsyncJavaScript("window.mmjFill && mmjFill(id, html)", arguments: ["id": id, "html": html], in: nil, in: .defaultClient)
+        guard total != shownDownloadAll else { return }
         shownDownloadAll = total
-        for id in refill where parts[id] != nil {
-            let html = MessageStackPage.extras(attachments: files[id] ?? [], bar: bars[id], downloadAll: total)
-            webView.callAsyncJavaScript("window.mmjFill && mmjFill(id, html)", arguments: ["id": id, "html": html], in: nil, in: .defaultClient)
+        scheduleDownloadAllSync()
+    }
+
+    private func scheduleDownloadAllSync() {
+        downloadAllTask?.cancel()
+        let current = generation
+        downloadAllTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, let self, current == self.generation else { return }
+            self.downloadAllTask = nil
+            let total = self.downloadAll
+            self.shownDownloadAll = total
+            let showIDs = self.ids.filter { id in
+                guard let bar = self.bars[id], !bar.loaded else { return false }
+                return total > bar.remote - bar.strict
+            }
+            self.webView.callAsyncJavaScript(
+                "window.mmjUpdateDownloadAll && mmjUpdateDownloadAll(total, showIDs)",
+                arguments: ["total": total, "showIDs": showIDs], in: nil, in: .defaultClient)
         }
     }
 
@@ -164,16 +223,21 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
         }
         let key = ObjectIdentifier(task)
         let current = generation
-        Task {
-            defer { stopped.remove(key) }
+        frameTasks[key] = Task {
+            defer {
+                frameTasks.removeValue(forKey: key)
+                stopped.remove(key)
+            }
             let (html, remote) = await content(of: id)
-            guard !stopped.contains(key), current == generation else { return }
+            guard !Task.isCancelled, !stopped.contains(key), current == generation else { return }
             respond(task, html, policy: MessagePage.csp(remote: remote))
         }
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
-        stopped.insert(ObjectIdentifier(task))
+        let key = ObjectIdentifier(task)
+        stopped.insert(key)
+        frameTasks.removeValue(forKey: key)?.cancel()
     }
 
     private func respond(_ task: any WKURLSchemeTask, _ html: String, policy: String?) {
@@ -190,11 +254,19 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
     private func content(of id: Int64) async -> (String, Bool) {
         let current = generation
         guard let accountId = accounts[id] else { return (status("Message Not Found"), false) }
-        var body = try? model.store.body(messageId: id)
+        await startPreparing()
+        defer { finishPreparing() }
+        guard !Task.isCancelled, current == generation else { return ("", false) }
+        let store = model.store
+        let remote = remoteAllowed(id)
+        var body = await Task.detached(priority: .userInitiated) {
+            try? store.body(messageId: id)
+        }.value
+        guard !Task.isCancelled, current == generation else { return ("", false) }
         if body == nil {
             await startFetching()
             defer { finishFetching() }
-            guard current == generation else { return ("", false) }
+            guard !Task.isCancelled, current == generation else { return ("", false) }
             do {
                 body = try await model.fetchBody(messageId: id, accountId: accountId)
             } catch let offline as SyncCoordinator.AccountOffline {
@@ -203,28 +275,31 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
                 return (status("Couldn’t load this message. " + AppModel.describe(error)), false)
             }
         }
-        guard let body, current == generation else { return ("", false) }
-        let messageParts = MessageViewController.attachments(messageId: id, html: body.html, store: model.store)
+        guard let body, !Task.isCancelled, current == generation else { return ("", false) }
+        let (messageParts, prepared, renderedPage) = await Task.detached(priority: .userInitiated) { () -> ([MessagePart], PreparedHTML?, String) in
+            let messageParts = MessageViewController.attachments(messageId: id, html: body.html, store: store)
+            guard let html = body.html else {
+                let plainPage = MessagePage.html(content: MessagePage.plainHTML(body.text ?? ""), plain: true, remote: false, adaptive: true, stacked: true)
+                return (messageParts, nil, plainPage)
+            }
+            let prepared = MessageHTML.prepare(html, messageId: id, blockRemote: !remote)
+            let adaptive = MessagePage.adapts(prepared.html, plain: false)
+            let page = MessagePage.html(content: prepared.html, plain: false, remote: remote, adaptive: adaptive, stacked: true)
+            return (messageParts, prepared, page)
+        }.value
+        guard !Task.isCancelled, current == generation else { return ("", false) }
         parts[id] = messageParts
         files[id] = messageParts.map { part in
             let shown = MessageViewController.headerAttachment(part)
             return MessageStackPage.Attachment(name: shown.name, size: shown.size, icon: Self.dataURL(shown.icon))
         }
-        guard let html = body.html else {
+        if let prepared {
+            bars[id] = prepared.remoteCount == 0 ? nil : MessagePage.Bar(resources: prepared.resources, loaded: remote)
+        } else {
             bars[id] = nil
-            fill(id)
-            return (MessagePage.html(content: MessagePage.plainHTML(body.text ?? ""), plain: true, remote: false, adaptive: true, stacked: true), false)
         }
-        let remote = remoteAllowed(id)
-        let (prepared, page) = await Task.detached(priority: .userInitiated) {
-            let prepared = MessageHTML.prepare(html, messageId: id, blockRemote: !remote)
-            let adaptive = MessagePage.adapts(prepared.html, plain: false)
-            return (prepared, MessagePage.html(content: prepared.html, plain: false, remote: remote, adaptive: adaptive, stacked: true))
-        }.value
-        guard current == generation else { return ("", false) }
-        bars[id] = prepared.remoteCount == 0 ? nil : MessagePage.Bar(resources: prepared.resources, loaded: remote)
         fill(id)
-        return (page, remote)
+        return (renderedPage, prepared != nil ? remote : false)
     }
 
     private func status(_ text: String) -> String {
@@ -241,6 +316,18 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
 
     private func finishFetching() {
         if waiting.isEmpty { fetching -= 1 } else { waiting.removeFirst().resume() }
+    }
+
+    private func startPreparing() async {
+        if preparing < 6 {
+            preparing += 1
+            return
+        }
+        await withCheckedContinuation { waitingPrepare.append($0) }
+    }
+
+    private func finishPreparing() {
+        if waitingPrepare.isEmpty { preparing -= 1 } else { waitingPrepare.removeFirst().resume() }
     }
 
     /// The icon as a data: URL, made once per icon (the single view keeps one per file type).
@@ -341,6 +428,30 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
         (() => {
           const post = (m) => window.webkit.messageHandlers.mmjStack.postMessage(m);
           window.mmjFill = (id, html) => { const c = document.getElementById('c' + id); if (c) c.querySelector('mmj-extras').innerHTML = html; };
+          window.mmjUpdateDownloadAll = (total, showIDs) => {
+            const show = new Set(showIDs);
+            for (const card of document.querySelectorAll('mmj-card')) {
+              const bar = card.querySelector('mmj-bar');
+              if (!bar) continue;
+              const id = Number(card.id.slice(1));
+              const existing = bar.querySelector('mmj-button[data-act="loadAll"]');
+              if (show.has(id)) {
+                const label = 'Download All (' + total + ')';
+                if (existing) { existing.textContent = label; }
+                else {
+                  const btn = document.createElement('mmj-button');
+                  btn.dataset.act = 'loadAll';
+                  btn.textContent = label;
+                  const span = bar.querySelector('span');
+                  if (span) span.after(btn); else bar.appendChild(btn);
+                  bar.classList.remove('bare');
+                }
+              } else if (existing) {
+                existing.remove();
+                if (!bar.querySelector('mmj-button')) bar.classList.add('bare');
+              }
+            }
+          };
           window.mmjFrame = (id, url) => { const f = document.getElementById('f' + id); if (f) f.src = url; };
           const cardOf = (e) => { const c = e.target.closest && e.target.closest('mmj-card'); return c ? Number(c.id.slice(1)) : null; };
           document.addEventListener('click', (e) => {
@@ -378,18 +489,25 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
           };
           // Find's current match, in the page or a frame; its top and bottom on the page.
           window.mmjCurrent = (n) => {
+            const target = String(n);
             let top = Infinity, bottom = -Infinity;
-            const visit = (doc, dy) => {
+            const visit = (doc, offsetY) => {
+              let dy = null;
               for (const mark of doc.querySelectorAll('mmj-mark')) {
-                const on = mark.dataset.n === String(n);
+                const on = mark.dataset.n === target;
                 mark.toggleAttribute('current', on);
-                if (on) { const b = mark.getBoundingClientRect(); top = Math.min(top, b.top + dy); bottom = Math.max(bottom, b.bottom + dy); }
+                if (on) {
+                  if (dy === null) dy = offsetY();
+                  const b = mark.getBoundingClientRect();
+                  top = Math.min(top, b.top + dy);
+                  bottom = Math.max(bottom, b.bottom + dy);
+                }
               }
             };
-            visit(document, window.scrollY);
+            visit(document, () => window.scrollY);
             for (const card of document.querySelectorAll('mmj-card')) {
               const root = contentOf(card);
-              if (root) visit(root.ownerDocument, card.querySelector(':scope > iframe').getBoundingClientRect().top + window.scrollY);
+              if (root) visit(root.ownerDocument, () => card.querySelector(':scope > iframe').getBoundingClientRect().top + window.scrollY);
             }
             return top === Infinity ? null : [top, bottom];
           };

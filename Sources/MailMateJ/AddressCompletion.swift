@@ -23,6 +23,7 @@ final class AddressCompleter: NSObject, NSTableViewDataSource, NSTableViewDelega
     private var highlighted = -1
     /// Set while this changes the text itself, so the change isn't taken for typing.
     private var applying = false
+    var isApplying: Bool { applying }
 
     private let panel = CompletionPanel()
     private let table = NSTableView()
@@ -207,7 +208,16 @@ final class AddressCompleter: NSObject, NSTableViewDataSource, NSTableViewDelega
         return cell
     }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { SuggestionRowView() }
+    private static let rowViewID = NSUserInterfaceItemIdentifier("suggestionRow")
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        if let existing = tableView.makeView(withIdentifier: Self.rowViewID, owner: nil) as? SuggestionRowView {
+            return existing
+        }
+        let view = SuggestionRowView()
+        view.identifier = Self.rowViewID
+        return view
+    }
 }
 
 /// The list's window: floats under the field without taking the keyboard from it.

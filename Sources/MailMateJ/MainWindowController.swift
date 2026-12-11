@@ -120,10 +120,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
 
         wireUp()
         installKeyBindings()
-        // Laid out first, so the list loaded at once below is scrolled where it will show (built before,
-        // the newest message sat cut off at the bottom until the next load scrolled it into view).
+        // Laid out first, so the launch window's list loaded at once below is scrolled where it will show.
+        // Additional tabs and windows load asynchronously so opening a tab on a large mailbox never freezes UI.
         window.layoutIfNeeded()
-        loadsListAtOnce = true
+        loadsListAtOnce = first
         sidebar.selectInitial()
         loadsListAtOnce = false
         observers.append(NotificationCenter.default.addObserver(
@@ -138,15 +138,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncStatusDidChange() }
         })
-        // Another viewer's sidebar counted the mailboxes again: this one copies its tree.
+        // Another viewer's sidebar counted the mailboxes again: this one copies its tree (deferred while hidden).
         observers.append(NotificationCenter.default.addObserver(
             forName: SidebarViewController.treeDidChange, object: nil, queue: .main
         ) { [weak self] note in
             let sender = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
                 guard let self, sender != ObjectIdentifier(self.sidebar), SidebarViewController.main !== self.sidebar else { return }
+                guard self.isWindowShown else {
+                    self.needsSidebarReload = true
+                    return
+                }
+                // `sidebar.reload()` already runs `refreshStatuses()` inside `apply(_:)`.
                 self.sidebar.reload()
-                self.sidebar.refreshStatuses()
             }
         })
         Self.viewers.append(self)
@@ -196,7 +200,48 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// Lists shown while this viewer's tab was hidden, since it was last switched to.
     private var hiddenListLoads = 0
 
+    /// Whether this viewer's window is currently visible on screen (inactive tabs and miniaturized windows
+    /// defer background reloads and status refreshes until shown again).
+    private var isWindowShown: Bool { window?.isVisible == true && window?.isMiniaturized == false }
+    private var needsSidebarReload = false
+    private var needsStatusRefresh = false
+    private var needsListReload = false
+    private var needsCorrespondenceRefresh = false
+    private var needsProgressUpdate = false
+
+    private func flushDeferredUpdates() {
+        guard isWindowShown else { return }
+        if needsSidebarReload {
+            needsSidebarReload = false
+            needsStatusRefresh = false
+            sidebar.reload()
+            followSelectedScope()
+        } else if needsStatusRefresh {
+            needsStatusRefresh = false
+            sidebar.refreshStatuses()
+        }
+        if needsListReload {
+            needsListReload = false
+            reloadList(.dataChanged, coalescing: true)
+        }
+        if needsCorrespondenceRefresh {
+            needsCorrespondenceRefresh = false
+            if list.selectedID != nil || correspondent != nil {
+                refreshCorrespondence(for: list.selectedID ?? correspondence.selectedID)
+            }
+        }
+        if needsProgressUpdate {
+            needsProgressUpdate = false
+            updateProgress()
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if isWindowShown { flushDeferredUpdates() }
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
+        flushDeferredUpdates()
         guard (window?.tabbedWindows?.count ?? 0) > 1 else { return }
         let now = ProcessInfo.processInfo.systemUptime
         // From the click on the tab, when that's what made it key.
@@ -666,23 +711,36 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             }, for: id, keepSelection: keepSelection)
     }
 
-    /// `reloadCorrespondence` for a change in the store (new mail, marks): read off the main thread, which
-    /// it runs on for every change while mail syncs, and shown if nothing has changed the pane since.
+    /// `reloadCorrespondence` for a change in the store (new mail, marks): read off the main thread, coalesced
+    /// so sync bursts don't pile up concurrent queries.
     private func refreshCorrespondence(for id: Int64?) {
         guard let id else { return reloadCorrespondence(for: nil) }
+        if correspondenceLoading {
+            correspondenceReloadID = id
+            return
+        }
+        correspondenceLoading = true
         correspondenceReads += 1
         let (read, store, mine, sort, threads) = (correspondenceReads, model.store, model.myAddresses, correspondence.sort, showsThreads)
         Task {
             let found = await Task.detached(priority: .userInitiated) {
                 Self.readCorrespondence(of: id, store: store, myAddresses: mine, sort: sort, threads: threads)
             }.value
-            guard read == correspondenceReads, (list.selectedID ?? correspondence.selectedID) == id else { return }
-            showCorrespondence(found, for: id, keepSelection: true)
+            correspondenceLoading = false
+            if read == correspondenceReads, (list.selectedID ?? correspondence.selectedID) == id {
+                showCorrespondence(found, for: id, keepSelection: true)
+            }
+            if let next = correspondenceReloadID {
+                correspondenceReloadID = nil
+                refreshCorrespondence(for: next)
+            }
         }
     }
 
     /// Reads of the pane started (the last one's is the one to show).
     private var correspondenceReads = 0
+    private var correspondenceLoading = false
+    private var correspondenceReloadID: Int64?
 
     /// What the Correspondence pane shows for a message: its correspondent's mail with me, through the
     /// address of mine this message used, and, with threads shown, how it threads.
@@ -769,10 +827,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
 
     private func storeDidChange(countsUnchanged: Bool, madeHere: Bool) {
         selectionMarks = nil
+        targetSelectionMarks = nil
+        storeChangeVersion += 1
+        // The main sidebar always refreshes counts in the background so visible tabs get fresh badges.
+        if !countsUnchanged, SidebarViewController.main === sidebar { sidebar.reloadInBackground() }
+        guard isWindowShown else {
+            needsSidebarReload = true
+            needsListReload = true
+            needsCorrespondenceRefresh = true
+            return
+        }
         // Rows come and go at once after a change made here (only new rows are counted then); counts are
         // queried off the main thread.
         if countsUnchanged || madeHere { sidebar.reload(keepingCounts: true) }
-        if !countsUnchanged { sidebar.reloadInBackground() }
         followSelectedScope()
         reloadList(.dataChanged, coalescing: !madeHere)
         if list.selectedID != nil || correspondent != nil {
@@ -789,6 +856,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     }
 
     private func syncStatusDidChange() {
+        guard isWindowShown else {
+            needsStatusRefresh = true
+            needsProgressUpdate = true
+            return
+        }
         sidebar.refreshStatuses()
         updateProgress()
     }
@@ -799,6 +871,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// isn't all here yet.
     /// Bumped by each `updateProgress`: a count that comes back after a newer one started is dropped.
     private var progressGeneration = 0
+    private var progressLoading = false
+    private var progressReloadAgain = false
 
     private func updateProgress() {
         progressGeneration += 1
@@ -816,15 +890,29 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
                 texts: headers.whole ? ["Downloading \(count)", count] : ["Downloading headers \(count)", "Headers \(count)", count])
         }
         guard hasMailbox, model.downloadProgress != nil else { return sidebar.showProgress(false) }
-        // Counted off the main thread: it reads the whole mailbox, twice a second while mail downloads.
+        if progressLoading {
+            progressReloadAgain = true
+            return
+        }
+        progressLoading = true
+        // Counted off the main thread, coalesced so 0.5 s ticks don't pile up full-scope queries.
         let (generation, store, scope) = (progressGeneration, model.store, scope)
         Task {
             let counts = await Task.detached(priority: .utility) { try? store.downloadCounts(scope: scope) }.value
-            guard generation == progressGeneration else { return }
-            guard let counts, counts.total > 0, counts.downloaded < counts.total else { return sidebar.showProgress(false) }
-            let count = "\(counts.downloaded.formatted()) of \(counts.total.formatted())"
-            sidebar.showProgress(
-                true, fraction: Double(counts.downloaded) / Double(counts.total), texts: ["Downloading \(count)", count])
+            progressLoading = false
+            if generation == progressGeneration {
+                if let counts, counts.total > 0, counts.downloaded < counts.total {
+                    let count = "\(counts.downloaded.formatted()) of \(counts.total.formatted())"
+                    sidebar.showProgress(
+                        true, fraction: Double(counts.downloaded) / Double(counts.total), texts: ["Downloading \(count)", count])
+                } else {
+                    sidebar.showProgress(false)
+                }
+            }
+            if progressReloadAgain {
+                progressReloadAgain = false
+                if isWindowShown { updateProgress() } else { needsProgressUpdate = true }
+            }
         }
     }
 
@@ -833,6 +921,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     private func accountsShown(in scope: MessageScope) -> Set<String>? {
         switch scope {
         case .mailbox(let id), .flaggedInMailbox(let id):
+            if let accountId = sidebar.selectedNode?.accountId { return [accountId] }
             return (try? model.store.mailboxes())?.first { $0.id == id }.map { [$0.accountId] }
         case .account(let id), .flaggedInAccount(let id), .allInAccount(let id), .smartAccount(_, let id),
             .smartAccountValue(_, let id, _, _):
@@ -1356,7 +1445,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// Folds or opens a row's replies: the whole thread on its first row, else the branch under it.
     private func toggle(_ row: MailStore.ThreadedRow, collapse: Bool, inCorrespondence: Bool = false) {
         if inCorrespondence { toggledCorrespondenceRow = row.id } else { toggledRow = row.id }
-        if row.depth == 0 { return setThread(row.thread, collapsed: collapse, inCorrespondence: inCorrespondence) }
+        if row.depth == 0 {
+            return setThread(row.thread, collapsed: collapse, rootID: row.id, inCorrespondence: inCorrespondence)
+        }
         if inCorrespondence {
             if collapse { correspondenceOpened.remove(row.id) } else { correspondenceOpened.insert(row.id) }
         } else {
@@ -1364,9 +1455,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
         let source = inCorrespondence ? correspondence : list
         // A selected message inside the folded branch hands the selection to the folded message.
-        if collapse, source.selectedIDs.contains(where: { isInside($0, branchOf: row.id, rows: source) }) {
-            let kept = source.selectedIDs.filter { !isInside($0, branchOf: row.id, rows: source) } + [row.id]
-            if inCorrespondence { selectAfterCorrespondenceThreads = kept } else { selectAfterThreads = kept }
+        if collapse {
+            let branch = branchMembers(of: row.id, in: source)
+            if !branch.isEmpty {
+                let selected = source.selectedIDs
+                if selected.contains(where: branch.contains) {
+                    let kept = selected.filter { !branch.contains($0) } + [row.id]
+                    if inCorrespondence { selectAfterCorrespondenceThreads = kept } else { selectAfterThreads = kept }
+                }
+            }
         }
         if inCorrespondence {
             if selectAfterCorrespondenceThreads == nil { selectAfterCorrespondenceThreads = correspondence.selectedIDs }
@@ -1377,18 +1474,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
     }
 
-    /// Whether `id` is listed after `parent` and deeper, before the list returns to its level.
-    private func isInside(_ id: Int64, branchOf parent: Int64, rows: MessageListViewController) -> Bool {
-        guard let start = rows.ids.firstIndex(of: parent), let depth = rows.threadRows[parent]?.depth else { return false }
+    /// Messages listed after `parent` and deeper, before the list returns to its level (computed in one pass).
+    private func branchMembers(of parent: Int64, in rows: MessageListViewController) -> Set<Int64> {
+        guard let start = rows.ids.firstIndex(of: parent), let depth = rows.threadRows[parent]?.depth else { return [] }
+        var members = Set<Int64>()
         for other in rows.ids[(start + 1)...] {
-            guard let d = rows.threadRows[other]?.depth, d > depth else { return false }
-            if other == id { return true }
+            guard let d = rows.threadRows[other]?.depth, d > depth else { break }
+            members.insert(other)
         }
-        return false
+        return members
     }
 
     /// Collapses or expands a thread of the main list or of the Correspondence pane.
-    private func setThread(_ thread: String, collapsed: Bool, inCorrespondence: Bool = false) {
+    private func setThread(_ thread: String, collapsed: Bool, rootID: Int64? = nil, inCorrespondence: Bool = false) {
         if inCorrespondence {
             if collapsed { correspondenceExpanded.remove(thread) } else { correspondenceExpanded.insert(thread) }
             selectAfterCorrespondenceThreads = correspondence.selectedIDs
@@ -1396,7 +1494,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
         if collapsed {
             expandedThreads.remove(thread)
-            let root = list.threadRows.values.first { $0.thread == thread && $0.depth == 0 }?.id
+            let root = rootID ?? list.threadRows.values.first { $0.thread == thread && $0.depth == 0 }?.id
             let selected = list.selectedIDs
             if let root, selected.contains(where: { list.threadRows[$0]?.thread == thread && list.threadRows[$0]?.depth == 1 }) {
                 selectAfterThreads = Array(Set(selected.filter { list.threadRows[$0]?.thread != thread } + [root]))
@@ -2021,12 +2119,40 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// The messages a button acts on: the selection in the list that has focus, else the main list's,
     /// else the message on screen.
     private var targetIDs: [Int64] {
-        if window?.firstResponder === correspondence.tableView, !correspondence.selectedIDs.isEmpty {
+        if window?.firstResponder === correspondence.tableView, correspondence.hasSelection {
             return correspondence.selectedIDs
         }
-        if !list.selectedIDs.isEmpty { return list.selectedIDs }
+        if list.hasSelection { return list.selectedIDs }
         return messageView.displayedMessageID.map { [$0] } ?? []
     }
+
+    /// O(1) target count for toolbar validation without copying large `selectedIDs` arrays on every event.
+    private var targetCount: Int {
+        if window?.firstResponder === correspondence.tableView, correspondence.hasSelection {
+            return correspondence.selectionCount
+        }
+        if list.hasSelection { return list.selectionCount }
+        return messageView.displayedMessageID == nil ? 0 : 1
+    }
+
+    /// O(1) key identifying the current target selection for `selectionMarks` caching.
+    private struct TargetKey: Equatable {
+        let source: Int  // 0 = list, 1 = correspondence, 2 = displayedMessageID
+        let version: Int64
+        let storeVersion: Int
+    }
+
+    private var currentTargetKey: TargetKey {
+        if window?.firstResponder === correspondence.tableView, correspondence.hasSelection {
+            return TargetKey(source: 1, version: Int64(correspondence.selectionVersion), storeVersion: storeChangeVersion)
+        }
+        if list.hasSelection {
+            return TargetKey(source: 0, version: Int64(list.selectionVersion), storeVersion: storeChangeVersion)
+        }
+        return TargetKey(source: 2, version: messageView.displayedMessageID ?? -1, storeVersion: storeChangeVersion)
+    }
+
+    private var storeChangeVersion = 0
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool { true }
 
@@ -2070,13 +2196,38 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         let item = ValidatingToolbarItem(itemIdentifier: id)
         item.view = stack
         item.label = buttons.map(\.label).joined(separator: ", ")
+        let usesDefaultTarget = ids == nil
+        let needsMarks = views.contains {
+            $0.action == #selector(markRead(_:)) || $0.action == #selector(markUnread(_:))
+                || $0.action == #selector(toggleFlag(_:))
+        }
+        let needsCompose = views.contains {
+            $0.action == #selector(newMessage(_:)) || $0.action == #selector(reply(_:))
+                || $0.action == #selector(replyAll(_:)) || $0.action == #selector(forward(_:))
+        }
         item.onValidate = { [weak self] in
             guard let self else { return }
-            let ids = targetIDs()
-            let hasTarget = !ids.isEmpty
-            let marks = marks(of: ids)
+            let count = usesDefaultTarget ? targetCount : targetIDs().count
+            let hasTarget = count > 0
+            // Only fetch selection marks for groups that actually inspect read/flagged state.
+            let marks: SelectionMarks
+            if needsMarks, hasTarget {
+                if usesDefaultTarget {
+                    let key = currentTargetKey
+                    if let cached = targetSelectionMarks, cached.key == key {
+                        marks = cached.marks
+                    } else {
+                        marks = self.marks(of: targetIDs())
+                        targetSelectionMarks = (key, marks)
+                    }
+                } else {
+                    marks = self.marks(of: targetIDs())
+                }
+            } else {
+                marks = SelectionMarks()
+            }
             // AppKit validates the toolbar after every event (each tab switch too): only what changed is set.
-            let canCompose = model.canCompose
+            let canCompose = needsCompose ? model.canCompose : false
             for button in views {
                 switch button.action {
                 // As in MailMate, a mark button is off when it would change nothing.
@@ -2085,10 +2236,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
                 case #selector(newMessage(_:)): button.isEnabled = canCompose
                 // Replying and forwarding act on one message.
                 case #selector(reply(_:)), #selector(replyAll(_:)), #selector(forward(_:)):
-                    button.isEnabled = ids.count == 1 && canCompose
+                    button.isEnabled = count == 1 && canCompose
                 case #selector(toggleFlag(_:)):
                     // The same flag either way (a new image each time would be drawn again each time).
-                    let label = allFlagged(ids) ? "Unflag" : "Flag"
+                    let label = (marks.count > 0 && marks.allFlagged) ? "Unflag" : "Flag"
                     if button.toolTip != label {
                         button.toolTip = label
                         button.setAccessibilityLabel(label)
@@ -2115,6 +2266,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
     /// The last selection's marks: the toolbar's groups and the menus ask for the same messages many
     /// times over (a selection can be tens of thousands); forgotten with every change.
     private var selectionMarks: (ids: [Int64], marks: SelectionMarks)?
+    private var targetSelectionMarks: (key: TargetKey, marks: SelectionMarks)?
 
     func marks(of ids: [Int64]) -> SelectionMarks {
         if let cached = selectionMarks, cached.ids == ids { return cached.marks }
@@ -2321,6 +2473,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         #endif
         registerUndo(for: action, on: ids)
         selectionMarks = nil
+        targetSelectionMarks = nil
         // Marks and flags show in the rows at once.
         for rows in [list, correspondence] {
             switch action {
@@ -2493,7 +2646,7 @@ final class ToolbarIconButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     override var isEnabled: Bool {
-        didSet { updateTint() }
+        didSet { if isEnabled != oldValue { updateTint() } }
     }
 
     private func updateTint() {
@@ -2709,8 +2862,10 @@ extension MainWindowController {
         let rows = activeList
         let selected = rows.tableView.selectedRowIndexes
         let start = down ? (selected.last ?? -1) : (selected.first ?? rows.ids.count)
-        let candidates = down ? Array(stride(from: start + 1, to: rows.ids.count, by: 1)) : Array(stride(from: start - 1, through: 0, by: -1))
-        guard let row = candidates.first(where: { (rows.threadRows[rows.ids[$0]]?.depth ?? 0) == 0 }) else { return NSSound.beep() }
+        let row: Int? = down
+            ? stride(from: start + 1, to: rows.ids.count, by: 1).first { (rows.threadRows[rows.ids[$0]]?.depth ?? 0) == 0 }
+            : stride(from: start - 1, through: 0, by: -1).first { (rows.threadRows[rows.ids[$0]]?.depth ?? 0) == 0 }
+        guard let row else { return NSSound.beep() }
         selectRow(row)
     }
 
@@ -3059,8 +3214,7 @@ extension MainWindowController {
         let unread = (try? model.store.unreadMessageIDs()) ?? []
         let selected = rows.tableView.selectedRowIndexes
         let start = down ? (selected.last ?? -1) : (selected.first ?? rows.ids.count)
-        let candidates = down ? Array(stride(from: start + 1, to: rows.ids.count, by: 1)) : Array(stride(from: start - 1, through: 0, by: -1))
-        let match = candidates.first { index in
+        func matches(_ index: Int) -> Bool {
             let id = rows.ids[index]
             let row = rows.threadRows[id]
             if threads {
@@ -3071,6 +3225,9 @@ extension MainWindowController {
             // A folded row stands for the unread reply hidden under it.
             return unread.contains(id) || (row.map(rows.hidesUnread) ?? false)
         }
+        let match: Int? = down
+            ? stride(from: start + 1, to: rows.ids.count, by: 1).first(where: matches)
+            : stride(from: start - 1, through: 0, by: -1).first(where: matches)
         guard let match else { return NSSound.beep() }
         selectRow(match)
     }

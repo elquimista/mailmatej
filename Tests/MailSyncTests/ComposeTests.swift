@@ -160,4 +160,18 @@ import Testing
     #expect(Compose.completions(for: "e", in: known + [ashley]).last == "Ashley Elliott <aelliott@trovasearch.com>")
     #expect(Compose.completions(for: "ellie", in: known, excluding: ["ellie@elliemcgary.com"]).count == 2)
     #expect(Compose.completions(for: " ", in: known).isEmpty)
+
+    // Prebuilt AddressIndex matches the unindexed implementation identically, including limits and exclusions.
+    let all = known + [ashley]
+    let index = Compose.AddressIndex(all)
+    for query in ["ellie", "McG", "e", "b", " ", "nomatch"] {
+        for limit in [1, 2, 10] {
+            #expect(
+                Compose.completions(for: query, in: index, limit: limit)
+                    == Compose.completions(for: query, in: all, limit: limit))
+        }
+    }
+    #expect(
+        Compose.completions(for: "ellie", in: index, excluding: ["ellie@elliemcgary.com"])
+            == Compose.completions(for: "ellie", in: all, excluding: ["ellie@elliemcgary.com"]))
 }

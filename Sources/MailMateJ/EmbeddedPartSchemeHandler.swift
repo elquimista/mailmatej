@@ -10,6 +10,7 @@ import WebKit
 final class EmbeddedPartSchemeHandler: NSObject, WKURLSchemeHandler {
     private let model: AppModel
     private var stopped = Set<ObjectIdentifier>()
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     /// Only parts of the messages on screen are served, so one message's HTML can't pull in another's
     /// (in a stack of several, the others shown with it).
@@ -33,25 +34,35 @@ final class EmbeddedPartSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let cid = String(url.path.dropFirst())
-        Task {
-            defer { stopped.remove(id) }
+        let store = model.store
+        tasks[id] = Task {
+            defer {
+                tasks.removeValue(forKey: id)
+                stopped.remove(id)
+            }
             do {
-                guard let (accountId, part) = try model.store.part(messageId: messageId, cid: cid) else {
+                let found = try await Task.detached(priority: .userInitiated) {
+                    try store.part(messageId: messageId, cid: cid)
+                }.value
+                guard !Task.isCancelled, !stopped.contains(id) else { return }
+                guard let (accountId, part) = found else {
                     throw URLError(.fileDoesNotExist)
                 }
                 let data = try await model.partData(accountId: accountId, part: part)
-                guard !stopped.contains(id) else { return }
+                guard !Task.isCancelled, !stopped.contains(id) else { return }
                 task.didReceive(URLResponse(url: url, mimeType: part.type, expectedContentLength: data.count, textEncodingName: nil))
                 task.didReceive(data)
                 task.didFinish()
             } catch {
-                guard !stopped.contains(id) else { return }
+                guard !Task.isCancelled, !stopped.contains(id) else { return }
                 task.didFailWithError(error)
             }
         }
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
-        stopped.insert(ObjectIdentifier(task))
+        let id = ObjectIdentifier(task)
+        stopped.insert(id)
+        tasks.removeValue(forKey: id)?.cancel()
     }
 }

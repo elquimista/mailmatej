@@ -950,6 +950,9 @@ extension MessageScope {
 // MARK: - Storage
 
 extension MailStore {
+    /// The smart mailboxes already loaded in memory (zero SQLite / JSON decode).
+    public func cachedSmartMailboxes() -> [SmartMailboxRecord] { smartCatalog.all }
+
     public func smartMailboxes() throws -> [SmartMailboxRecord] {
         try dbPool.read { db in
             try Row.fetchAll(db, sql: "SELECT id, parentId, parentKey, name, sortOrder, definition FROM smart_mailbox ORDER BY sortOrder, id")

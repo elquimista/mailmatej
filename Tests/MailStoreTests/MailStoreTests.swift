@@ -1406,6 +1406,23 @@ import Testing
         let ids = try store.messageIDsByRemoteID(accountId: "acc", remoteIds: ["1", "2"])
         try store.setDownloadState(1, messageIds: Array(ids.values))
         #expect(try !store.hasPendingDownloads(accountId: "acc"))
+
+        // Batched details(ids:) matches detail(id:) for every message, ignoring missing IDs.
+        #expect(try store.details(ids: []).isEmpty)
+        let batch = try store.details(ids: [ids["1"]!, ids["2"]!, 999_999])
+        #expect(batch.count == 2)
+        for id in ids.values {
+            let single = try #require(try store.detail(id: id))
+            let batched = try #require(batch[id])
+            #expect(batched.id == single.id)
+            #expect(batched.accountId == single.accountId)
+            #expect(batched.remoteId == single.remoteId)
+            #expect(batched.subject == single.subject)
+            #expect(batched.receivedAt == single.receivedAt)
+            #expect(batched.sentAt == single.sentAt)
+            #expect(batched.addresses.map(\.email) == single.addresses.map(\.email))
+            #expect(batched.addresses.map(\.role) == single.addresses.map(\.role))
+        }
     }
 }
 

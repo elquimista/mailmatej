@@ -19,11 +19,14 @@ final class MessageWebView: WKWebView {
     private var hitTestPending = false
     private var hitTestAgain = false
     private var lastPointer = NSPoint.zero
+    private var scrollSettleTask: Task<Void, Never>?
     /// The axis a trackpad gesture started on, kept for the whole gesture and its momentum.
     private var verticalGesture = true
 
     /// Forgets the hovered link (a new page is loading).
     func resetHover() {
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
         hoveredLink = nil
     }
 
@@ -38,12 +41,16 @@ final class MessageWebView: WKWebView {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
         onPointerMoved()
         hitTest(event)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
         hoveredLink = nil
     }
 
@@ -58,7 +65,21 @@ final class MessageWebView: WKWebView {
         } else {
             super.scrollWheel(with: event)
         }
-        hitTest(event)
+        // Pause JS hit-testing during active scroll/momentum gestures; re-check once scrolling settles.
+        hoveredLink = nil
+        lastPointer = event.locationInWindow
+        scrollSettleTask?.cancel()
+        let settled = event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled
+            || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+        if settled {
+            scrollSettleTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self else { return }
+                self.scrollSettleTask = nil
+                self.hitTest()
+            }
+        }
     }
 
     /// The paging keys scroll the message's scroll view.

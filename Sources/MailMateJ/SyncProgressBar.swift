@@ -29,7 +29,14 @@ final class SyncProgressBar: NSView {
 
     /// The fraction drawn: eases toward `fraction`.
     private var shown = 0.0
-    private var timer: Timer?
+    private var lastDrawnWidth: CGFloat = -1
+    nonisolated(unsafe) private var timer: Timer?
+    nonisolated(unsafe) private var windowObservers: [NSObjectProtocol] = []
+
+    deinit {
+        timer?.invalidate()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+    }
 
     /// Nothing under way: the track alone, at once (not easing back from the last amount).
     func empty() {
@@ -127,9 +134,10 @@ final class SyncProgressBar: NSView {
         }
     }
 
-    /// Runs while the fill eases toward its amount.
+    /// Runs while the fill eases toward its amount (only while its window is visible).
     private func updateTimer() {
-        let needed = window != nil && !isHidden && abs(fraction - shown) > 0.0005
+        let visible = window?.isVisible == true && window?.isMiniaturized == false
+        let needed = visible && !isHidden && abs(fraction - shown) > 0.0005
         if needed, timer == nil {
             let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.tick() }
@@ -137,7 +145,7 @@ final class SyncProgressBar: NSView {
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         } else if !needed {
-            if isHidden { shown = fraction }  // shown again: from where it is, not easing from the past
+            if isHidden || !visible { shown = fraction }  // shown again: from where it is, not easing from the past
             timer?.invalidate()
             timer = nil
         }
@@ -146,7 +154,12 @@ final class SyncProgressBar: NSView {
     private func tick() {
         shown += (fraction - shown) * 0.18  // eases out over about a quarter of a second
         if abs(fraction - shown) < 0.0005 { shown = fraction }
-        needsDisplay = true
+        let barWidth = max(0, bounds.width - 16)
+        let width = shown > 0 ? max(Self.radius * 2, (barWidth * min(shown, 1)).rounded()) : 0
+        if width != lastDrawnWidth || shown == fraction {
+            lastDrawnWidth = width
+            needsDisplay = true
+        }
         updateTimer()
     }
 
@@ -156,6 +169,15 @@ final class SyncProgressBar: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers = []
+        if let window {
+            for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification] {
+                windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updateTimer() }
+                })
+            }
+        }
         updateTimer()
     }
 }
