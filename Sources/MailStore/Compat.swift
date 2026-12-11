@@ -51,34 +51,38 @@ public final class AtomicBool: @unchecked Sendable {
 
 /// macOS 12-compatible duration type matching `Swift.Duration`'s factories and comparisons.
 public struct CompatDuration: Sendable, Hashable, Comparable {
-    public let nanoseconds: UInt64
+    public let nanoseconds: Int64
+
+    public init(nanoseconds: Int64) {
+        self.nanoseconds = nanoseconds
+    }
 
     public init(nanoseconds: UInt64) {
-        self.nanoseconds = nanoseconds
+        self.nanoseconds = Int64(clamping: nanoseconds)
     }
 
     public var totalSeconds: Double { Double(nanoseconds) / 1_000_000_000.0 }
 
     public var components: (seconds: Int64, attoseconds: Int64) {
-        (Int64(nanoseconds / 1_000_000_000), Int64(nanoseconds % 1_000_000_000) * 1_000_000_000)
+        (nanoseconds / 1_000_000_000, (nanoseconds % 1_000_000_000) * 1_000_000_000)
     }
 
-    public static let zero = CompatDuration(nanoseconds: 0)
+    public static let zero = CompatDuration(nanoseconds: Int64(0))
 
     public static func seconds(_ s: Int) -> CompatDuration {
-        CompatDuration(nanoseconds: UInt64(max(0, s)) * 1_000_000_000)
+        CompatDuration(nanoseconds: Int64(s) * 1_000_000_000)
     }
 
     public static func seconds(_ s: Double) -> CompatDuration {
-        CompatDuration(nanoseconds: UInt64(max(0, s) * 1_000_000_000.0))
+        CompatDuration(nanoseconds: Int64(s * 1_000_000_000.0))
     }
 
     public static func milliseconds(_ ms: Int) -> CompatDuration {
-        CompatDuration(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
+        CompatDuration(nanoseconds: Int64(ms) * 1_000_000)
     }
 
     public static func milliseconds(_ ms: Double) -> CompatDuration {
-        CompatDuration(nanoseconds: UInt64(max(0, ms) * 1_000_000.0))
+        CompatDuration(nanoseconds: Int64(ms * 1_000_000.0))
     }
 
     public static func < (lhs: Self, rhs: Self) -> Bool { lhs.nanoseconds < rhs.nanoseconds }
@@ -86,25 +90,39 @@ public struct CompatDuration: Sendable, Hashable, Comparable {
     public static func + (lhs: Self, rhs: Self) -> Self {
         CompatDuration(nanoseconds: lhs.nanoseconds &+ rhs.nanoseconds)
     }
+
+    public static func - (lhs: Self, rhs: Self) -> Self {
+        CompatDuration(nanoseconds: lhs.nanoseconds &- rhs.nanoseconds)
+    }
+
+    public static prefix func - (value: Self) -> Self {
+        CompatDuration(nanoseconds: 0 &- value.nanoseconds)
+    }
 }
 
 /// macOS 12-compatible monotonic clock matching `ContinuousClock`'s API surface.
 public struct MonotonicClock: Sendable {
     public struct Instant: Sendable, Hashable, Comparable {
-        public let uptimeNanoseconds: UInt64
+        public let nanoseconds: Int64
 
-        public static var now: Instant { Instant(uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds) }
+        public init(nanoseconds: Int64) {
+            self.nanoseconds = nanoseconds
+        }
+
+        public static var now: Instant {
+            Instant(nanoseconds: Int64(clamping: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+        }
 
         public func duration(to other: Instant) -> CompatDuration {
-            CompatDuration(nanoseconds: other.uptimeNanoseconds > uptimeNanoseconds ? other.uptimeNanoseconds - uptimeNanoseconds : 0)
+            CompatDuration(nanoseconds: other.nanoseconds &- nanoseconds)
         }
 
         public static func + (lhs: Instant, rhs: CompatDuration) -> Instant {
-            Instant(uptimeNanoseconds: lhs.uptimeNanoseconds &+ rhs.nanoseconds)
+            Instant(nanoseconds: lhs.nanoseconds &+ rhs.nanoseconds)
         }
 
         public static func - (lhs: Instant, rhs: CompatDuration) -> Instant {
-            Instant(uptimeNanoseconds: lhs.uptimeNanoseconds > rhs.nanoseconds ? lhs.uptimeNanoseconds - rhs.nanoseconds : 0)
+            Instant(nanoseconds: lhs.nanoseconds &- rhs.nanoseconds)
         }
 
         public static func - (lhs: Instant, rhs: Instant) -> CompatDuration {
@@ -112,7 +130,7 @@ public struct MonotonicClock: Sendable {
         }
 
         public static func < (lhs: Instant, rhs: Instant) -> Bool {
-            lhs.uptimeNanoseconds < rhs.uptimeNanoseconds
+            lhs.nanoseconds < rhs.nanoseconds
         }
     }
 
@@ -125,6 +143,6 @@ public struct MonotonicClock: Sendable {
 public extension Task where Success == Never, Failure == Never {
     /// macOS 12-compatible replacement for `Task.sleep(for: Duration)`.
     static func mmjSleep(for duration: CompatDuration) async throws {
-        try await Task.sleep(nanoseconds: duration.nanoseconds)
+        try await Task.sleep(nanoseconds: UInt64(max(0, duration.nanoseconds)))
     }
 }
