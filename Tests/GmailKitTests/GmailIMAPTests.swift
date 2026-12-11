@@ -57,6 +57,9 @@ struct GmailIMAPTests {
     @Test func readsInternalDates() {
         #expect(GmailIMAP.internalDate("17-Jul-1996 02:44:25 -0700") == Date(timeIntervalSince1970: 837_596_665))
         #expect(GmailIMAP.internalDate(" 1-Jan-2025 00:00:00 +0000") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(GmailIMAP.internalDate("1-Jan-2025 05:30:00 +0530") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(GmailIMAP.internalDate("29-Feb-2024 12:00:00 +0000") == Date(timeIntervalSince1970: 1_709_208_000))
+        #expect(GmailIMAP.internalDate("29-Feb-2023 12:00:00 +0000") == nil)
         #expect(GmailIMAP.internalDate("not a date") == nil)
     }
 

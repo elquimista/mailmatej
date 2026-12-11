@@ -1389,6 +1389,7 @@ import Testing
             ("SELECT blobId FROM message_part WHERE blobId = ?", ["p1"], "message_part_blob"),
             ("SELECT threadId FROM message WHERE accountId = ? AND messageIdHeader = ? LIMIT 1", ["acc", "m@x"], "message_account_msgid"),
             ("SELECT id FROM message WHERE accountId = ? AND inReplyTo = ?", ["acc", "m@x"], "message_account_inreplyto"),
+            ("SELECT id FROM message WHERE accountId = ? AND inReplyTo IS NULL AND referencesHeader IS NOT NULL AND referencesHeader <> ''", ["acc"], "message_account_ref_only"),
             ("SELECT 1 FROM message WHERE accountId = ? AND downloadState = 0 LIMIT 1", ["acc"], "message_download_pending"),
         ]
         for item in plans {
@@ -1423,6 +1424,128 @@ import Testing
             #expect(batched.addresses.map(\.email) == single.addresses.map(\.email))
             #expect(batched.addresses.map(\.role) == single.addresses.map(\.role))
         }
+    }
+
+    @Test func phase3StoreBatchesThreadsRecountsAndFlagOnlyChanges() async throws {
+        // Add an empty mailbox alongside the fixture's inbox/trash/sent.
+        try store.applyMailboxes(accountId: "acc", upserts: [
+            IncomingMailbox(remoteId: "in", parentRemoteId: nil, name: "Inbox", role: "inbox", sortOrder: 0, totalEmails: 0, unreadEmails: 0),
+            IncomingMailbox(remoteId: "se", parentRemoteId: nil, name: "Sent", role: "sent", sortOrder: 1, totalEmails: 0, unreadEmails: 0),
+            IncomingMailbox(remoteId: "tr", parentRemoteId: nil, name: "Trash", role: "trash", sortOrder: 2, totalEmails: 0, unreadEmails: 0),
+            IncomingMailbox(remoteId: "empty", parentRemoteId: nil, name: "Empty", role: nil, sortOrder: 3, totalEmails: 0, unreadEmails: 0),
+        ], destroyed: [], replaceAll: true)
+
+        func msg(
+            _ remoteId: String, subject: String, box: String, seen: Bool,
+            msgId: String? = nil, inReplyTo: String? = nil, refs: [String] = [], at: Double
+        ) -> IncomingMessage {
+            IncomingMessage(
+                remoteId: remoteId, threadId: "t\(remoteId)", blobId: "b\(remoteId)",
+                mailboxRemoteIds: [box], keywords: seen ? ["$seen"] : [], size: 100,
+                receivedAt: Date(timeIntervalSince1970: at), sentAt: Date(timeIntervalSince1970: at),
+                messageIdHeader: msgId, inReplyTo: inReplyTo,
+                subject: subject, preview: subject, hasAttachment: false,
+                addresses: [.init(role: .from, name: "Alice", email: "alice@x.com"), .init(role: .to, name: nil, email: "me@example.com")],
+                references: refs
+            )
+        }
+
+        // Thread topology:
+        //   r1 (root, msgId="root@x")
+        //   r2 (inReplyTo="root@x", msgId="child@x")
+        //   r3 (references-only, inReplyTo=nil, refs=["root@x", "child@x"], msgId="refonly@x")
+        //   r4 (inReplyTo="missing@x", msgId="sib1@x") & r5 (inReplyTo="missing@x", msgId="sib2@x")
+        //   r6 (unrelated)
+        try store.upsertMessages(accountId: "acc", [
+            msg("r1", subject: "Alpha", box: "in", seen: false, msgId: "root@x", at: 100),
+            msg("r2", subject: "Re: Alpha", box: "in", seen: true, msgId: "child@x", inReplyTo: "root@x", at: 200),
+            msg("r3", subject: "Re: Alpha ref", box: "se", seen: false, msgId: "refonly@x", inReplyTo: nil, refs: ["root@x", "child@x"], at: 300),
+            msg("r4", subject: "Sib 1", box: "in", seen: false, msgId: "sib1@x", inReplyTo: "missing@x", at: 400),
+            msg("r5", subject: "Sib 2", box: "se", seen: true, msgId: "sib2@x", inReplyTo: "missing@x", at: 500),
+            msg("r6", subject: "Other", box: "se", seen: true, msgId: "other@x", at: 600),
+        ])
+
+        let ids = try store.messageIDsByRemoteID(accountId: "acc", remoteIds: ["r1", "r2", "r3", "r4", "r5", "r6"])
+
+        // 1. Batched saveBodiesAsync + markDownloaded + FTS indexing.
+        try await store.saveBodiesAsync([
+            .init(
+                messageId: ids["r1"]!,
+                body: MessageBody(html: "<p>UniqueNeedleOne html</p>", text: "UniqueNeedleOne plain body"),
+                parts: [.init(blobId: "b1", cid: nil, type: "application/pdf", name: "doc.pdf", size: 42)]
+            ),
+            .init(
+                messageId: ids["r2"]!,
+                body: MessageBody(html: nil, text: "Second body text")
+            ),
+        ], markDownloaded: true)
+
+        let body1 = try #require(try store.body(messageId: ids["r1"]!))
+        #expect(body1.text == "UniqueNeedleOne plain body")
+        #expect(body1.html == "<p>UniqueNeedleOne html</p>")
+        let parts1 = try store.parts(messageId: ids["r1"]!)
+        #expect(parts1.count == 1 && parts1[0].name == "doc.pdf")
+        let ftsHits = try store.messageIDs(scope: .allMessages, search: .quickSearch("UniqueNeedleOne"))
+        #expect(ftsHits == [ids["r1"]!])
+        // r1 & r2 were marked downloaded; r3..r6 are still pending until we mark them.
+        #expect(try store.downloadProgress(accountId: "acc") == (2, 6))
+        try store.setDownloadState(1, messageIds: [ids["r3"]!, ids["r4"]!, ids["r5"]!, ids["r6"]!])
+
+        // 2. recountMailboxes single-pass accuracy (including empty mailbox).
+        try store.recountMailboxes(accountId: "acc")
+        let boxes = Dictionary(uniqueKeysWithValues: try store.mailboxes().filter { $0.accountId == "acc" }.map { ($0.remoteId, $0) })
+        #expect(boxes["in"]?.totalEmails == 3 && boxes["in"]?.unreadEmails == 2)
+        #expect(boxes["se"]?.totalEmails == 3 && boxes["se"]?.unreadEmails == 1)
+        #expect(boxes["empty"]?.totalEmails == 0 && boxes["empty"]?.unreadEmails == 0)
+
+        // 3. Indexed BFS threadMembers matches root + inReplyTo + references-only, and missing-parent siblings.
+        let t1 = Set(try store.threadMembers(of: ids["r1"]!))
+        #expect(t1 == Set([ids["r1"]!, ids["r2"]!, ids["r3"]!]))
+        let t3 = Set(try store.threadMembers(of: ids["r3"]!))
+        #expect(t3 == t1)
+        let t4 = Set(try store.threadMembers(of: ids["r4"]!))
+        #expect(t4 == Set([ids["r4"]!, ids["r5"]!]))
+        let t6 = Set(try store.threadMembers(of: ids["r6"]!))
+        #expect(t6 == Set([ids["r6"]!]))
+
+        // 4. SmartCounter flag-only updates skip non-flag SQL re-eval while still updating unread counts.
+        let ftsSmart = try store.createSmartMailbox(name: "Needle", parentId: nil)
+        try store.updateSmartMailbox(id: ftsSmart, definition: SmartDefinition(
+            sources: SmartSources(scopes: [MessageScope.allMessages.key]),
+            condition: .compound(.all, [.rule(.unquoted, .contains, "UniqueNeedleOne")])))
+        let flaggedSmart = try store.createSmartMailbox(name: "Flagged", parentId: nil)
+        try store.updateSmartMailbox(id: flaggedSmart, definition: SmartDefinition(
+            sources: SmartSources(scopes: [MessageScope.allMessages.key]),
+            condition: .compound(.all, [.rule(.status, .is, SmartStatus.flagged.rawValue)])))
+
+        let counter = try SmartCounter(store: store)
+        try counter.refresh()
+        #expect(counter.unreadCount(smart: ftsSmart) == 1)
+        #expect(counter.unreadCount(smart: flaggedSmart) == 0)
+        #expect(try counter.mismatches() == [])
+
+        // Idle takeChangedMessages short-circuits cleanly.
+        let idle = try store.takeChangedMessages()
+        #expect(idle.full.isEmpty && idle.flagOnly.isEmpty && !idle.mailboxesChanged)
+
+        // Mark r1 as seen + flagged + custom keyword via setKeywordsAndMailboxes(..., among: nil).
+        try store.setKeywordsAndMailboxes(
+            accountId: "acc",
+            ["r1": (keywords: ["$seen", "$flagged", "$custom"], mailboxes: ["in"])],
+            among: nil
+        )
+        try counter.refresh()
+        #expect(counter.unreadCount(smart: ftsSmart) == 0)
+        #expect(counter.unreadCount(smart: flaggedSmart) == 0)
+        #expect(try counter.mismatches() == [])
+
+        // Verify addresses were NOT wiped and custom keyword was written.
+        let detail1 = try #require(try store.detail(id: ids["r1"]!))
+        #expect(detail1.addresses.map(\.email) == ["alice@x.com", "me@example.com"])
+        let kws = try await store.dbPool.read { db in
+            try String.fetchAll(db, sql: "SELECT keyword FROM message_keyword WHERE messageId = ?", arguments: [ids["r1"]!])
+        }
+        #expect(Set(kws) == Set(["$seen", "$flagged", "$custom"]))
     }
 }
 

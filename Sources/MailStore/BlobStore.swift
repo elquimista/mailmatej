@@ -1,10 +1,30 @@
 import Foundation
+import Synchronization
 import zlib
 
 /// Raw RFC 5322 messages on disk, gzip-compressed: `Messages/<accountId>/<xx>/<blobId>.eml.gz` (Archive
 /// Utility, or any gzip tool, opens them). Some stored before are plain `.eml` files.
 public struct BlobStore: Sendable {
+    private final class DirCache: Sendable {
+        let paths = Mutex<Set<String>>([])
+    }
+
     public let root: URL
+    private let dirCache = DirCache()
+
+    public init(root: URL) {
+        self.root = root
+    }
+
+    private func ensureDir(_ dir: URL) throws {
+        let path = dir.path
+        if dirCache.paths.withLock({ $0.contains(path) }) { return }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        dirCache.paths.withLock { dirs in
+            if dirs.count > 8192 { dirs.removeAll(keepingCapacity: true) }
+            dirs.insert(path)
+        }
+    }
 
     /// A message's file, compressed.
     public func url(accountId: String, blobId: String) -> URL {
@@ -34,7 +54,7 @@ public struct BlobStore: Sendable {
 
     public func writePart(_ data: Data, accountId: String, blobId: String) throws {
         let target = partURL(accountId: accountId, blobId: blobId)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ensureDir(target.deletingLastPathComponent())
         try data.write(to: target, options: .atomic)
     }
 
@@ -45,9 +65,12 @@ public struct BlobStore: Sendable {
 
     public func write(_ data: Data, accountId: String, blobId: String) throws {
         let target = url(accountId: accountId, blobId: blobId)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ensureDir(target.deletingLastPathComponent())
         try Gzip.compress(data).write(to: target, options: .atomic)
-        try? FileManager.default.removeItem(at: plainURL(accountId: accountId, blobId: blobId))  // one from before
+        let plain = plainURL(accountId: accountId, blobId: blobId)
+        if FileManager.default.fileExists(atPath: plain.path) {
+            try? FileManager.default.removeItem(at: plain)  // one from before
+        }
     }
 
     public func read(accountId: String, blobId: String) -> Data? {
@@ -64,7 +87,12 @@ public struct BlobStore: Sendable {
     }
 
     public func removeAll(accountId: String) {
-        try? FileManager.default.removeItem(at: root.appendingPathComponent(accountId, isDirectory: true))
+        let accountDir = root.appendingPathComponent(accountId, isDirectory: true)
+        let prefix = accountDir.path
+        try? FileManager.default.removeItem(at: accountDir)
+        dirCache.paths.withLock { dirs in
+            dirs = dirs.filter { !$0.hasPrefix(prefix) }
+        }
     }
 }
 
@@ -98,10 +126,15 @@ enum Gzip {
         guard inflateInit2_(&stream, MAX_WBITS + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
         defer { inflateEnd(&stream) }
         var output = Data()
+        var expected = 0
         if data.count >= 4 {  // the size it says it unpacks to (mod 4 GB): room for it at once
-            output.reserveCapacity(data.suffix(4).reversed().reduce(0) { $0 << 8 | Int($1) })
+            expected = data.suffix(4).reversed().reduce(0) { $0 << 8 | Int($1) }
+            if expected > 0 && expected <= 64 * 1024 * 1024 {
+                output.reserveCapacity(expected)
+            }
         }
-        var chunk = [UInt8](repeating: 0, count: 256 * 1024)
+        let chunkSize = min(max(expected > 0 ? expected : data.count * 4, 8 * 1024), 64 * 1024)
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
         let ended: Bool = data.withUnsafeBytes { input in
             stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: Bytef.self).baseAddress)
             stream.avail_in = uInt(input.count)

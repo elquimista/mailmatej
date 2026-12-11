@@ -66,7 +66,8 @@ public actor JMAPAccountSync {
         return result
     }
 
-    /// Fetches and stores the body of one message (and its raw .eml). Called when a message is opened.
+    /// Fetches and stores the body of one message (returning as soon as the body is stored; its raw .eml
+    /// finishes downloading in the background so opening large messages doesn't block on attachments).
     public func fetchBody(messageId: Int64) async throws -> MessageBody {
         guard let detail = try store.detail(id: messageId) else { throw JMAPError.invalidResponse("unknown message") }
         let session = try await client.currentSession()
@@ -80,16 +81,25 @@ public actor JMAPAccountSync {
             "fetchTextBodyValues": true,
             "fetchHTMLBodyValues": true,
         ])
-        async let raw = try? client.download(
-            accountId: accountId, blobId: detail.blobId, type: "message/rfc822", name: "message.eml")
+        let (client, store, localAccount, blobId) = (self.client, self.store, self.account.id, detail.blobId)
+        if !store.blobs.contains(accountId: localAccount, blobId: blobId) {
+            Task.detached(priority: .utility) {
+                if let data = try? await client.download(
+                    accountId: accountId, blobId: blobId, type: "message/rfc822", name: "message.eml"),
+                    (try? store.blobs.write(data, accountId: localAccount, blobId: blobId)) != nil
+                {
+                    try? store.setDownloadState(1, messageIds: [messageId])
+                }
+            }
+        }
         let response = try await client.send(request)
         guard let email = try response.decode(GetResponse<EmailBody>.self, get).list.first else {
             throw JMAPError.invalidResponse("message no longer exists on the server")
         }
         let body = Self.render(email)
-        try store.saveBody(messageId: messageId, body, parts: Self.parts(email))
-        if let data = await raw, (try? store.blobs.write(data, accountId: account.id, blobId: detail.blobId)) != nil {
-            try store.setDownloadState(1, messageIds: [messageId])
+        try await store.saveBodiesAsync([MailStore.PendingBody(messageId: messageId, body: body, parts: Self.parts(email))])
+        if store.blobs.contains(accountId: localAccount, blobId: blobId) {
+            try? store.setDownloadState(1, messageIds: [messageId])
         }
         return body
     }
@@ -176,9 +186,11 @@ public actor JMAPAccountSync {
             ])
             let result = try await client.send(request).decode(GetResponse<EmailBody>.self, get)
             let ids = Dictionary(items.map { ($0.remoteId, $0.id) }, uniquingKeysWith: { a, _ in a })
-            for email in result.list {
-                if let id = ids[email.id] { try store.saveBody(messageId: id, render(email), parts: parts(email)) }
+            let batch: [MailStore.PendingBody] = result.list.compactMap { email in
+                guard let id = ids[email.id] else { return nil }
+                return MailStore.PendingBody(messageId: id, body: render(email), parts: parts(email))
             }
+            if !batch.isEmpty { try await store.saveBodiesAsync(batch) }
             for missing in result.notFound ?? [] { if let id = ids[missing] { gone.insert(id) } }
         case .blobs(let group):
             var request = JMAPRequest(using: [Capability.core, Capability.mail, Capability.blob])
@@ -458,19 +470,20 @@ public actor JMAPAccountSync {
             ])
 
             let response: JMAPResponse
-            let ids: [String]
+            let queryResult: QueryResponse
             do {
                 response = try await client.send(request)
-                ids = try response.decode(QueryResponse.self, query).ids
+                queryResult = try response.decode(QueryResponse.self, query)
             } catch let error as JMAPMethodError where error.type == "anchorNotFound" {
                 // The anchor email was deleted mid-sync; continue by position instead.
                 anchor = nil
                 position = seen.count
                 continue
             }
+            let ids = queryResult.ids
             let page = try response.decode(GetResponse<Email>.self, get)
             if firstState == nil { firstState = page.state }
-            if total == nil { total = (try? response.decode(QueryResponse.self, query))?.total }
+            if total == nil { total = queryResult.total }
 
             try store.upsertMessages(accountId: account.id, page.list.map(Self.incoming))
             for email in page.list where seen.insert(email.id).inserted { result.created += 1 }
@@ -487,6 +500,11 @@ public actor JMAPAccountSync {
     private func syncEmailChanges(_ accountId: String, since: String, pageSize: Int, into result: inout Result)
         async throws
     {
+        struct EmailUpdate: Decodable {
+            let id: String
+            let mailboxIds: [String: Bool]
+            let keywords: [String: Bool]
+        }
         var state = since
         while true {
             var request = JMAPRequest()
@@ -497,16 +515,40 @@ public actor JMAPAccountSync {
                 "accountId": .string(accountId), "#ids": JMAPRequest.ref(changes, "/created"),
                 "properties": .strings(Email.properties),
             ])
+            // In RFC 8621, only `mailboxIds` and `keywords` can change on an existing Email.
             let updated = request.call("Email/get", [
                 "accountId": .string(accountId), "#ids": JMAPRequest.ref(changes, "/updated"),
-                "properties": .strings(Email.properties),
+                "properties": .strings(["id", "mailboxIds", "keywords"]),
             ])
             let response = try await client.send(request)
             let delta = try response.decode(ChangesResponse.self, changes)
             let createdEmails = try response.decode(GetResponse<Email>.self, created).list
-            let updatedEmails = try response.decode(GetResponse<Email>.self, updated).list
+            let updatedEmails = try response.decode(GetResponse<EmailUpdate>.self, updated).list
 
-            try store.upsertMessages(accountId: account.id, (createdEmails + updatedEmails).map(Self.incoming))
+            if !createdEmails.isEmpty {
+                try store.upsertMessages(accountId: account.id, createdEmails.map(Self.incoming))
+            }
+            if !updatedEmails.isEmpty {
+                let updatedIDs = Set(updatedEmails.map(\.id))
+                let existing = try store.existingRemoteIDs(accountId: account.id, among: updatedIDs)
+                var patches: [String: (keywords: Set<String>, mailboxes: Set<String>)] = Dictionary(minimumCapacity: existing.count)
+                var missing: [String] = []
+                for email in updatedEmails {
+                    if existing.contains(email.id) {
+                        let kws = Set(email.keywords.compactMap { $0.value ? $0.key : nil })
+                        let boxes = Set(email.mailboxIds.compactMap { $0.value ? $0.key : nil })
+                        patches[email.id] = (keywords: kws, mailboxes: boxes)
+                    } else {
+                        missing.append(email.id)
+                    }
+                }
+                if !patches.isEmpty {
+                    try store.setKeywordsAndMailboxes(accountId: account.id, patches, among: nil)
+                }
+                if !missing.isEmpty {
+                    try await refetch(missing, accountId)
+                }
+            }
             try store.deleteMessages(accountId: account.id, remoteIds: delta.destroyed)
             try store.setSyncState(delta.newState, accountId: account.id, type: "Email")
 
@@ -587,10 +629,29 @@ public actor JMAPAccountSync {
 
     /// A Date header's time zone in minutes east of UTC: "+0200" is 120, "-0530" is -330; nil without one.
     static func zone(ofDateHeader header: String?) -> Int? {
-        guard let header, let match = header.range(of: #"[+-]\d{4}\b"#, options: .regularExpression) else { return nil }
-        let text = header[match]
-        guard let hours = Int(text.dropFirst().prefix(2)), let minutes = Int(text.suffix(2)) else { return nil }
-        return (text.hasPrefix("-") ? -1 : 1) * (hours * 60 + minutes)
+        guard var header, header.utf8.count >= 5 else { return nil }
+        return header.withUTF8 { bytes -> Int? in
+            let n = bytes.count
+            guard n >= 5 else { return nil }
+            func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+            func isWord(_ b: UInt8) -> Bool {
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+            }
+            var i = 0
+            while i <= n - 5 {
+                let sign = bytes[i]
+                if (sign == 0x2B || sign == 0x2D)
+                    && isDigit(bytes[i + 1]) && isDigit(bytes[i + 2]) && isDigit(bytes[i + 3]) && isDigit(bytes[i + 4])
+                    && (i + 5 == n || !isWord(bytes[i + 5]))
+                {
+                    let hours = Int(bytes[i + 1] - 0x30) * 10 + Int(bytes[i + 2] - 0x30)
+                    let minutes = Int(bytes[i + 3] - 0x30) * 10 + Int(bytes[i + 4] - 0x30)
+                    return (sign == 0x2D ? -1 : 1) * (hours * 60 + minutes)
+                }
+                i += 1
+            }
+            return nil
+        }
     }
 
     // MARK: Changes

@@ -17,10 +17,17 @@ public final class SmartCounter: @unchecked Sendable {
     /// What each smart mailbox's messages are tested with: its conditions, as SQL for all mail and for a
     /// few messages; for one that includes its submailboxes' messages, its own (`smartOwnFilter`) when
     /// theirs can be added here (`includes`).
-    private struct Test {
+    private struct Test: @unchecked Sendable {
         var all: (sql: String, args: StatementArguments)
         var few: (sql: String, args: [(any DatabaseValueConvertible)?])
         var includes: [Int64]
+        /// Whether this filter tests flags/keywords (`isSeen`, `isFlagged`, `isAnswered`, `message_keyword`).
+        /// Filters where this is false skip SQL re-evaluation on flag/keyword-only writes.
+        var dependsOnFlags: Bool
+
+        static func checksFlags(_ sql: String) -> Bool {
+            sql.contains("isSeen") || sql.contains("isFlagged") || sql.contains("isAnswered") || sql.contains("message_keyword")
+        }
     }
 
     private var tests: [Int64: Test] = [:]
@@ -133,10 +140,11 @@ public final class SmartCounter: @unchecked Sendable {
     private func update(recounting: Bool) throws -> Bool {
         let generation = store.smartCatalog.generation
         let changed = try store.takeChangedMessages()  // before reading: what follows is in the next
-        if let counted, counted.generation == generation, !changed.mailboxesChanged, changed.ids.count <= Self.retestLimit,
+        let totalChanged = changed.full.count + changed.flagOnly.count
+        if let counted, counted.generation == generation, !changed.mailboxesChanged, totalChanged <= Self.retestLimit,
             !recounting || counted.at.duration(to: .now) < recountInterval
         {
-            try retest(Set(changed.ids))
+            try retest(full: Set(changed.full), flagOnly: Set(changed.flagOnly))
         } else if recounting {
             try recount(generation: generation)
         } else {
@@ -231,32 +239,63 @@ public final class SmartCounter: @unchecked Sendable {
             let whole = MailStore.$sqlNotes.withValue(notes) { store.smartFilter(id: id) }
             if notes.dependsOnNow || notes.dependsOnOtherMessages {
                 volatile.insert(id)
-                tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: whole, includes: [])
+                tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: whole, includes: [], dependsOnFlags: true)
             } else if let includes = store.includedSubmailboxes(of: id) {
                 let own = store.smartOwnFilter(id: id)
                 let few = MailStore.$testingFewMessages.withValue(true) { store.smartOwnFilter(id: id) }
-                tests[id] = Test(all: (own.0, StatementArguments(own.1)), few: few, includes: includes)
+                tests[id] = Test(all: (own.0, StatementArguments(own.1)), few: few, includes: includes, dependsOnFlags: Test.checksFlags(few.0))
             } else {
                 let few = MailStore.$testingFewMessages.withValue(true) { store.smartFilter(id: id) }
-                tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: few, includes: [])
+                tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: few, includes: [], dependsOnFlags: Test.checksFlags(few.0))
             }
         }
         for (scope, id) in Self.scopes {
             let whole = store.filterParts(scope: scope, search: nil)
             guard whole.0 != "1" else { continue }  // every shown message
             let few = MailStore.$testingFewMessages.withValue(true) { store.filterParts(scope: scope, search: nil) }
-            tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: few, includes: [])
+            tests[id] = Test(all: (whole.0, StatementArguments(whole.1)), few: few, includes: [], dependsOnFlags: Test.checksFlags(few.0))
         }
         var picked: [Int64: Set<Int64>] = [:]
         var accounts: [(Int64, String)] = []
-        let unread: Set<Int64> = try store.dbPool.read { db in
-            for (id, test) in tests {
-                picked[id] = try Int64.fetchSet(
-                    db, sql: "SELECT m.id FROM message m WHERE (\(test.all.sql)) AND \(MailStore.shown)", arguments: test.all.args)
+        let unread: Set<Int64>
+        if tests.count >= 4 {
+            // Parallelize independent smart-mailbox queries across GRDB's concurrent reader pool
+            // so recounting doesn't pin one snapshot for seconds or stay single-core.
+            let entries = Array(tests)
+            let results = Mutex<[(Int64, Set<Int64>)]>([])
+            let firstError = Mutex<Error?>(nil)
+            let store = self.store
+            DispatchQueue.concurrentPerform(iterations: entries.count) { i in
+                if firstError.withLock({ $0 != nil }) { return }
+                let (id, test) = entries[i]
+                do {
+                    let set = try store.dbPool.read { db in
+                        try Int64.fetchSet(
+                            db, sql: "SELECT m.id FROM message m WHERE (\(test.all.sql)) AND \(MailStore.shown)",
+                            arguments: test.all.args)
+                    }
+                    results.withLock { $0.append((id, set)) }
+                } catch {
+                    firstError.withLock { if $0 == nil { $0 = error } }
+                }
             }
-            let rows = try Row.fetchCursor(db, sql: "SELECT m.id, m.accountId FROM message m WHERE \(MailStore.shown)")
-            while let row = try rows.next() { accounts.append((row[0], row[1])) }
-            return try Int64.fetchSet(db, sql: "SELECT m.id FROM message m WHERE NOT m.isSeen AND \(MailStore.shown)")
+            if let error = firstError.withLock({ $0 }) { throw error }
+            for (id, set) in results.withLock({ $0 }) { picked[id] = set }
+            unread = try store.dbPool.read { db in
+                let rows = try Row.fetchCursor(db, sql: "SELECT m.id, m.accountId FROM message m WHERE \(MailStore.shown)")
+                while let row = try rows.next() { accounts.append((row[0], row[1])) }
+                return try Int64.fetchSet(db, sql: "SELECT m.id FROM message m WHERE NOT m.isSeen AND \(MailStore.shown)")
+            }
+        } else {
+            unread = try store.dbPool.read { db in
+                for (id, test) in tests {
+                    picked[id] = try Int64.fetchSet(
+                        db, sql: "SELECT m.id FROM message m WHERE (\(test.all.sql)) AND \(MailStore.shown)", arguments: test.all.args)
+                }
+                let rows = try Row.fetchCursor(db, sql: "SELECT m.id, m.accountId FROM message m WHERE \(MailStore.shown)")
+                while let row = try rows.next() { accounts.append((row[0], row[1])) }
+                return try Int64.fetchSet(db, sql: "SELECT m.id FROM message m WHERE NOT m.isSeen AND \(MailStore.shown)")
+            }
         }
         self.tests = tests
         self.picked = picked
@@ -273,41 +312,55 @@ public final class SmartCounter: @unchecked Sendable {
     }
 
     /// Tests the messages changed since the last refresh against each smart mailbox (and lists anew
-    /// those that change without them).
-    private func retest(_ changed: Set<Int64>) throws {
-        let tested = tests.keys.filter { !volatile.contains($0) }
+    /// those that change without them). Flag/keyword-only changes skip SQL evaluation for smart
+    /// mailboxes whose conditions don't reference flags or keywords (including FTS queries).
+    private func retest(full: Set<Int64>, flagOnly: Set<Int64>) throws {
+        let allChanged = full.union(flagOnly)
+        let flagTests = tests.keys.filter { !volatile.contains($0) && tests[$0]?.dependsOnFlags == true }
+        let nonFlagTests = tests.keys.filter { !volatile.contains($0) && tests[$0]?.dependsOnFlags == false }
         var listed: [(id: Int64, sql: String, args: StatementArguments)] = []
         for id in volatile {
             let (sql, args) = store.smartFilter(id: id)  // as of now
             listed.append((id, sql, StatementArguments(args)))
         }
-        guard !changed.isEmpty || !listed.isEmpty else { return compose(touched: []) }
-        let list = "[" + changed.map(String.init).joined(separator: ",") + "]"
+        guard !allChanged.isEmpty || !listed.isEmpty else { return compose(touched: []) }
         var found: [Int64: (account: String, seen: Bool)] = [:]
         var matching: [Int64: Set<Int64>] = [:]
         var fresh: [Int64: Set<Int64>] = [:]
-        try store.dbPool.read { db in
-            if !changed.isEmpty {
-                // Without any smart mailbox to test, still the messages' marks and accounts.
-                let chunks = tested.isEmpty ? [ArraySlice<Int>()] : Array(tested.indices).chunked(40)
-                for chunk in chunks {
-                    let few = chunk.map { tests[tested[$0]]!.few }
-                    let columns = few.map { ", coalesce(\($0.sql), 0)" }.joined()
-                    let rows = try Row.fetchCursor(
-                        db,
-                        sql: """
-                            SELECT m.id, m.accountId, m.isSeen\(columns) FROM message m
-                            WHERE m.id IN (SELECT value FROM json_each(?)) AND \(MailStore.shown)
-                            """,
-                        arguments: StatementArguments(few.flatMap(\.args) + [list]))
-                    while let row = try rows.next() {
-                        let id: Int64 = row[0]
-                        found[id] = (row[1], row[2])
-                        for (column, index) in chunk.enumerated() where row[3 + column] as Bool {
-                            matching[tested[index], default: []].insert(id)
-                        }
+
+        func runTests(_ testIDs: [Int64], on ids: Set<Int64>, in db: Database, recordMeta: Bool) throws {
+            guard !ids.isEmpty else { return }
+            let list = "[" + ids.map(String.init).joined(separator: ",") + "]"
+            let chunks = testIDs.isEmpty ? (recordMeta ? [ArraySlice<Int>()] : []) : Array(testIDs.indices).chunked(40)
+            for chunk in chunks {
+                let few = chunk.map { tests[testIDs[$0]]!.few }
+                let columns = few.map { ", coalesce(\($0.sql), 0)" }.joined()
+                let rows = try Row.fetchCursor(
+                    db,
+                    sql: """
+                        SELECT m.id, m.accountId, m.isSeen\(columns) FROM message m
+                        WHERE m.id IN (SELECT value FROM json_each(?)) AND \(MailStore.shown)
+                        """,
+                    arguments: StatementArguments(few.flatMap(\.args) + [list]))
+                while let row = try rows.next() {
+                    let id: Int64 = row[0]
+                    if recordMeta { found[id] = (row[1], row[2]) }
+                    for (column, index) in chunk.enumerated() where row[3 + column] as Bool {
+                        matching[testIDs[index], default: []].insert(id)
                     }
                 }
+            }
+        }
+
+        try store.dbPool.read { db in
+            if !full.isEmpty && !flagOnly.isEmpty {
+                // Full changes need all tests; flag-only changes only need flag-dependent tests + metadata.
+                try runTests(flagTests, on: allChanged, in: db, recordMeta: true)
+                try runTests(nonFlagTests, on: full, in: db, recordMeta: false)
+            } else if !full.isEmpty {
+                try runTests(flagTests + nonFlagTests, on: full, in: db, recordMeta: true)
+            } else if !flagOnly.isEmpty {
+                try runTests(flagTests, on: flagOnly, in: db, recordMeta: true)
             }
             for filter in listed {
                 fresh[filter.id] = try Int64.fetchSet(
@@ -315,16 +368,27 @@ public final class SmartCounter: @unchecked Sendable {
             }
         }
         var touched = volatile
-        for id in tested where picked[id] != nil {
+        for id in flagTests where picked[id] != nil {
             let matches = matching[id] ?? []
-            guard !matches.isEmpty || !changed.isDisjoint(with: picked[id]!) else { continue }
-            picked[id]!.subtract(changed)  // in place: a copy of a big list costs milliseconds
+            guard !matches.isEmpty || !allChanged.isDisjoint(with: picked[id]!) else { continue }
+            picked[id]!.subtract(allChanged)
             picked[id]!.formUnion(matches)
             touched.insert(id)
         }
+        for id in nonFlagTests where picked[id] != nil {
+            let membershipChanged = !full.isEmpty && (!(matching[id] ?? []).isEmpty || !full.isDisjoint(with: picked[id]!))
+            if membershipChanged {
+                picked[id]!.subtract(full)
+                picked[id]!.formUnion(matching[id] ?? [])
+                touched.insert(id)
+            } else if !flagOnly.isEmpty && !flagOnly.isDisjoint(with: picked[id]!) {
+                // Membership didn't change, but unread counts/values for this mailbox may have.
+                touched.insert(id)
+            }
+        }
         for (id, set) in fresh { picked[id] = set }
-        unread.subtract(changed)
-        for id in changed {
+        unread.subtract(allChanged)
+        for id in allChanged {
             if let (account, seen) = found[id] {
                 accountOf[id] = intern(account)
                 if !seen { unread.insert(id) }

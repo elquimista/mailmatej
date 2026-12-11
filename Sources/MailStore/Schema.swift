@@ -406,6 +406,15 @@ enum Schema {
                 """)
         }
 
+        m.registerMigration("v26-thread-ref-index") { db in
+            // Partial index for the rare messages with References but no In-Reply-To, so threadMembers BFS never scans the account.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS message_account_ref_only
+                ON message(accountId, inReplyTo, referencesHeader)
+                WHERE inReplyTo IS NULL AND referencesHeader IS NOT NULL AND referencesHeader <> '';
+                """)
+        }
+
         return m
     }
 }

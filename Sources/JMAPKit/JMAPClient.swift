@@ -17,12 +17,28 @@ public actor JMAPClient {
     public let sessionURL: URL
     private let credentials: Credentials
     private let urlSession: URLSession
+    private let eventSourceSession: URLSession?
     private var session: Session?
+    private var sessionFetchTask: Task<Session, Error>?
 
-    public init(sessionURL: URL, credentials: Credentials, urlSession: URLSession = .shared) {
+    /// Dedicated URLSession for long-lived EventSource streams so SSE connections never consume or
+    /// starve the 8-connection-per-host pool used for JMAP API calls.
+    private static let defaultEventSourceSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 64
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    public init(
+        sessionURL: URL, credentials: Credentials, urlSession: URLSession = .shared,
+        eventSourceSession: URLSession? = nil
+    ) {
         self.sessionURL = sessionURL
         self.credentials = credentials
         self.urlSession = urlSession
+        self.eventSourceSession = eventSourceSession
     }
 
     /// Turns what a user types ("mail.example.com", "https://host", or a full session URL)
@@ -50,7 +66,11 @@ public actor JMAPClient {
 
     public func currentSession() async throws -> Session {
         if let session { return session }
-        return try await fetchSession()
+        if let existing = sessionFetchTask { return try await existing.value }
+        let task = Task { try await self.fetchSession() }
+        sessionFetchTask = task
+        defer { sessionFetchTask = nil }
+        return try await task.value
     }
 
     // MARK: API
@@ -117,7 +137,8 @@ public actor JMAPClient {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.timeoutInterval = silenceTimeout
-        let (bytes, response) = try await urlSession.bytes(for: request, delegate: RedirectAuthDelegate.shared)
+        let sseSession = eventSourceSession ?? Self.defaultEventSourceSession
+        let (bytes, response) = try await sseSession.bytes(for: request, delegate: RedirectAuthDelegate.shared)
         try check(response, body: Data())
 
         return AsyncThrowingStream { continuation in

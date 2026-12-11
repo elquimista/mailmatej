@@ -114,9 +114,10 @@ public actor GmailAccountSync {
             do {
                 try await syncHistory(since: since, into: &result, arrived: arrived)
             } catch GmailClient.GmailError.historyExpired {
-                // Too long since the last check: list everything again, refreshing the messages known.
+                // Too long since the last check: yield the shared incremental limiter slot and
+                // let SyncCoordinator re-run the full refetch on `gmailFullSyncLimiter`.
                 try startRefetch()
-                try await fullSync(refetchKnown: true, into: &result, progress: progress)
+                result.unfinished = true
             }
         } else {
             try await fullSync(refetchKnown: false, into: &result, progress: progress)
@@ -295,7 +296,7 @@ public actor GmailAccountSync {
                 let (refreshed, _) = try await refresh(chunk.filter { refetchKnown && store.blobs.contains(accountId: account.id, blobId: $0) })
                 let rest = chunk.filter { !refreshed.contains($0) }
                 let (whole, _) = try await fetch(rest, format: .raw)
-                result.created += refreshed.count + (try storeWhole(whole))
+                result.created += refreshed.count + (try await storeWhole(whole))
                 read += chunk.count
                 if refetchKnown { try store.setSyncState(String(read), accountId: account.id, type: Self.refetchDoneState) }
                 await progress(read, max(total, read))
@@ -350,7 +351,7 @@ public actor GmailAccountSync {
                 var created = 0
                 let batches = Self.batches(whole, size: \.size, maxCount: 50, maxBytes: 4_000_000)
                 let finished = try await fetchWhole(batches.map { $0.map(\.uid) }, in: folder, over: pool, until: deadline) { batch, fetched in
-                    created += try self.storeWhole(fetched.compactMap { message in
+                    created += try await self.storeWhole(fetched.compactMap { message in
                         message.raw.map { (self.gmailMessage(message, folder: folder, folders: folders), $0) }
                     })
                     done += batch.count
@@ -533,7 +534,7 @@ public actor GmailAccountSync {
             var pool: [GmailIMAP] = []
             do {
                 pool = try await connectIMAP(Self.imapConnections)
-                let (folders, entries) = try await locate(ids, on: pool[0])
+                let (folders, entries) = try await locate(ids, on: pool)
                 for folder in [folders.all, folders.spam, folders.trash].compactMap({ $0 }) {
                     let here = entries.filter { $0.folder == folder }.sorted { $0.uid > $1.uid }  // newest first
                     let batches = Self.batches(here, size: \.size, maxCount: 10, maxBytes: 1_000_000)
@@ -574,7 +575,7 @@ public actor GmailAccountSync {
         _ messages: [(message: GmailClient.Message, raw: Data)], rulesFor added: Set<String>,
         arrived: (@Sendable ([String]) async -> Void)?
     ) async throws {
-        arrival.stored += try storeWhole(messages)
+        arrival.stored += try await storeWhole(messages)
         arrival.kept.formUnion(messages.map(\.message.id))
         try recountIfDue()  // the mailboxes' counts along with them
         let new = messages.map(\.message.id).filter(added.contains)
@@ -595,7 +596,8 @@ public actor GmailAccountSync {
     /// (their folders, UIDs and sizes); those Gmail doesn't have are left out. Only they are looked up:
     /// listing an old account's every message (hundreds of thousands) for a few took seconds, and
     /// keeping that list took memory for as long as the app ran.
-    private func locate(_ ids: [String], on imap: GmailIMAP) async throws -> (GmailIMAP.Folders, [IndexEntry]) {
+    private func locate(_ ids: [String], on pool: [GmailIMAP]) async throws -> (GmailIMAP.Folders, [IndexEntry]) {
+        guard let first = pool.first else { return (.init(all: nil, spam: nil, trash: nil), []) }
         #if DEBUG
             let started = Date()
             defer {
@@ -604,12 +606,34 @@ public actor GmailAccountSync {
                 }
             }
         #endif
-        let folders = try await imap.folders()
+        let folders = try await first.folders()
         var left = Set(ids)
         var found: [IndexEntry] = []
         for folder in [folders.all, folders.spam, folders.trash].compactMap({ $0 }) where !left.isEmpty {
-            try await imap.examine(folder)
-            let here = try await imap.index(uids: try await search(Array(left), on: imap)).filter { left.contains($0.gmailId) }
+            let criteria = Self.idSearches(Array(left))
+            let uids: [UInt32]
+            if pool.count > 1 && criteria.count > 1 {
+                let workers = Array(pool.prefix(min(pool.count, criteria.count)))
+                uids = try await withThrowingTaskGroup(of: [UInt32].self) { group in
+                    for (slot, imap) in workers.enumerated() {
+                        let slice = criteria.enumerated().compactMap { $0.offset % workers.count == slot ? $0.element : nil }
+                        group.addTask {
+                            try await imap.examine(folder)
+                            var foundUIDs: [UInt32] = []
+                            for c in slice { foundUIDs += try await imap.search(c) }
+                            return foundUIDs
+                        }
+                    }
+                    var all: [UInt32] = []
+                    for try await part in group { all += part }
+                    return all
+                }
+            } else {
+                try await first.examine(folder)
+                uids = try await search(Array(left), on: first)
+            }
+            guard !uids.isEmpty else { continue }
+            let here = try await first.index(uids: uids).filter { left.contains($0.gmailId) }
             found += here.map { (folder, $0.uid, $0.gmailId, $0.size) }
             left.subtract(here.map(\.gmailId))
         }
@@ -710,38 +734,49 @@ public actor GmailAccountSync {
 
     /// Stores whole messages (format raw): each from its own headers and Gmail's labels, with its raw
     /// copy, body and parts, so it's downloaded as it's listed. Returns how many were stored.
-    private func storeWhole(_ messages: [GmailClient.Message]) throws -> Int {
-        try storeWhole(messages.compactMap { message in message.raw.flatMap(Data.init(base64URL:)).map { (message, $0) } })
+    private func storeWhole(_ messages: [GmailClient.Message]) async throws -> Int {
+        try await storeWhole(messages.compactMap { message in message.raw.flatMap(Data.init(base64URL:)).map { (message, $0) } })
     }
 
     /// Stores messages with their raw copies (from the API or IMAP): each from its own headers and its
     /// labels, with its body and parts, so it's downloaded as it's listed. A message without Gmail's
     /// snippet (IMAP has none) gets one from its text. Returns how many were stored.
-    private func storeWhole(_ messages: [(message: GmailClient.Message, raw: Data)]) throws -> Int {
-        var incoming: [IncomingMessage] = []
-        var copies: [(id: String, data: Data, body: MessageBody, parts: [MessagePart])] = []
-        for (original, data) in messages {
-            let mime = MIMEPart.parse(data)
-            let structure = BodyStructure(mime)
-            let (body, parts) = structure.render(blobId: original.id)
-            var message = original
-            if message.snippet == nil { message.snippet = Self.preview(body.text ?? "") }
-            guard
-                let stored = Self.incoming(
-                    message, headers: mime.headers, hasAttachment: structure.hasAttachment, mailboxLabels: mailboxLabels,
-                    archiveLabel: archiveLabel)
-            else { continue }
-            incoming.append(stored)
-            copies.append((message.id, data, body, parts))
-        }
+    private func storeWhole(_ messages: [(message: GmailClient.Message, raw: Data)]) async throws -> Int {
+        guard !messages.isEmpty else { return 0 }
+        let mailboxLabels = self.mailboxLabels
+        let archiveLabel = self.archiveLabel
+        let store = self.store
+        let accountId = self.account.id
+        // Parse MIME and compress raw .eml.gz off the actor so IMAP connections stay pipelined.
+        let (incoming, copies) = try await Task.detached(priority: .utility) {
+            var incoming: [IncomingMessage] = []
+            var copies: [(id: String, body: MessageBody, parts: [MessagePart])] = []
+            incoming.reserveCapacity(messages.count)
+            copies.reserveCapacity(messages.count)
+            for (original, data) in messages {
+                let mime = MIMEPart.parse(data)
+                let structure = BodyStructure(mime)
+                let (body, parts) = structure.render(blobId: original.id)
+                var message = original
+                if message.snippet == nil { message.snippet = Self.preview(body.text ?? "") }
+                guard
+                    let stored = Self.incoming(
+                        message, headers: mime.headers, hasAttachment: structure.hasAttachment, mailboxLabels: mailboxLabels,
+                        archiveLabel: archiveLabel)
+                else { continue }
+                try store.blobs.write(data, accountId: accountId, blobId: message.id)
+                incoming.append(stored)
+                copies.append((message.id, body, parts))
+            }
+            return (incoming, copies)
+        }.value
         try upsert(incoming)
-        let ids = try store.messageIDsByRemoteID(accountId: account.id, remoteIds: copies.map(\.id))
-        for copy in copies {
-            guard let id = ids[copy.id] else { continue }
-            try store.blobs.write(copy.data, accountId: account.id, blobId: copy.id)  // a Gmail message's blob id is its id
-            try store.saveBody(messageId: id, copy.body, parts: copy.parts)
+        let ids = try store.messageIDsByRemoteID(accountId: accountId, remoteIds: copies.map(\.id))
+        let pendingBodies: [MailStore.PendingBody] = copies.compactMap { copy in
+            guard let id = ids[copy.id] else { return nil }
+            return MailStore.PendingBody(messageId: id, body: copy.body, parts: copy.parts)
         }
-        try store.setDownloadState(1, messageIds: Array(ids.values))
+        try await store.saveBodiesAsync(pendingBodies, markDownloaded: true)
         return incoming.count
     }
 
@@ -1086,23 +1121,25 @@ public actor GmailAccountSync {
         let accountId = account.id
         let store = self.store
         let client = self.client
-        let outcomes = try await concurrently(pending, limit: 8) { item -> Bool in
+        let outcomes = try await concurrently(pending, limit: 8) { item -> (ok: Bool, body: MailStore.PendingBody?) in
             var raw = store.blobs.read(accountId: accountId, blobId: item.blobId)
             if raw == nil {
                 guard let data = try await client.message(item.remoteId, format: .raw)?.raw.flatMap(Data.init(base64URL:)) else {
-                    return false
+                    return (false, nil)
                 }
                 try store.blobs.write(data, accountId: accountId, blobId: item.blobId)
                 raw = data
             }
             if !item.hasBody, let raw {
                 let (body, parts) = BodyStructure.render(raw: raw, blobId: item.blobId)
-                try store.saveBody(messageId: item.id, body, parts: parts)
+                return (true, MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
             }
-            return true
+            return (true, nil)
         }
-        let failed = zip(pending, outcomes).filter { !$0.1 }.map(\.0.id)
-        try store.setDownloadState(1, messageIds: zip(pending, outcomes).filter(\.1).map(\.0.id))
+        let bodies = outcomes.compactMap(\.body)
+        if !bodies.isEmpty { try await store.saveBodiesAsync(bodies) }
+        let failed = zip(pending, outcomes).filter { !$0.1.ok }.map(\.0.id)
+        try store.setDownloadState(1, messageIds: zip(pending, outcomes).filter { $0.1.ok }.map(\.0.id))
         try store.setDownloadState(2, messageIds: failed)
         return .init(processed: done.count + pending.count, failed: failed.count)
     }
@@ -1112,7 +1149,7 @@ public actor GmailAccountSync {
     /// Returns those downloaded (the others Gmail doesn't have over IMAP).
     private func imapDownload(_ pending: [MailStore.PendingDownload]) async throws -> [Int64] {
         let pool = try await openIMAP()
-        let (_, found) = try await locate(pending.map(\.remoteId), on: pool[0])
+        let (_, found) = try await locate(pending.map(\.remoteId), on: pool)
         let places = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var located: [String: [(item: MailStore.PendingDownload, uid: UInt32)]] = [:]
         for item in pending {
@@ -1129,25 +1166,37 @@ public actor GmailAccountSync {
                 }
             }
         #endif
+        let store = self.store
+        let accountId = self.account.id
         for (folder, items) in located {
             let byUID = Dictionary(items.map { ($0.uid, $0.item) }, uniquingKeysWith: { a, _ in a })
             let batches = Self.batches(items, size: \.item.size, maxCount: 50, maxBytes: 4_000_000).map { $0.map(\.uid) }
             try await fetchWhole(batches, in: folder, over: pool) { _, fetched in
-                var stored: [Int64] = []
-                for message in fetched {
-                    guard let item = byUID[message.uid], let data = message.raw else { continue }
-                    try self.store.blobs.write(data, accountId: self.account.id, blobId: item.blobId)
-                    #if DEBUG
-                        bytes += data.count
-                    #endif
-                    if !item.hasBody {
-                        let (body, parts) = BodyStructure.render(raw: data, blobId: item.blobId)
-                        try self.store.saveBody(messageId: item.id, body, parts: parts)
+                let (stored, pendingBodies, batchBytes) = try await Task.detached(priority: .utility) {
+                    var stored: [Int64] = []
+                    var pendingBodies: [MailStore.PendingBody] = []
+                    var batchBytes = 0
+                    stored.reserveCapacity(fetched.count)
+                    for message in fetched {
+                        guard let item = byUID[message.uid], let data = message.raw else { continue }
+                        try store.blobs.write(data, accountId: accountId, blobId: item.blobId)
+                        batchBytes += data.count
+                        if !item.hasBody {
+                            let (body, parts) = BodyStructure.render(raw: data, blobId: item.blobId)
+                            pendingBodies.append(MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
+                        }
+                        stored.append(item.id)
                     }
-                    stored.append(item.id)
-                }
+                    return (stored, pendingBodies, batchBytes)
+                }.value
+                #if DEBUG
+                    bytes += batchBytes
+                #else
+                    _ = batchBytes
+                #endif
+                if !pendingBodies.isEmpty { try await store.saveBodiesAsync(pendingBodies) }
                 // Marked as each batch arrives, so the progress moves along with it.
-                try self.store.setDownloadState(1, messageIds: stored)
+                try store.setDownloadState(1, messageIds: stored)
                 done += stored
             }
         }
@@ -1155,16 +1204,19 @@ public actor GmailAccountSync {
     }
 
     /// Fetches batches of a folder's messages whole over several connections at once, each connection
-    /// taking the next batch when it's done, and hands each batch (its UIDs and messages) to `handle`
-    /// as it arrives. After the first on each connection, none starts after `deadline` (those under way
-    /// finish). Returns whether all did.
+    /// taking the next batch as soon as its previous fetch finishes (before local parsing/writing),
+    /// and hands each batch (its UIDs and messages) to `handle` as it arrives. After the first on each
+    /// connection, none starts after `deadline` (those under way finish). Returns whether all did.
     @discardableResult
     private func fetchWhole(
         _ batches: [[UInt32]], in folder: String, over connections: [GmailIMAP], until deadline: ContinuousClock.Instant? = nil,
         handle: ([UInt32], [GmailIMAP.Message]) async throws -> Void
     ) async throws -> Bool {
         guard !batches.isEmpty else { return true }
-        for imap in connections { try await imap.examine(folder) }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for imap in connections { group.addTask { try await imap.examine(folder) } }
+            try await group.waitForAll()
+        }
         return try await withThrowingTaskGroup(of: (Int, [UInt32], [GmailIMAP.Message]).self) { group in
             var free = Array(connections.indices)
             var next = 0
@@ -1177,8 +1229,9 @@ public actor GmailAccountSync {
             // The first on each connection starts whatever the time, so every round gets some done.
             while next < batches.count, let connection = free.popLast() { start(on: connection) }
             while let (connection, uids, messages) = try await group.next() {
-                try await handle(uids, messages)
+                // Pipeline: start the next IMAP fetch immediately before local MIME/gzip/DB work.
                 if more() { start(on: connection) }
+                try await handle(uids, messages)
             }
             return next == batches.count
         }
@@ -1228,14 +1281,36 @@ public actor GmailAccountSync {
 
     /// One part's data (an embedded picture or an attachment), by the id its part is stored with,
     /// "<message blob id>.<part id>", from the message stored here; a bare id is the whole raw message.
+    /// Caches extracted inline `cid:` parts on disk so multi-image messages don't decompress and re-parse
+    /// the entire `.eml.gz` once per image.
     public func downloadBlob(blobId: String, type: String, name: String) async throws -> Data {
         guard let dot = blobId.firstIndex(of: ".") else { return try await rawMessage(blobId, blobId: blobId) }
+        if let cached = store.blobs.readPart(accountId: account.id, blobId: blobId) { return cached }
         let messageBlob = String(blobId[..<dot]), partId = String(blobId[blobId.index(after: dot)...])
         let raw = try await rawMessage(messageBlob, blobId: messageBlob)  // a Gmail message's blob id is its id
-        guard let part = MIMEPart.parse(raw).find(partId) else {
-            throw GmailClient.APIError(status: 404, message: "the attachment isn’t in the message")
-        }
-        return part.content
+        let store = self.store
+        let accountId = self.account.id
+        return try await Task.detached(priority: .userInitiated) {
+            let root = MIMEPart.parse(raw)
+            guard let part = root.find(partId) else {
+                throw GmailClient.APIError(status: 404, message: "the attachment isn’t in the message")
+            }
+            let content = part.content
+            // Cache sibling inline `cid:` parts in the same parse pass so the next <img> hits disk directly.
+            func cacheInline(_ node: MIMEPart) {
+                if node.children.isEmpty {
+                    if node.header("Content-ID") != nil, !node.partId.isEmpty {
+                        let key = "\(messageBlob).\(node.partId)"
+                        let data = node.partId == partId ? content : node.content
+                        try? store.blobs.writePart(data, accountId: accountId, blobId: key)
+                    }
+                } else {
+                    for child in node.children { cacheInline(child) }
+                }
+            }
+            cacheInline(root)
+            return content
+        }.value
     }
 
     /// The raw message, from the local copy, else fetched from Gmail and kept.

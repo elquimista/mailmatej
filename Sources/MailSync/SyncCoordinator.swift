@@ -101,6 +101,10 @@ public actor SyncCoordinator {
     /// Gmail full syncs (every message fetched whole: hours for an old account) take their rounds a few
     /// accounts at a time, apart from the slots other syncs use.
     private let gmailFullSyncLimiter = AsyncLimiter(limit: 3)
+    /// JMAP initial/full syncs use their own lane so they never starve incremental syncs for other accounts.
+    private let jmapFullSyncLimiter = AsyncLimiter(limit: 2)
+    /// Bounds concurrent `serverChanged()` checks across many accounts.
+    private let stateCheckLimiter = AsyncLimiter(limit: 4)
     /// Each account's changes go to its server one at a time, in the order they were made: two at once
     /// to the same message (read, then archived straight away) can be refused, or land the wrong way round.
     private var changeTurns: [String: AsyncLimiter] = [:]
@@ -242,6 +246,8 @@ public actor SyncCoordinator {
     }
 
     private func checkState(_ accountId: String, _ engine: JMAPAccountSync) async {
+        await stateCheckLimiter.acquire()
+        defer { Task { await self.stateCheckLimiter.release() } }
         // A server that can't be reached is left to push and the timed check, which report it.
         guard (try? await engine.serverChanged()) == true, !running.contains(accountId) else { return }
         syncLog.notice("Push didn't tell of a change in \(engine.account.name, privacy: .public): syncing")
@@ -249,9 +255,9 @@ public actor SyncCoordinator {
     }
 
     /// Back online: everything syncs, which first makes the changes queued meanwhile, and push and
-    /// Gmail's watches waiting to try again (longer after each failure, up to 5 minutes) connect now.
+    /// Gmail's watches reconnect right away (including WebSockets that may be half-open after sleep).
     private func networkReturned() {
-        for (id, engine) in engines where pushTasks[id] != nil && fastPollTasks[id] != nil { startPush(id, engine: engine) }
+        for (id, engine) in engines where pushTasks[id] != nil { startPush(id, engine: engine) }
         for (id, engine) in gmailEngines where gmailWatchTasks[id] != nil { watchGmail(id, engine: engine) }
         syncAll()
     }
@@ -693,7 +699,9 @@ public actor SyncCoordinator {
     /// 30 s, else every 2 minutes. Coming back checks them at once.
     public func setInUse(_ active: Bool) {
         if active {
-            if !inUse {
+            // Avoid firing a sync storm across all accounts on rapid ⌘Tab switches.
+            let wasAway = leftAt.map { ContinuousClock.now - $0 >= .seconds(10) } ?? false
+            if !inUse, wasAway {
                 for id in gmailEngines.keys { requestSync(id) }
                 lastLooked.removeAll()
             }
@@ -759,8 +767,12 @@ public actor SyncCoordinator {
                 continue
             }
             guard let engine = engines[accountId] else { break }
-            await limiter.acquire()
+            let isInitial = (try? store.syncState(accountId: accountId, type: "Email")) == nil
+            let jmapSlots = isInitial ? jmapFullSyncLimiter : limiter
+            await jmapSlots.acquire()
             update(accountId, .syncing)
+            var arrived: [String] = []
+            var succeeded = false
             do {
                 try await flushQueue(accountId)
                 let result = try await engine.sync { [weak self] downloaded, total in
@@ -770,19 +782,25 @@ public actor SyncCoordinator {
                 lastSynced[accountId] = .now
                 lastLooked[accountId] = .now
                 update(accountId, .idle, success: true)
-                // Rules see new mail whole, as MailMate's run once a message is downloaded: its text and
-                // parts (a calendar invite's) are fetched first, 25 at a time, each batch's rules run as
-                // it's stored. One that can't be fetched still gets its rules, on what's known of it.
-                for batch in result.arrived.chunked(25).map(Array.init) {
-                    try? await engine.fetchBodies(remoteIds: batch)
-                    onArrived(accountId, batch)
-                }
-                startDownloads(accountId)
+                arrived = result.arrived
+                succeeded = true
             } catch {
                 endHeaders(accountId)
                 update(accountId, failure: error)
             }
-            await limiter.release()
+            // Release the shared sync slot BEFORE fetching arrived bodies so large arrivals never
+            // head-of-line block other accounts' incremental syncs.
+            await jmapSlots.release()
+            if succeeded {
+                // Rules see new mail whole, as MailMate's run once a message is downloaded: its text and
+                // parts (a calendar invite's) are fetched first, 25 at a time, each batch's rules run as
+                // it's stored. One that can't be fetched still gets its rules, on what's known of it.
+                for batch in arrived.chunked(25).map(Array.init) {
+                    try? await engine.fetchBodies(remoteIds: batch)
+                    onArrived(accountId, batch)
+                }
+                startDownloads(accountId)
+            }
         } while pending.contains(accountId)
         running.remove(accountId)
     }

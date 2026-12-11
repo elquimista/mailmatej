@@ -35,9 +35,9 @@ final class MIMEPart {
         case "base64":
             return Data(base64Encoded: encoded, options: .ignoreUnknownCharacters) ?? Data()
         case "quoted-printable":
-            return MailHeaders.quotedPrintable(bytes: [UInt8](encoded))
+            return MailHeaders.quotedPrintable(data: encoded)
         default:
-            return encoded
+            return encoded.startIndex == 0 ? encoded : Data(encoded)
         }
     }
 
@@ -70,12 +70,34 @@ final class MIMEPart {
     /// Parses a whole raw message.
     static func parse(_ data: Data) -> MIMEPart { parse(data[...], partId: "") }
 
-    private static let crlfcrlf = Data("\r\n\r\n".utf8), lflf = Data("\n\n".utf8)
+    /// Finds the first empty line (`\r\n\r\n` or `\n\n`) in a single forward pass so LF-only messages
+    /// don't scan the entire multi-megabyte body looking for `\r\n\r\n` first.
+    private static func findHeaderEnd(in data: Data.SubSequence) -> (Int, Int)? {
+        let start = data.startIndex
+        let end = data.endIndex
+        guard end - start >= 2 else { return nil }
+        return data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var i = 0
+            while i < count {
+                if bytes[i] == 0x0A {
+                    if i + 1 < count && bytes[i + 1] == 0x0A {
+                        return (start + i, start + i + 2)
+                    }
+                    if i > 0 && bytes[i - 1] == 0x0D && i + 2 < count && bytes[i + 1] == 0x0D && bytes[i + 2] == 0x0A {
+                        return (start + i - 1, start + i + 3)
+                    }
+                }
+                i += 1
+            }
+            return nil
+        }
+    }
 
     private static func parse(_ data: Data.SubSequence, partId: String) -> MIMEPart {
         // Headers end at the first empty line.
-        let headerEnd = data.range(of: crlfcrlf).map { ($0.lowerBound, $0.upperBound) }
-            ?? data.range(of: lflf).map { ($0.lowerBound, $0.upperBound) }
+        let headerEnd = findHeaderEnd(in: data)
         let headerBytes = headerEnd.map { data[data.startIndex..<$0.0] } ?? data
         let body = headerEnd.map { data[$0.1...] } ?? data[data.endIndex...]
         let headers = parseHeaders(headerBytes)
@@ -88,13 +110,14 @@ final class MIMEPart {
             }
             return MIMEPart(partId: partId, headers: headers, children: children, encoded: Data())
         }
-        return MIMEPart(partId: partId, headers: headers, children: [], encoded: Data(body))
+        // Keep the zero-copy slice instead of copying multi-MB attachment payloads on parse.
+        return MIMEPart(partId: partId, headers: headers, children: [], encoded: body)
     }
 
     /// Header lines, unfolded (a line starting with whitespace continues the one before).
     private static func parseHeaders(_ bytes: Data.SubSequence) -> [(name: String, value: String)] {
         // Header bytes are usually ASCII; 8-bit ones are mostly UTF-8, else Latin-1.
-        let text = String(data: Data(bytes), encoding: .utf8) ?? String(data: Data(bytes), encoding: .isoLatin1) ?? ""
+        let text = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .isoLatin1) ?? ""
         var headers: [(name: String, value: String)] = []
         for line in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
             if let first = line.first, first == " " || first == "\t", !headers.isEmpty {

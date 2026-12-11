@@ -119,36 +119,16 @@ public enum SoftwareUpdate {
         ) async throws {
             var request = URLRequest(url: asset.url)
             authorize(&request, accept: "application/octet-stream")
-            let delegate = RedirectWithoutToken()
-            let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: delegate)
-            try check(response)
             FileManager.default.createFile(atPath: file.path, contents: nil)
             let handle = try FileHandle(forWritingTo: file)
             defer { try? handle.close() }
-            var hasher = SHA256()
-            var buffer = Data()
-            buffer.reserveCapacity(1 << 16)
-            var written: Int64 = 0
-            for try await byte in bytes {
-                buffer.append(byte)
-                if buffer.count == 1 << 16 {
-                    try handle.write(contentsOf: buffer)
-                    hasher.update(data: buffer)
-                    written += Int64(buffer.count)
-                    buffer.removeAll(keepingCapacity: true)
-                    progress(written)
-                }
-            }
-            try handle.write(contentsOf: buffer)
-            hasher.update(data: buffer)
-            written += Int64(buffer.count)
-            progress(written)
+            let (written, digestHex) = try await ChunkedDownload.run(
+                request: request, handle: handle, check: check, progress: progress)
             guard written == asset.size else {
                 throw Failure(message: "The download is incomplete (\(written) of \(asset.size) bytes).")
             }
             if let digest = asset.digest, digest.hasPrefix("sha256:") {
-                let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard hex == digest.dropFirst(7).lowercased() else {
+                guard digestHex == digest.dropFirst(7).lowercased() else {
                     throw Failure(message: "The download doesn’t match the release’s checksum.")
                 }
             }
@@ -173,17 +153,94 @@ public enum SoftwareUpdate {
         }
     }
 
-    /// A download goes on to storage elsewhere (a signed address), which mustn't get the token.
-    private final class RedirectWithoutToken: NSObject, URLSessionTaskDelegate, Sendable {
+    /// Streams a download in network-sized chunks instead of byte-by-byte AsyncBytes, stripping the
+    /// Authorization header when GitHub redirects to a signed storage host.
+    private final class ChunkedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let handle: FileHandle
+        private let check: @Sendable (URLResponse) throws -> Void
+        private let progress: @Sendable (Int64) -> Void
+        private var hasher = SHA256()
+        private var written: Int64 = 0
+        private var failure: Error?
+        private var continuation: CheckedContinuation<(Int64, String), Error>?
+
+        private init(
+            handle: FileHandle, check: @escaping @Sendable (URLResponse) throws -> Void,
+            progress: @escaping @Sendable (Int64) -> Void
+        ) {
+            self.handle = handle
+            self.check = check
+            self.progress = progress
+        }
+
+        static func run(
+            request: URLRequest, handle: FileHandle, check: @escaping @Sendable (URLResponse) throws -> Void,
+            progress: @escaping @Sendable (Int64) -> Void
+        ) async throws -> (Int64, String) {
+            let delegate = ChunkedDownload(handle: handle, check: check, progress: progress)
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: queue)
+            let task = session.dataTask(with: request)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    delegate.continuation = cont
+                    task.resume()
+                    session.finishTasksAndInvalidate()
+                }
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
         func urlSession(
             _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest
-        ) async -> URLRequest? {
-            var request = request
-            if request.url?.host != task.originalRequest?.url?.host {
-                request.setValue(nil, forHTTPHeaderField: "Authorization")
+            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            var next = request
+            if next.url?.host != task.originalRequest?.url?.host {
+                next.setValue(nil, forHTTPHeaderField: "Authorization")
             }
-            return request
+            completionHandler(next)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            do {
+                try check(response)
+                completionHandler(.allow)
+            } catch {
+                failure = error
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard failure == nil else { return }
+            do {
+                try handle.write(contentsOf: data)
+                hasher.update(data: data)
+                written += Int64(data.count)
+                progress(written)
+            } catch {
+                failure = error
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let cont = continuation else { return }
+            continuation = nil
+            if let failure {
+                cont.resume(throwing: failure)
+            } else if let error {
+                cont.resume(throwing: error)
+            } else {
+                let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                cont.resume(returning: (written, hex))
+            }
         }
     }
 

@@ -29,6 +29,17 @@ import Testing
         let date = MailHeaders.date("Tue, 1 Jul 2003 10:52:37 +0200")
         #expect(date == Date(timeIntervalSince1970: 1_057_049_557))
         #expect(MailHeaders.date("1 Jul 2003 10:52 +0200 (CEST)") == Date(timeIntervalSince1970: 1_057_049_520))
+        // Fast RFC 5322 parser edge cases: 2-digit years, named zones, half-hour offsets, leap years, comments.
+        #expect(MailHeaders.date("Wed, 01 Jan 2025 00:00:00 +0000") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("01 Jan 2025 05:30:00 +0530") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("Tue, 31 Dec 2024 19:00:00 EST") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("Wed, 1 Jan 2025 00:00:00 GMT") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("Wed, 1 Jan 2025 00:00:00 UTC") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("Thu, 29 Feb 2024 12:00:00 +0000") == Date(timeIntervalSince1970: 1_709_208_000))
+        #expect(MailHeaders.date("29 Feb 2023 12:00:00 +0000") == nil)
+        #expect(MailHeaders.date("Thu, 15 Jan 98 10:00:00 +0000") == Date(timeIntervalSince1970: 884_858_400))
+        #expect(MailHeaders.date("Wed, 1 Jan 25 00:00:00 -0000") == Date(timeIntervalSince1970: 1_735_689_600))
+        #expect(MailHeaders.date("not a date") == nil)
     }
 
     @Test func readsParameters() {

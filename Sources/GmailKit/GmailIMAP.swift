@@ -26,6 +26,12 @@ public actor GmailIMAP {
         public var all: String?
         public var spam: String?
         public var trash: String?
+
+        public init(all: String? = nil, spam: String? = nil, trash: String? = nil) {
+            self.all = all
+            self.spam = spam
+            self.trash = trash
+        }
     }
 
     public enum IMAPError: LocalizedError, Sendable {
@@ -325,13 +331,89 @@ public actor GmailIMAP {
         "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    /// "17-Jul-1996 02:44:25 -0700".
+    /// "17-Jul-1996 02:44:25 -0700" (RFC 3501 INTERNALDATE). Thread-safe, allocation-free ASCII parser.
     static func internalDate(_ text: String) -> Date? {
-        internalDateFormatter.date(from: text.trimmingCharacters(in: .whitespaces))
+        var s = Substring(text)
+        while let first = s.first, first == " " || first == "\t" { s = s.dropFirst() }
+        while let last = s.last, last == " " || last == "\t" { s = s.dropLast() }
+        // Fast path: "d-MMM-yyyy HH:mm:ss ±HHMM" (25 or 26 ASCII bytes).
+        if let parsed = parseFastInternalDate(s) { return parsed }
+        return internalDateLock.withLock { internalDateFormatter.date(from: String(s)) }
     }
 
-    /// One for every message (a full sync parses tens of thousands): parsing with it is thread-safe.
-    nonisolated(unsafe) private static let internalDateFormatter: DateFormatter = {
+    private static func parseFastInternalDate(_ s: Substring) -> Date? {
+        let bytes = Array(s.utf8)
+        let n = bytes.count
+        guard n == 25 || n == 26 else { return nil }
+        var i = 0
+        func digit(_ idx: Int) -> Int? {
+            let b = bytes[idx]
+            return (b >= 0x30 && b <= 0x39) ? Int(b - 0x30) : nil
+        }
+        let day: Int
+        if n == 26 {
+            guard let d0 = digit(0), let d1 = digit(1) else { return nil }
+            day = d0 * 10 + d1
+            i = 2
+        } else {
+            guard let d0 = digit(0) else { return nil }
+            day = d0
+            i = 1
+        }
+        guard (1...31).contains(day), bytes[i] == 0x2D else { return nil }  // '-'
+        let month: Int
+        switch (bytes[i + 1] | 0x20, bytes[i + 2] | 0x20, bytes[i + 3] | 0x20) {
+        case (0x6A, 0x61, 0x6E): month = 1
+        case (0x66, 0x65, 0x62): month = 2
+        case (0x6D, 0x61, 0x72): month = 3
+        case (0x61, 0x70, 0x72): month = 4
+        case (0x6D, 0x61, 0x79): month = 5
+        case (0x6A, 0x75, 0x6E): month = 6
+        case (0x6A, 0x75, 0x6C): month = 7
+        case (0x61, 0x75, 0x67): month = 8
+        case (0x73, 0x65, 0x70): month = 9
+        case (0x6F, 0x63, 0x74): month = 10
+        case (0x6E, 0x6F, 0x76): month = 11
+        case (0x64, 0x65, 0x63): month = 12
+        default: return nil
+        }
+        guard bytes[i + 4] == 0x2D,
+            let y0 = digit(i + 5), let y1 = digit(i + 6), let y2 = digit(i + 7), let y3 = digit(i + 8),
+            bytes[i + 9] == 0x20,
+            let h0 = digit(i + 10), let h1 = digit(i + 11), bytes[i + 12] == 0x3A,
+            let m0 = digit(i + 13), let m1 = digit(i + 14), bytes[i + 15] == 0x3A,
+            let s0 = digit(i + 16), let s1 = digit(i + 17), bytes[i + 18] == 0x20,
+            bytes[i + 19] == 0x2B || bytes[i + 19] == 0x2D,
+            let zh0 = digit(i + 20), let zh1 = digit(i + 21), let zm0 = digit(i + 22), let zm1 = digit(i + 23)
+        else { return nil }
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let hour = h0 * 10 + h1
+        let minute = m0 * 10 + m1
+        let second = s0 * 10 + s1
+        let zHours = zh0 * 10 + zh1
+        let zMins = zm0 * 10 + zm1
+        guard (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second), zHours <= 23, zMins <= 59 else {
+            return nil
+        }
+        let maxDay: Int = switch month {
+        case 2: (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        case 4, 6, 9, 11: 30
+        default: 31
+        }
+        guard day <= maxDay else { return nil }
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = month + (month > 2 ? -3 : 9)
+        let doy = (153 * mp + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let offset = (zHours * 60 + zMins) * 60 * (bytes[i + 19] == 0x2D ? -1 : 1)
+        return Date(timeIntervalSince1970: Double(days) * 86400.0 + Double(hour * 3600 + minute * 60 + second - offset))
+    }
+
+    private static let internalDateLock = NSLock()
+    private static let internalDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "d-MMM-yyyy HH:mm:ss Z"

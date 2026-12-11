@@ -22,4 +22,29 @@ import Testing
             """)
         #expect(JMAPAccountSync.parts(email).map(\.blobId) == ["b3", "b4", "b5"])
     }
+
+    @Test func parsesLFOnlyAndZeroCopyMultipartSlices() {
+        let rawLF = """
+            Subject: LF Test
+            Content-Type: multipart/mixed; boundary="b1"
+
+            --b1
+            Content-Type: text/plain; charset=utf-8
+            Content-Transfer-Encoding: quoted-printable
+
+            Caf=C3=A9 line=
+             wrapped
+            --b1
+            Content-Type: application/octet-stream; name="bin.dat"
+            Content-Transfer-Encoding: base64
+
+            AAECAwQFBgc=
+            --b1--
+            """
+        let root = MIMEPart.parse(Data(rawLF.utf8))
+        #expect(root.header("subject") == "LF Test")
+        #expect(root.children.count == 2)
+        #expect(String(data: root.children[0].content, encoding: .utf8)?.hasPrefix("Café line wrapped") == true)
+        #expect(root.children[1].content == Data([0, 1, 2, 3, 4, 5, 6, 7]))
+    }
 }

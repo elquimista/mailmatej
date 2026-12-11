@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 
 /// The local source of truth. Sync engines write here; the UI only reads from here.
 public final class MailStore: Sendable {
@@ -96,21 +97,63 @@ public final class MailStore: Sendable {
     /// queue for the database: one made on the main thread (an action's, shown at once) then waits for
     /// the one write in progress at most, not for every account's sync queued ahead of it.
     func write<T>(_ updates: (Database) throws -> T) throws -> T {
-        guard !Thread.isMainThread else { return try dbPool.write(updates) }
+        guard !Thread.isMainThread else {
+            return try dbPool.write { db in
+                let result = try updates(db)
+                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                return result
+            }
+        }
         backgroundWrites.wait()
         defer { backgroundWrites.signal() }
-        return try dbPool.write(updates)
+        return try dbPool.write { db in
+            let result = try updates(db)
+            self.maybeHasChangedMessages.store(true, ordering: .releasing)
+            return result
+        }
+    }
+
+    /// Non-blocking async write for background sync callers: suspends instead of pinning a Swift
+    /// cooperative thread while waiting for other background writes or SQLite's writer queue.
+    func writeAsync<T: Sendable>(_ updates: @escaping @Sendable (Database) throws -> T) async throws -> T {
+        await asyncBackgroundWrites.acquire()
+        do {
+            let result = try await dbPool.write { db in
+                let value = try updates(db)
+                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                return value
+            }
+            await asyncBackgroundWrites.release()
+            return result
+        } catch {
+            await asyncBackgroundWrites.release()
+            throw error
+        }
     }
 
     /// `write` without a transaction around it.
     func writeWithoutTransaction<T>(_ updates: (Database) throws -> T) throws -> T {
-        guard !Thread.isMainThread else { return try dbPool.writeWithoutTransaction(updates) }
+        guard !Thread.isMainThread else {
+            return try dbPool.writeWithoutTransaction { db in
+                let result = try updates(db)
+                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                return result
+            }
+        }
         backgroundWrites.wait()
         defer { backgroundWrites.signal() }
-        return try dbPool.writeWithoutTransaction(updates)
+        return try dbPool.writeWithoutTransaction { db in
+            let result = try updates(db)
+            self.maybeHasChangedMessages.store(true, ordering: .releasing)
+            return result
+        }
     }
 
     private let backgroundWrites = DispatchSemaphore(value: 1)
+    private let asyncBackgroundWrites = AsyncWriteGate()
+    /// Cleared inside `takeChangedMessages()` under the writer lock; set on every write so idle
+    /// smart-mailbox opens can skip acquiring the write lock altogether.
+    private let maybeHasChangedMessages = Atomic<Bool>(true)
 
     // MARK: Accounts
 
@@ -776,7 +819,7 @@ public final class MailStore: Sendable {
     /// remote id, writing only what differs: a server's changes of marks and mailboxes, applied without
     /// fetching the messages again.
     public func setKeywordsAndMailboxes(
-        accountId: String, _ wanted: [String: (keywords: Set<String>, mailboxes: Set<String>)], among managed: Set<String>
+        accountId: String, _ wanted: [String: (keywords: Set<String>, mailboxes: Set<String>)], among managed: Set<String>? = nil
     ) throws {
         guard !wanted.isEmpty else { return }
         for chunk in Array(wanted).chunked(Self.writeBatch) {  // a batch at a time, as `upsertMessages`
@@ -797,7 +840,8 @@ public final class MailStore: Sendable {
                 for (remoteId, state) in chunk {
                     guard let id = try Int64.fetchOne(find, arguments: [accountId, remoteId]) else { continue }
                     let have = Set(try String.fetchAll(keywords, arguments: [id]))
-                    for keyword in managed where have.contains(keyword) != state.keywords.contains(keyword) {
+                    let toCheck = managed ?? have.union(state.keywords)
+                    for keyword in toCheck where have.contains(keyword) != state.keywords.contains(keyword) {
                         let on = state.keywords.contains(keyword)
                         try (on ? addKeyword : removeKeyword).execute(arguments: [id, keyword])
                         if let column = Self.keywordColumns[keyword] {
@@ -979,30 +1023,132 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func saveBody(messageId: Int64, _ body: MessageBody, parts: [MessagePart] = []) throws {
-        // Compress and split text outside the writer lock so UI clicks don't wait on CPU work.
-        let packedHTML = Self.packed(body.html)
-        let packedText = Self.packed(body.text)
-        let split = QuotedText.split(text: body.text, html: body.html)
-        let fetchedAt = Date().timeIntervalSince1970
-        try write { db in
-            let save = try db.cachedStatement(
-                sql: "INSERT OR REPLACE INTO message_body (messageId, html, text, fetchedAt) VALUES (?, ?, ?, ?)")
-            try save.execute(arguments: [messageId, packedHTML, packedText, fetchedAt])
-            let clearParts = try db.cachedStatement(sql: "DELETE FROM message_part WHERE messageId = ?")
-            try clearParts.execute(arguments: [messageId])
-            if !parts.isEmpty {
-                let addPart = try db.cachedStatement(sql: """
-                    INSERT OR REPLACE INTO message_part (messageId, blobId, cid, type, name, size, position)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """)
-                for (position, p) in parts.enumerated() {
-                    try addPart.execute(
-                        arguments: [messageId, p.blobId, p.cid.map(MessagePart.normalizeCID), p.type, p.name, p.size, position])
-                }
-            }
-            try Self.indexText(db, messageId: messageId, split: split)
+    /// A message body ready to be stored in a batch via `saveBodies` / `saveBodiesAsync`.
+    public struct PendingBody: Sendable {
+        public var messageId: Int64
+        public var body: MessageBody
+        public var parts: [MessagePart]
+
+        public init(messageId: Int64, body: MessageBody, parts: [MessagePart] = []) {
+            self.messageId = messageId
+            self.body = body
+            self.parts = parts
         }
+    }
+
+    private struct PreparedBody: Sendable {
+        var messageId: Int64
+        var packedHTML: DatabaseValue
+        var packedText: DatabaseValue
+        var parts: [MessagePart]
+        var split: QuotedText.Split
+    }
+
+    private static func prepareBodies(_ items: [PendingBody]) -> [PreparedBody] {
+        items.map { item in
+            PreparedBody(
+                messageId: item.messageId,
+                packedHTML: Self.packed(item.body.html),
+                packedText: Self.packed(item.body.text),
+                parts: item.parts,
+                split: QuotedText.split(text: item.body.text, html: item.body.html))
+        }
+    }
+
+    private static func writePreparedBodies(
+        _ db: Database, _ prepared: ArraySlice<PreparedBody>, fetchedAt: Double, markDownloaded: Bool
+    ) throws {
+        let save = try db.cachedStatement(
+            sql: "INSERT OR REPLACE INTO message_body (messageId, html, text, fetchedAt) VALUES (?, ?, ?, ?)")
+        let clearParts = try db.cachedStatement(sql: "DELETE FROM message_part WHERE messageId = ?")
+        let addPart = try db.cachedStatement(sql: """
+            INSERT OR REPLACE INTO message_part (messageId, blobId, cid, type, name, size, position)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """)
+        let addFTS = try db.cachedStatement(
+            sql: "INSERT OR REPLACE INTO message_fts (rowid, subject, addresses, unquoted, quoted) VALUES (?, ?, ?, ?, ?)")
+
+        var indexIDs: [Int64] = []
+        indexIDs.reserveCapacity(prepared.count)
+        for item in prepared {
+            try save.execute(arguments: [item.messageId, item.packedHTML, item.packedText, fetchedAt])
+            try clearParts.execute(arguments: [item.messageId])
+            for (position, p) in item.parts.enumerated() {
+                try addPart.execute(
+                    arguments: [item.messageId, p.blobId, p.cid.map(MessagePart.normalizeCID), p.type, p.name, p.size, position])
+            }
+            if !item.split.all.isEmpty { indexIDs.append(item.messageId) }
+        }
+        if !indexIDs.isEmpty {
+            let list = "[" + indexIDs.map(String.init).joined(separator: ",") + "]"
+            var subjects: [Int64: String] = Dictionary(minimumCapacity: indexIDs.count)
+            for row in try Row.fetchAll(
+                db, sql: "SELECT m.id, m.subject FROM json_each(?) j CROSS JOIN message m ON m.id = j.value",
+                arguments: [list])
+            {
+                subjects[row["id"]] = row["subject"]
+            }
+            var addresses: [Int64: [String]] = [:]
+            for row in try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT a.messageId, a.name, a.email
+                    FROM json_each(?) j
+                    CROSS JOIN address a ON a.messageId = j.value
+                    ORDER BY a.messageId, a.role, a.position
+                    """,
+                arguments: [list])
+            {
+                let mid: Int64 = row["messageId"]
+                let parts = [row["name"] as String?, row["email"] as String?].compactMap { $0 }.joined(separator: " ")
+                addresses[mid, default: []].append(parts)
+            }
+            for item in prepared where !item.split.all.isEmpty {
+                guard let subject = subjects[item.messageId] else { continue }
+                let addr = (addresses[item.messageId] ?? []).joined(separator: " ")
+                try addFTS.execute(
+                    arguments: [
+                        item.messageId, subject, addr,
+                        String(item.split.unquoted.prefix(100_000)),
+                        String(item.split.quoted.prefix(100_000)),
+                    ])
+            }
+        }
+        if markDownloaded {
+            let list = "[" + prepared.map { String($0.messageId) }.joined(separator: ",") + "]"
+            try db.execute(
+                sql: "UPDATE message SET downloadState = 1 WHERE id IN (SELECT value FROM json_each(?))",
+                arguments: [list])
+        }
+    }
+
+    /// Saves a batch of bodies (compressing and splitting off the writer lock) in a single transaction per chunk.
+    public func saveBodies(_ items: [PendingBody], markDownloaded: Bool = false) throws {
+        guard !items.isEmpty else { return }
+        let prepared = Self.prepareBodies(items)
+        let fetchedAt = Date().timeIntervalSince1970
+        for chunk in prepared.chunked(Self.writeBatch) {
+            try write { db in
+                try Self.writePreparedBodies(db, chunk, fetchedAt: fetchedAt, markDownloaded: markDownloaded)
+            }
+        }
+    }
+
+    /// Async non-blocking variant of `saveBodies` for background sync workers.
+    public func saveBodiesAsync(_ items: [PendingBody], markDownloaded: Bool = false) async throws {
+        guard !items.isEmpty else { return }
+        let prepared = Self.prepareBodies(items)
+        let fetchedAt = Date().timeIntervalSince1970
+        for chunk in prepared.chunked(Self.writeBatch) {
+            let slice = Array(chunk)
+            try await writeAsync { db in
+                try Self.writePreparedBodies(db, slice[...], fetchedAt: fetchedAt, markDownloaded: markDownloaded)
+            }
+        }
+    }
+
+    public func saveBody(messageId: Int64, _ body: MessageBody, parts: [MessagePart] = []) throws {
+        try saveBodies([PendingBody(messageId: messageId, body: body, parts: parts)], markDownloaded: false)
     }
 
     /// Puts a message's text in the search index, split into what the sender wrote and what it quotes
@@ -1293,17 +1439,24 @@ public final class MailStore: Sendable {
     }
 
     /// The mailboxes' message and unread counts, counted from the stored messages (for servers that
-    /// don't keep them per mailbox, as Gmail's labels).
+    /// don't keep them per mailbox, as Gmail's labels), in a single grouped pass over `message_mailbox`.
     public func recountMailboxes(accountId: String) throws {
         try write { db in
             try db.execute(
                 sql: """
+                    WITH counts AS MATERIALIZED (
+                        SELECT mm.mailboxId AS id, count(*) AS total, sum(NOT m.isSeen) AS unread
+                        FROM mailbox b
+                        JOIN message_mailbox mm ON mm.mailboxId = b.id
+                        JOIN message m ON m.id = mm.messageId
+                        WHERE b.accountId = ?
+                        GROUP BY mm.mailboxId
+                    )
                     UPDATE mailbox SET
-                        totalEmails = (SELECT count(*) FROM message_mailbox mm WHERE mm.mailboxId = mailbox.id),
-                        unreadEmails = (SELECT count(*) FROM message_mailbox mm JOIN message m ON m.id = mm.messageId
-                                        WHERE mm.mailboxId = mailbox.id AND NOT m.isSeen)
+                        totalEmails = coalesce((SELECT total FROM counts WHERE counts.id = mailbox.id), 0),
+                        unreadEmails = coalesce((SELECT unread FROM counts WHERE counts.id = mailbox.id), 0)
                     WHERE accountId = ?
-                    """, arguments: [accountId])
+                    """, arguments: [accountId, accountId])
         }
     }
 
@@ -2157,16 +2310,82 @@ public final class MailStore: Sendable {
     }
 
     /// `threadMemberIDs`, readable while building another query's SQL inside a database access (a
-    /// #Thread-Id condition), hence the reentrant read.
+    /// #Thread-Id condition), hence the reentrant read. Expands only the connected thread component
+    /// using the `messageIdHeader`, `inReplyTo`, and partial `referencesHeader` indexes instead of
+    /// scanning the entire account.
     func threadMembers(of messageId: Int64) throws -> [Int64] {
         let rows = try dbPool.unsafeReentrantRead { db -> [ThreadInput] in
-            guard let accountId = try String.fetchOne(db, sql: "SELECT accountId FROM message WHERE id = ?", arguments: [messageId])
-            else { return [] }
+            let seeds = try Self.threadInputs(
+                db, sql: "SELECT \(Self.threadColumns) FROM message m WHERE m.id = ?", arguments: [messageId])
+            guard let seed = seeds.first else { return [] }
+            let accountId = seed.account
             // Shown or not: a thread's number stays as its messages download.
-            let (filter, args) = filterParts(scope: .allInAccount(accountId), search: nil)
-            return try Self.threadInputs(
-                db, sql: "SELECT \(Self.threadColumns) FROM message m WHERE (\(filter)) OR m.id = ? ORDER BY m.receivedAt",
-                arguments: StatementArguments(args + [messageId]))
+            let (filter, filterArgs) = filterParts(scope: .allInAccount(accountId), search: nil)
+            let scopeClause = "((\(filter)) OR m.id = ?)"
+            let scopeArgs = filterArgs + [messageId]
+
+            // Rare messages with References but no In-Reply-To (indexed by partial `message_account_ref_only`).
+            let refOnly = try Self.threadInputs(
+                db,
+                sql: """
+                    SELECT \(Self.threadColumns) FROM message m
+                    WHERE m.accountId = ? AND m.inReplyTo IS NULL
+                      AND m.referencesHeader IS NOT NULL AND m.referencesHeader <> ''
+                      AND \(scopeClause)
+                    """,
+                arguments: StatementArguments([accountId] + scopeArgs))
+            var refOnlyByAnswers: [String: [ThreadInput]] = [:]
+            for r in refOnly {
+                if let ans = r.answers { refOnlyByAnswers[ans, default: []].append(r) }
+            }
+
+            var collected: [Int64: ThreadInput] = [seed.id: seed]
+            var seenMsgIDs = Set<String>()
+            var frontier: [String] = []
+            func enqueue(_ row: ThreadInput) {
+                if let mid = row.messageId, seenMsgIDs.insert(mid).inserted { frontier.append(mid) }
+                if let ans = row.answers, seenMsgIDs.insert(ans).inserted { frontier.append(ans) }
+            }
+            enqueue(seed)
+
+            while !frontier.isEmpty {
+                let batch = frontier
+                frontier.removeAll(keepingCapacity: true)
+                let jsonList = String(decoding: try JSONEncoder().encode(batch), as: UTF8.self)
+                let byMsgID = try Self.threadInputs(
+                    db,
+                    sql: """
+                        SELECT \(Self.threadColumns) FROM json_each(?) j
+                        CROSS JOIN message m ON m.accountId = ? AND m.messageIdHeader = j.value
+                        WHERE \(scopeClause)
+                        """,
+                    arguments: StatementArguments([jsonList, accountId] + scopeArgs))
+                let byReply = try Self.threadInputs(
+                    db,
+                    sql: """
+                        SELECT \(Self.threadColumns) FROM json_each(?) j
+                        CROSS JOIN message m ON m.accountId = ? AND m.inReplyTo = j.value
+                        WHERE \(scopeClause)
+                        """,
+                    arguments: StatementArguments([jsonList, accountId] + scopeArgs))
+                for row in byMsgID where collected[row.id] == nil {
+                    collected[row.id] = row
+                    enqueue(row)
+                }
+                for row in byReply where collected[row.id] == nil {
+                    collected[row.id] = row
+                    enqueue(row)
+                }
+                for mid in batch {
+                    if let matches = refOnlyByAnswers.removeValue(forKey: mid) {
+                        for row in matches where collected[row.id] == nil {
+                            collected[row.id] = row
+                            enqueue(row)
+                        }
+                    }
+                }
+            }
+            return collected.values.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
         }
         guard !rows.isEmpty else { return [] }
         let keys = Self.threadKeys(rows)
@@ -2321,36 +2540,92 @@ public final class MailStore: Sendable {
     /// Starts noting which messages each write changes, for `takeChangedMessages` (`SmartCounter`
     /// keeps its counts from them): temporary triggers on the connection every write goes through, on
     /// everything a list's conditions can test (a condition on anything else needs one here too). A mailbox
-    /// renamed or given another role is noted as -1. A message already noted is looked for rather than
-    /// inserted OR IGNORE: SQLite applies the conflict handling of the statement that fires a trigger to
-    /// the trigger's own, so an upsert changing a message noted since the last take failed.
+    /// renamed or given another role is noted as -1. `kind = 1` means only flags/keywords changed (so
+    /// non-flag/FTS smart mailboxes can be skipped); `kind = 2` means content, membership, or visibility
+    /// may have changed. A message already noted is looked for rather than inserted OR IGNORE: SQLite
+    /// applies the conflict handling of the statement that fires a trigger to the trigger's own.
     func noteChangedMessages() throws {
-        var sql = "CREATE TEMP TABLE IF NOT EXISTS changed_message (id INTEGER PRIMARY KEY);"
-        func note(_ name: String, _ event: String, _ table: String, _ id: String, when: String = "") {
+        var sql = "CREATE TEMP TABLE IF NOT EXISTS changed_message (id INTEGER PRIMARY KEY, kind INTEGER NOT NULL DEFAULT 2);"
+        func noteFull(_ name: String, _ event: String, _ table: String, _ id: String, when: String = "") {
             sql += """
                 CREATE TEMP TRIGGER IF NOT EXISTS changed_message_\(name) AFTER \(event) ON main.\(table)\(when)
-                BEGIN INSERT INTO changed_message SELECT \(id) WHERE NOT EXISTS (SELECT 1 FROM changed_message WHERE id = \(id)); END;
+                BEGIN
+                    INSERT INTO changed_message (id, kind) SELECT \(id), 2 WHERE NOT EXISTS (SELECT 1 FROM changed_message WHERE id = \(id));
+                    UPDATE changed_message SET kind = 2 WHERE id = \(id) AND kind < 2;
+                END;
                 """
         }
-        note("added", "INSERT", "message", "NEW.id")
-        note("updated", "UPDATE", "message", "NEW.id")
-        note("deleted", "DELETE", "message", "OLD.id")
-        for table in ["message_mailbox", "message_keyword", "address", "message_part", "message_body"] {
-            note("\(table)_added", "INSERT", table, "NEW.messageId")
-            note("\(table)_deleted", "DELETE", table, "OLD.messageId")
+        func noteFlags(_ name: String, _ event: String, _ table: String, _ id: String) {
+            sql += """
+                CREATE TEMP TRIGGER IF NOT EXISTS changed_message_\(name) AFTER \(event) ON main.\(table)
+                BEGIN
+                    INSERT INTO changed_message (id, kind) SELECT \(id), 1 WHERE NOT EXISTS (SELECT 1 FROM changed_message WHERE id = \(id));
+                END;
+                """
         }
-        note("mailbox", "UPDATE OF name, role", "mailbox", "-1", when: " WHEN OLD.name IS NOT NEW.name OR OLD.role IS NOT NEW.role")
+        noteFull("added", "INSERT", "message", "NEW.id")
+        let nonFlagSame = """
+            OLD.accountId IS NEW.accountId AND OLD.subject IS NEW.subject
+            AND OLD.fromDisplay IS NEW.fromDisplay AND OLD.fromEmail IS NEW.fromEmail
+            AND OLD.receivedAt IS NEW.receivedAt AND OLD.sentAt IS NEW.sentAt
+            AND OLD.sentZone IS NEW.sentZone AND OLD.size IS NEW.size
+            AND OLD.hasAttachment IS NEW.hasAttachment AND OLD.isDraft IS NEW.isDraft
+            AND OLD.downloadState IS NEW.downloadState
+            AND OLD.messageIdHeader IS NEW.messageIdHeader AND OLD.inReplyTo IS NEW.inReplyTo
+            AND OLD.referencesHeader IS NEW.referencesHeader
+            """
+        sql += """
+            CREATE TEMP TRIGGER IF NOT EXISTS changed_message_updated AFTER UPDATE ON main.message
+            BEGIN
+                INSERT INTO changed_message (id, kind)
+                SELECT NEW.id, CASE WHEN \(nonFlagSame) THEN 1 ELSE 2 END
+                WHERE NOT EXISTS (SELECT 1 FROM changed_message WHERE id = NEW.id);
+                UPDATE changed_message SET kind = 2 WHERE id = NEW.id AND kind < 2 AND NOT (\(nonFlagSame));
+            END;
+            """
+        noteFull("deleted", "DELETE", "message", "OLD.id")
+        noteFlags("message_keyword_added", "INSERT", "message_keyword", "NEW.messageId")
+        noteFlags("message_keyword_deleted", "DELETE", "message_keyword", "OLD.messageId")
+        for table in ["message_mailbox", "address", "message_part", "message_body"] {
+            noteFull("\(table)_added", "INSERT", table, "NEW.messageId")
+            noteFull("\(table)_deleted", "DELETE", table, "OLD.messageId")
+        }
+        noteFull("mailbox", "UPDATE OF name, role", "mailbox", "-1", when: " WHEN OLD.name IS NOT NEW.name OR OLD.role IS NOT NEW.role")
         try writeWithoutTransaction { db in try db.execute(sql: sql) }
     }
 
-    /// The messages written since the last call (since `noteChangedMessages`, the first time), and
-    /// whether a mailbox was renamed or changed role (which changes lists without touching messages).
-    func takeChangedMessages() throws -> (ids: [Int64], mailboxesChanged: Bool) {
-        try write { db in
-            let ids = try Int64.fetchAll(db, sql: "SELECT id FROM changed_message")
-            try db.execute(sql: "DELETE FROM changed_message")
-            return (ids.filter { $0 >= 0 }, ids.contains(-1))
+    /// The messages written since the last call (split into `full` changes and `flagOnly` changes),
+    /// and whether a mailbox was renamed or changed role. Short-circuits without taking a write lock
+    /// when no writes have occurred since the last take.
+    func takeChangedMessages() throws -> (full: [Int64], flagOnly: [Int64], mailboxesChanged: Bool) {
+        guard maybeHasChangedMessages.load(ordering: .acquiring) else { return ([], [], false) }
+        func run() throws -> (full: [Int64], flagOnly: [Int64], mailboxesChanged: Bool) {
+            try dbPool.write { db in
+                let rows = try Row.fetchAll(db, sql: "SELECT id, kind FROM changed_message")
+                if !rows.isEmpty {
+                    try db.execute(sql: "DELETE FROM changed_message")
+                }
+                self.maybeHasChangedMessages.store(false, ordering: .releasing)
+                var full: [Int64] = []
+                var flagOnly: [Int64] = []
+                var mailboxesChanged = false
+                for row in rows {
+                    let id: Int64 = row[0]
+                    if id < 0 {
+                        mailboxesChanged = true
+                    } else if (row[1] as Int) >= 2 {
+                        full.append(id)
+                    } else {
+                        flagOnly.append(id)
+                    }
+                }
+                return (full, flagOnly, mailboxesChanged)
+            }
         }
+        guard !Thread.isMainThread else { return try run() }
+        backgroundWrites.wait()
+        defer { backgroundWrites.signal() }
+        return try run()
     }
 
     // MARK: Helpers
@@ -2402,6 +2677,28 @@ public final class StoreObservation: @unchecked Sendable {
 extension Array {
     func chunked(_ size: Int) -> [ArraySlice<Element>] {
         stride(from: 0, to: count, by: size).map { self[$0..<Swift.min($0 + size, count)] }
+    }
+}
+
+/// Serializes async background writes without blocking Swift cooperative threads on a semaphore.
+private actor AsyncWriteGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
     }
 }
 
