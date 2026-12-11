@@ -2978,8 +2978,9 @@ final class SidebarOutlineView: NSOutlineView {
 
     override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
         var frame = super.frameOfCell(atColumn: column, row: row)
-        // Headers start where group rows did, without the room left for a disclosure triangle (11 pt).
-        let shift = isHeader(row) ? 11 : level(forRow: row) > 0 ? indentationPerLevel : 0
+        // Headers start 4 px left of the rows' chevrons (11 pt for disclosure room + 5 pt left, kept
+        // inside the cell's bounds so macOS 12–13's clipsToBounds = true doesn't clip the first letter).
+        let shift = isHeader(row) ? min(16, max(0, frame.origin.x)) : level(forRow: row) > 0 ? indentationPerLevel : 0
         frame.origin.x -= shift
         frame.size.width += shift
         // A header spans to the row's right edge (where Hide sits), as a group row did.
@@ -3038,8 +3039,8 @@ final class SidebarHeaderCell: NSTableCellView {
             addSubview(v)
         }
         NSLayoutConstraint.activate([
-            // 4 px left of the rows' chevrons, as in MailMate (measured at 1x).
-            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: -5),
+            // Leading edge is shifted in `SidebarOutlineView.frameOfCell` so it isn't clipped on macOS 12–13.
+            field.leadingAnchor.constraint(equalTo: leadingAnchor),
             titleOffset,
             toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),  // 3 px inside the badges' right edge
             toggle.centerYAnchor.constraint(equalTo: field.centerYAnchor),

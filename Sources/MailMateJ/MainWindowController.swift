@@ -113,7 +113,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             window.center()
         }
         if first { window.setFrameAutosaveName("MainWindow") }
-        applyDefaultSplitPositionsIfNeeded()
         let toolbar = NSToolbar(identifier: "MainToolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
@@ -121,8 +120,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
 
         wireUp()
         installKeyBindings()
-        // Laid out first, so the launch window's list loaded at once below is scrolled where it will show.
-        // Additional tabs and windows load asynchronously so opening a tab on a large mailbox never freezes UI.
+        // Laid out first at the restored window size before enabling split-view autosave (macOS 12
+        // otherwise saves/clamps subviews to minimumThickness during the transient empty layout).
+        window.layoutIfNeeded()
+        restoreOrApplyDefaultSplitPositions()
         window.layoutIfNeeded()
         loadsListAtOnce = first
         sidebar.selectInitial()
@@ -309,7 +310,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         let line = NSBox()
         line.boxType = .custom
         line.borderWidth = 0
-        line.fillColor = NSColor(srgbRed: 63 / 255, green: 66 / 255, blue: 67 / 255, alpha: 1)
+        line.fillColor = NSColor(name: nil) {
+            $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 63 / 255, green: 66 / 255, blue: 67 / 255, alpha: 1) : .separatorColor
+        }
         for v in [correspondenceTitle, line] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             band.addSubview(v)
@@ -341,7 +345,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         bottom.addSplitViewItem(NSSplitViewItem(viewController: messageView))
         bottom.splitViewItems[0].minimumThickness = 220
         bottom.splitViewItems[1].minimumThickness = 320
-        bottom.splitView.autosaveName = "BottomSplit"
         bottom.splitView.identifier = .init("BottomSplit")
 
         let content = NSSplitViewController()
@@ -352,7 +355,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         content.addSplitViewItem(NSSplitViewItem(viewController: bottom))
         content.splitViewItems[0].minimumThickness = 120
         content.splitViewItems[1].minimumThickness = 200
-        content.splitView.autosaveName = "ContentSplit"
         content.splitView.identifier = .init("ContentSplit")
 
         let root = NSSplitViewController()
@@ -369,17 +371,23 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         let contentItem = NSSplitViewItem(viewController: content)
         contentItem.minimumThickness = 600
         root.addSplitViewItem(contentItem)
-        root.splitView.autosaveName = "RootSplit"
         root.splitView.identifier = .init("RootSplit")
         splits = (root.splitView, content.splitView, bottom.splitView)
         return root
     }
 
-    /// First launch only: sidebar 230 pt, list takes ~45% of the height, correspondence ~35% of the bottom.
-    private func applyDefaultSplitPositionsIfNeeded() {
-        guard let splits, UserDefaults.standard.object(forKey: "NSSplitView Subview Frames ContentSplit") == nil
-        else { return }
-        window?.contentView?.layoutSubtreeIfNeeded()
+    /// Enables split-view autosave once the window is at its real size, restoring saved positions or
+    /// applying first-launch defaults (sidebar 230 pt, list ~45% of height, correspondence ~36% of bottom).
+    private func restoreOrApplyDefaultSplitPositions() {
+        guard let splits else { return }
+        let hasSaved = UserDefaults.standard.object(forKey: "NSSplitView Subview Frames ContentSplit") != nil
+        splits.root.autosaveName = "RootSplit"
+        splits.root.layoutSubtreeIfNeeded()
+        splits.content.autosaveName = "ContentSplit"
+        splits.content.layoutSubtreeIfNeeded()
+        splits.bottom.autosaveName = "BottomSplit"
+        splits.bottom.layoutSubtreeIfNeeded()
+        guard !hasSaved else { return }
         splits.root.setPosition(230, ofDividerAt: 0)
         splits.root.layoutSubtreeIfNeeded()
         splits.content.setPosition(splits.content.bounds.height * 0.45, ofDividerAt: 0)

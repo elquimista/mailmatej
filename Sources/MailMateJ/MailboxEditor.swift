@@ -105,12 +105,8 @@ final class MailboxEditorWindowController: NSWindowController, NSToolbarDelegate
         let contentController = NSViewController()
         contentController.view = content
         split.addSplitViewItem(NSSplitViewItem(viewController: contentController))
-        // The sidebar's width as last dragged, as MailMate remembers it; MailMate's 219 pt the first time.
-        let saved = UserDefaults.standard.object(forKey: "NSSplitView Subview Frames MailboxEditorSplit") != nil
-        split.splitView.autosaveName = "MailboxEditorSplit"
         split.splitView.identifier = .init("MailboxEditorSplit")
         window.contentViewController = split
-        if !saved { split.splitView.setPosition(219, ofDividerAt: 0) }
 
         let toolbar = NSToolbar(identifier: "MailboxEditor")
         toolbar.delegate = self
@@ -118,9 +114,14 @@ final class MailboxEditorWindowController: NSWindowController, NSToolbarDelegate
         toolbar.allowsUserCustomization = false
         window.toolbar = toolbar
         // The size as last left, MailMate's the first time. Installing the content resized the window,
-        // so the saved frame goes on after it.
+        // so the saved frame goes on after it, and split autosave after the window has its real width
+        // (macOS 12 otherwise clamps the sidebar to minimumThickness during the transient empty layout).
         if !window.setFrameUsingName("MailboxEditor") { window.setContentSize(NSSize(width: 1010, height: 607)) }
         window.setFrameAutosaveName("MailboxEditor")
+        window.layoutIfNeeded()
+        let saved = UserDefaults.standard.object(forKey: "NSSplitView Subview Frames MailboxEditorSplit") != nil
+        split.splitView.autosaveName = "MailboxEditorSplit"
+        if !saved { split.splitView.setPosition(219, ofDividerAt: 0) }
 
         sidebar.onSelect = { [weak self] node in self?.edit(node) }
         // Follows the main window's sidebar, which reloads with every store change (its sidebar copies that tree).
@@ -444,18 +445,20 @@ private final class EditorTabStrip: NSView, NSViewToolTipOwner {
     override func draw(_ dirtyRect: NSRect) {
         let selectedIndex = Tab.allCases.firstIndex(of: selected) ?? -10
         let h = hoverAmount
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let tone: CGFloat = dark ? 1 : 0
         if h > 0 {
-            NSColor(white: 1, alpha: 0.06 * h).setFill()
+            NSColor(white: tone, alpha: 0.06 * h).setFill()
             NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 183, height: 28), xRadius: 6, yRadius: 6).fill()
         }
         if selectedIndex >= 0 {
             // At rest the selection is the strip's hover fill; hovered, it brightens over the strip.
-            NSColor(white: 1, alpha: 0.06 * (1 - h) + 0.15 * h).setFill()
+            NSColor(white: tone, alpha: (dark ? 0.06 : 0.08) * (1 - h) + 0.15 * h).setFill()
             let rect = NSRect(x: Self.buttonX(selectedIndex), y: h, width: 45, height: 28 - 2 * h)
             NSBezierPath(roundedRect: rect, xRadius: 6 - h, yRadius: 6 - h).fill()
         }
         // A divider between each pair of buttons, except beside the selected one (as a segmented control).
-        NSColor(white: 1, alpha: 0.075 + 0.01 * h).setFill()
+        NSColor(white: tone, alpha: (dark ? 0.075 : 0.12) + 0.01 * h).setFill()
         for index in 1..<Tab.allCases.count where index != selectedIndex && index != selectedIndex + 1 {
             NSRect(x: Self.buttonX(index) - 1, y: 4, width: 1, height: 20).fill()
         }

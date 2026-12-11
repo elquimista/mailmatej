@@ -69,7 +69,9 @@ final class RulesPane: NSObject, EditorPane, NSOutlineViewDataSource, NSOutlineV
         scroll.autoresizingMask = [.height]
         let listBorder = NSBox()
         listBorder.boxType = .custom
-        listBorder.borderColor = NSColor(white: 1, alpha: 0.07)
+        listBorder.borderColor = NSColor(name: nil) {
+            $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.07) : NSColor(white: 0, alpha: 0.12)
+        }
         listBorder.fillColor = .clear
         listBorder.frame = NSRect(x: 20, y: 20, width: 210, height: view.bounds.height - 40)
         listBorder.autoresizingMask = [.height]
@@ -507,11 +509,12 @@ final class RulesButtonBar: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: 0.303, alpha: 1).setFill()  // shows as MailMate's 97
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        NSColor(white: dark ? 0.303 : 0.94, alpha: 1).setFill()  // dark: shows as MailMate's 97
         bounds.fill()
-        NSColor(white: 0.413, alpha: 1).setFill()  // the top edge, 123
+        NSColor(white: dark ? 0.413 : 0.78, alpha: 1).setFill()  // dark: the top edge, 123
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-        NSColor(white: 0.395, alpha: 1).setFill()  // the other edges and the dividers, 119
+        NSColor(white: dark ? 0.395 : 0.80, alpha: 1).setFill()  // dark: the other edges and the dividers, 119
         NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
         NSRect(x: 0, y: 0, width: 1, height: bounds.height).fill()
         NSRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
@@ -527,7 +530,8 @@ final class RulesButtonBar: NSView {
 private final class BarSegmentButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         if isHighlighted, isEnabled {
-            NSColor(white: 1, alpha: 0.16).setFill()
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            NSColor(white: dark ? 1 : 0, alpha: dark ? 0.16 : 0.10).setFill()
             NSRect(x: 1, y: 1, width: bounds.width - 2, height: bounds.height - 2).fill()
         }
         super.draw(dirtyRect)

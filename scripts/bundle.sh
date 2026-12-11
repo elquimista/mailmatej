@@ -27,8 +27,8 @@ case "$ARCH" in
   *) echo "error: unknown MMJ_ARCH '$ARCH' (expected universal, arm64, x86_64, or native)" >&2; exit 1 ;;
 esac
 
-swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product MailMateJ
-BIN="$(swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --show-bin-path)"
+swift build -c "$CONFIG" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --product MailMateJ
+BIN="$(swift build -c "$CONFIG" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)"
 
 APP="${MMJ_OUT:-build/$NAME.app}"
 rm -rf "$APP"

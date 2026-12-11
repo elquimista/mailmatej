@@ -237,9 +237,10 @@ private final class CompletionPanel: NSPanel {
 /// MailMate's list: dark (41,45,49 at 1x) inside a 1 pt near-black border.
 private final class CompletionBackground: NSView {
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(srgbRed: 38 / 255, green: 42 / 255, blue: 46 / 255, alpha: 1).setFill()
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (dark ? NSColor(srgbRed: 38 / 255, green: 42 / 255, blue: 46 / 255, alpha: 1) : .controlBackgroundColor).setFill()
         bounds.fill()
-        NSColor.black.withAlphaComponent(0.9).setStroke()
+        (dark ? NSColor.black.withAlphaComponent(0.9) : .separatorColor).setStroke()
         let border = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
         border.lineWidth = 1
         border.stroke()
