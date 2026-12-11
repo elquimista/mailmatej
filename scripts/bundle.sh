@@ -12,14 +12,25 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 if [ "$CONFIG" = "debug" ]; then
   NAME="MailMateJ Dev"; BUNDLE_ID="app.mailmatej.MailMateJ.dev"; ICON="AppIcon-Dev"
+  DEFAULT_ARCH="native"
 else
   NAME="MailMateJ"; BUNDLE_ID="app.mailmatej.MailMateJ"; ICON="AppIcon"
+  DEFAULT_ARCH="universal"
 fi
 
-swift build -c "$CONFIG" --product MailMateJ
-BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+ARCH="${MMJ_ARCH:-$DEFAULT_ARCH}"
+ARCH_FLAGS=()
+case "$ARCH" in
+  universal) ARCH_FLAGS=(--arch arm64 --arch x86_64) ;;
+  arm64|x86_64) ARCH_FLAGS=(--arch "$ARCH") ;;
+  native|"") ;;
+  *) echo "error: unknown MMJ_ARCH '$ARCH' (expected universal, arm64, x86_64, or native)" >&2; exit 1 ;;
+esac
 
-APP="build/$NAME.app"
+swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product MailMateJ
+BIN="$(swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --show-bin-path)"
+
+APP="${MMJ_OUT:-build/$NAME.app}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MailMateJ" "$APP/Contents/MacOS/MailMateJ"
