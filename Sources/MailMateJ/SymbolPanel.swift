@@ -1,3 +1,4 @@
+import MailStore
 import AppKit
 
 /// MailMate's Symbols panel (Symbol ▸ Custom…): the mailbox's symbol drawn large over a combo box of
@@ -125,7 +126,7 @@ final class SymbolPanel: NSPanel, NSComboBoxDataSource, NSComboBoxDelegate {
         static func debugPickSelectedRow() async {
             guard let panel = shared else { return }
             debugOpenList()
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.mmjSleep(for: .milliseconds(400))
             let list = NSApp.windows.first { $0.className.contains("ComboBox") && $0.isVisible }
             var views = list?.contentView.map { [$0] } ?? []
             var table: NSTableView?
@@ -142,9 +143,9 @@ final class SymbolPanel: NSPanel, NSComboBoxDataSource, NSComboBoxDelegate {
                     windowNumber: list.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                     pressure: type == .leftMouseDown ? 1 : 0)
                 if let event { NSApp.postEvent(event, atStart: false) }
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.mmjSleep(for: .milliseconds(100))
             }
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.mmjSleep(for: .milliseconds(300))
             let field = { panel.combo.stringValue.replacingOccurrences(of: "\u{FFFC}", with: "<attachment>").replacingOccurrences(of: "\t", with: "<tab>") }
             NSLog("MMJ symbol pick: clicked row \(table.selectedRow), field \(field())")
             panel.applyButton.performClick(nil)

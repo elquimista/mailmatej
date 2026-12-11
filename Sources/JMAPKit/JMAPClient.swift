@@ -202,9 +202,9 @@ public actor JMAPClient {
             }
             let pinger = Task {
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(30))
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
                     guard !Task.isCancelled else { return }
-                    if await Self.ping(task, timeout: .seconds(20)) {
+                    if await Self.ping(task, timeoutSeconds: 20) {
                         continuation.yield(.alive)
                     } else {
                         task.cancel(with: .goingAway, reason: nil)  // Dead connection; ends the receiver too.
@@ -220,14 +220,14 @@ public actor JMAPClient {
         }
     }
 
-    /// Sends a WebSocket ping; true if the pong arrives within `timeout`.
-    private static func ping(_ task: URLSessionWebSocketTask, timeout: Duration) async -> Bool {
+    /// Sends a WebSocket ping; true if the pong arrives within `timeoutSeconds`.
+    private static func ping(_ task: URLSessionWebSocketTask, timeoutSeconds: Double) async -> Bool {
         let result = PongResult()
         task.sendPing { error in result.set(error == nil) }
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, timeoutSeconds) * 1_000_000_000.0)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
             if let answered = result.value { return answered }
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
         return false
     }

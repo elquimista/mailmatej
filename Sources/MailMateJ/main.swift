@@ -1,3 +1,4 @@
+import MailStore
 import AppKit
 import JMAPKit
 import MailSync
@@ -8,7 +9,7 @@ let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as
 
 /// How long after the process started each step of launching was done, in the system log (category
 /// "launch"), so a slow launch can be looked into; with MMJ_DEBUG_LAUNCH, on the console too.
-let launchStarted = ContinuousClock.now
+let launchStarted = MonotonicClock.now
 private let launchLogger = Logger(subsystem: "app.mailmatej", category: "launch")
 #if DEBUG
     /// MMJ_DEBUG_LAUNCH_SLEEP="<stage>:<seconds>": that long a pause at a stage of launching ("main",
@@ -78,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         guard let windowController else { return }
         windowController.showWindow(nil)
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         launchLog("window shown")
         SoftwareUpdater.shared.start()
         #if DEBUG
@@ -102,11 +103,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         private func startWriteWaitProbe() {
             final class Waits: @unchecked Sendable {
                 var all: [Double] = []
-                var reported = ContinuousClock.now
+                var reported = MonotonicClock.now
             }
             let (store, waits) = (AppModel.shared.store, Waits())
             Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
-                let start = ContinuousClock.now
+                let start = MonotonicClock.now
                 store.dbPool.writeWithoutTransaction { _ in }
                 let ms = Double(start.duration(to: .now).components.attoseconds) / 1e15 + Double(start.duration(to: .now).components.seconds) * 1000
                 waits.all.append(ms)
@@ -124,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         private func scheduleDebugSnapshot() {
             guard let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"] else { return }
             Task {
-                try? await Task.sleep(for: .seconds(Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_DELAY"] ?? "4") ?? 4))
+                try? await Task.mmjSleep(for: .seconds(Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_DELAY"] ?? "4") ?? 4))
                 // MMJ_DEBUG_COUNT_CHOICE="key=kind,key=inherit": Displayed Count choices, timed (see debugChooseCount).
                 for (index, choice) in (ProcessInfo.processInfo.environment["MMJ_DEBUG_COUNT_CHOICE"]?.split(separator: ",") ?? []).enumerated() {
                     let parts = choice.split(separator: "=").map(String.init)
@@ -133,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let key = ProcessInfo.processInfo.environment["MMJ_DEBUG_DUPLICATE"] {
                     windowController?.debugDuplicateSidebar(key)
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_TINTS"] != nil {
                     NSLog("MMJ selected tints: \(windowController?.debugListSelectedTints ?? "-")")
@@ -141,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // MMJ_DEBUG_ABOUT=<png>: About MailMateJ opened and its panel captured.
                 if let path = ProcessInfo.processInfo.environment["MMJ_DEBUG_ABOUT"] {
                     (NSApp.delegate as? AppDelegate)?.showAbout(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     let mainWindow = windowController?.window
                     if let panel = NSApp.windows.first(where: { $0.isVisible && $0 !== mainWindow && $0.title.isEmpty && $0.frame.width < 600 }) {
                         let capture = Process()
@@ -160,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         if let credits = panel.contentView.flatMap(textView(in:)) {
                             credits.scrollToEndOfDocument(nil)
-                            try? await Task.sleep(for: .milliseconds(400))
+                            try? await Task.mmjSleep(for: .milliseconds(400))
                             let end = Process()
                             end.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                             end.arguments = ["-x", "-o", "-l\(panel.windowNumber)", path.replacingOccurrences(of: ".png", with: "-end.png")]
@@ -189,17 +190,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_INACTIVE_FOCUS"] == "list" { windowController?.debugFocusList() }
                     NSLog("MMJ inactive: waiting for focus")
                     var waited = 0
-                    while !NSApp.isActive && waited < 300 { try? await Task.sleep(for: .milliseconds(100)); waited += 1 }
+                    while !NSApp.isActive && waited < 300 { try? await Task.mmjSleep(for: .milliseconds(100)); waited += 1 }
                     main.makeKeyAndOrderFront(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     step("active")
                     NSLog("MMJ inactive: waiting to lose focus")
                     waited = 0
-                    while NSApp.isActive && waited < 300 { try? await Task.sleep(for: .milliseconds(100)); waited += 1 }
-                    try? await Task.sleep(for: .milliseconds(400))
+                    while NSApp.isActive && waited < 300 { try? await Task.mmjSleep(for: .milliseconds(100)); waited += 1 }
+                    try? await Task.mmjSleep(for: .milliseconds(400))
                     step("inactive")
                     windowController?.debugRefreshSidebarStatuses()
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                     step("refreshed")
                 }
                 // MMJ_DEBUG_RENAME="<key>|<name>[|rebuild]": renames as typed while the rows refresh.
@@ -207,15 +208,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     spec.count >= 2
                 {
                     windowController?.debugRenameSidebar(spec[0], to: spec[1], rebuild: spec.count > 2)
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_PROGRESS"] != nil {
                     windowController?.debugShowProgress()
-                    try? await Task.sleep(for: .milliseconds(700))
+                    try? await Task.mmjSleep(for: .milliseconds(700))
                 }
                 if let column = ProcessInfo.processInfo.environment["MMJ_DEBUG_SORT"] {
                     windowController?.debugSort(column: column)  // as a click on its header
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_EMPTY"] {
                     // "<sidebar keys>[|erase|read]": logs their Mark All Read and Empty items; erase or read
@@ -224,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     for key in parts[0].split(separator: ",").map(String.init) {
                         windowController?.debugEmpty(key: key, choose: parts.count > 1 ? parts[1] : nil)
                     }
-                    try? await Task.sleep(for: .seconds(4))
+                    try? await Task.mmjSleep(for: .seconds(4))
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_REDIRECT"] {
                     // "<account id>|<subject>|<address>": redirects that message there, as a rule's Redirect does.
@@ -258,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let ref = (try? model.store.refs(ids: [messageId]))?.first
                     else { return NSLog("MMJ flags: no message “\(parts[1])”") }
                     for step in parts[2].split(separator: ",").map(String.init) {
-                        let started = ContinuousClock.now
+                        let started = MonotonicClock.now
                         defer { NSLog("MMJ flags step \(step) took \(started.duration(to: .now))") }
                         do {
                             switch step {
@@ -279,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             case "report":
                                 NSLog("MMJ flags \(ref.remoteId): \((try? model.store.keywords(messageId: messageId))?.sorted() ?? [])")
                             case let wait where wait.hasPrefix("wait="):
-                                try? await Task.sleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
+                                try? await Task.mmjSleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
                             default: NSLog("MMJ flags: no step \(step)")
                             }
                         } catch {
@@ -371,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 await model.coordinatorForDebug.debugExpireUploads(accountId: id, aged: step == "age")
                                 NSLog("MMJ compose: uploads \(step == "age" ? "aged two hours" : "gone from the server")")
                             case let wait where wait.hasPrefix("wait="):
-                                try? await Task.sleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
+                                try? await Task.mmjSleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
                             default: NSLog("MMJ compose: no step \(step)")
                             }
                         } catch {
@@ -390,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let kind: ComposeKind = parts[0] == "reply" ? .reply : parts[0] == "forward" ? .forward : .new
                     let id = Int64(parts[1]) ?? (try? AppModel.shared.store.messageIDs(scope: .account(parts[1])).first) ?? nil
                     AppModel.shared.compose(kind, messageId: id, window: nil)
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                     let compose = ComposeWindowController.debugNewest
                     var shot = 0
                     for step in parts[2].split(separator: ",").map(String.init) {
@@ -421,10 +422,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         case "send": compose?.sendMessage(nil)
                         case let kind where kind.hasPrefix("paste="): compose?.debugPaste(String(kind.dropFirst(6)))
                         case "markdown", "plain": compose?.debugFormat(markdown: step == "markdown")
-                        case let wait where wait.hasPrefix("wait="): try? await Task.sleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
+                        case let wait where wait.hasPrefix("wait="): try? await Task.mmjSleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
                         default: NSLog("MMJ sigcompose: no step \(step)")
                         }
-                        try? await Task.sleep(for: .milliseconds(300))
+                        try? await Task.mmjSleep(for: .milliseconds(300))
                     }
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_OFFLINE"] {
@@ -457,9 +458,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         case "online": await model.debugRestartSignIn(accountId: id, expired: false)
                         case "flag":
                             windowController?.debugSelectSidebar(key: inbox)
-                            try? await Task.sleep(for: .seconds(2))
+                            try? await Task.mmjSleep(for: .seconds(2))
                             windowController?.debugSelectNextMessage()
-                            try? await Task.sleep(for: .seconds(1))
+                            try? await Task.mmjSleep(for: .seconds(1))
                             windowController?.debugPerform("flag")
                         case "report":
                             let status = model.statuses[id]
@@ -476,7 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 capture.waitUntilExit()
                             }
                         case let wait where wait.hasPrefix("wait="):
-                            try? await Task.sleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
+                            try? await Task.mmjSleep(for: .seconds(Double(wait.dropFirst(5)) ?? 1))
                         default: NSLog("MMJ offline: no step \(step)")
                         }
                     }
@@ -491,7 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_SIDEBAR_MOVE"] {
                     windowController?.debugMoveSidebar(spec)
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                 }
                 if let key = ProcessInfo.processInfo.environment["MMJ_DEBUG_COLOR_MENU"] {
                     windowController?.debugCaptureColorMenu(key: key, path: path.replacingOccurrences(of: ".png", with: "-colors.png"))
@@ -501,11 +502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let key = ProcessInfo.processInfo.environment["MMJ_DEBUG_NEW_SMART_IN"] {
                     windowController?.debugNewSmartMailbox(inside: key)  // as its New Smart Mailbox does
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 if let key = ProcessInfo.processInfo.environment["MMJ_DEBUG_SELECT"] {
                     windowController?.debugSelectSidebar(key: key)  // e.g. account.dev-carol
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 // MMJ_DEBUG_COLUMNS="@unified.sent;To;@unified.inbox;…": selects a mailbox (@key) or runs a
                 // header menu item, logging the shown columns and the menu after each step.
@@ -513,7 +514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var menu: [String] = []
                     if step.hasPrefix("@") {
                         windowController?.debugSelectSidebar(key: String(step.dropFirst()))
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         menu = windowController?.debugHeaderMenu(run: nil) ?? []
                     } else {
                         menu = windowController?.debugHeaderMenu(run: String(step)) ?? []
@@ -522,30 +523,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSLog("MMJ column menu: \(menu.joined(separator: " | "))")
                 }
                 if let id = Int64(ProcessInfo.processInfo.environment["MMJ_DEBUG_DELETE_SMART"] ?? "") {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     AppModel.shared.deleteSmartMailbox(id: id)  // as Delete Mailbox does
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 NSLog("MMJ inbox badge before: \(windowController?.debugInboxBadge ?? -1)")
                 if let steps = Int(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_STEPS"] ?? "") {
                     for _ in 0..<steps {
                         windowController?.debugSelectNextMessage()
-                        try? await Task.sleep(for: .milliseconds(400))
+                        try? await Task.mmjSleep(for: .milliseconds(400))
                     }
                 }
                 if let row = Int(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_SELECT_ROW"] ?? "") {
                     windowController?.debugSelectRow(row)
-                    try? await Task.sleep(for: .milliseconds(400))
+                    try? await Task.mmjSleep(for: .milliseconds(400))
                 }
                 // MMJ_SNAPSHOT_ROUNDTRIP=<sidebar key>: switch to that mailbox and back before the snapshot.
                 if let row = Int(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_CORR_ROW"] ?? "") {
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.mmjSleep(for: .milliseconds(600))
                     windowController?.debugSelectCorrespondence(row: row)
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.mmjSleep(for: .milliseconds(600))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_CORR_DESELECT"] != nil {  // as a click on its blank area
                     windowController?.debugDeselectCorrespondence()
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.mmjSleep(for: .milliseconds(600))
                 }
                 // MMJ_DEBUG_SELECT_SUBJECT="<subject>|<subject>…": selects each in turn, logging its attachment rows.
                 // With MMJ_DEBUG_BADGES, the badges too: 80 ms after (an unread one just marked read) and once settled.
@@ -553,10 +554,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 for subject in ProcessInfo.processInfo.environment["MMJ_DEBUG_SELECT_SUBJECT"]?.split(separator: "|") ?? [] {
                     windowController?.debugSelect(subject: String(subject))
                     if badges {
-                        try? await Task.sleep(for: .milliseconds(80))
+                        try? await Task.mmjSleep(for: .milliseconds(80))
                         NSLog("MMJ badges after 80 ms: \(windowController?.debugSidebarBadges ?? "")")
                     }
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                     NSLog("MMJ attachment rows: \(windowController?.debugAttachmentRows ?? [])")
                     if badges { NSLog("MMJ badges settled: \(windowController?.debugSidebarBadges ?? "")") }
                 }
@@ -564,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // The Correspondence pane's rows every second, to see it follow new mail.
                     for _ in 0..<seconds {
                         NSLog("MMJ correspondence: \(windowController?.debugCorrespondenceThreads ?? "-")")
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                     }
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_ATTACHMENT_TIMING"] != nil {
@@ -579,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else if let key = keys[step] {
                         windowController?.debugAttachment(click: nil, key: key)
                     }
-                    try? await Task.sleep(for: .milliseconds(300))
+                    try? await Task.mmjSleep(for: .milliseconds(300))
                     NSLog("MMJ attachments after \(step): \(windowController?.debugAttachmentRows ?? [])")
                 }
                 if let path = ProcessInfo.processInfo.environment["MMJ_DEBUG_SWATCHES"] {
@@ -604,7 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let role = ProcessInfo.processInfo.environment["MMJ_DEBUG_COPY_ROW0"] {
                     windowController?.debugCopy(row: 0, role: role)  // the first row's message into that mailbox too
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.mmjSleep(for: .seconds(3))
                     NSLog("MMJ source: \(windowController?.debugSource(row: 0) ?? "-")")
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_MAILBOX_MENUBAR"] != nil,
@@ -649,7 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Searches, ";"-separated ("" clears), logging the list after each.
                     for text in steps.split(separator: ";", omittingEmptySubsequences: false) {
                         windowController?.debugSearch(String(text))
-                        try? await Task.sleep(for: .seconds(2))
+                        try? await Task.mmjSleep(for: .seconds(2))
                         NSLog("MMJ search \"\(text)\": \(windowController?.debugListState ?? "-")")
                         if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"], let window = windowController?.window {
                             let capture = Process()
@@ -671,13 +672,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         controller.goToMailbox(nil)
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
                         NSLog("MMJ goto \(round): picker up in \(ms) ms, footer \(MailboxPicker.debugFooter)")
-                        try? await Task.sleep(for: .milliseconds(400))
+                        try? await Task.mmjSleep(for: .milliseconds(400))
                         NSLog("MMJ goto \(round): footer after 0.4 s \(MailboxPicker.debugFooter)")
                         MailboxPicker.debugStep(1)
-                        try? await Task.sleep(for: .milliseconds(400))
+                        try? await Task.mmjSleep(for: .milliseconds(400))
                         NSLog("MMJ goto \(round): ↓ footer \(MailboxPicker.debugFooter)")
                         MailboxPicker.debugClose()
-                        try? await Task.sleep(for: .milliseconds(300))
+                        try? await Task.mmjSleep(for: .milliseconds(300))
                     }
                 }
                 if let steps = ProcessInfo.processInfo.environment["MMJ_DEBUG_RESULT"] {
@@ -685,7 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSLog("MMJ result before: \(windowController?.debugListState ?? "-")")
                     for step in steps.split(separator: ",") {
                         windowController?.debugResult(String(step))
-                        try? await Task.sleep(for: .seconds(2))
+                        try? await Task.mmjSleep(for: .seconds(2))
                         NSLog("MMJ result \(step): \(windowController?.debugListState ?? "-")")
                         if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"], let number = windowController?.window?.windowNumber {
                             let capture = Process()
@@ -701,12 +702,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
                     let items = windowController?.debugContextMenu(row: Int(parts[0]) ?? 0, run: parts.count > 1 ? parts[1] : nil)
                     NSLog("MMJ context menu: \(items ?? [])")
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.mmjSleep(for: .seconds(3))
                     NSLog("MMJ source after: \(windowController?.debugSource(row: 0) ?? "-")")
                 }
                 if let text = ProcessInfo.processInfo.environment["MMJ_DEBUG_HOVER_LINK"] {
                     await windowController?.debugHoverLink(containing: text)
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                 }
                 if let steps = ProcessInfo.processInfo.environment["MMJ_DEBUG_UPDATE_STEPS"] {
                     // Check for Update driven as a user would ("check,wait=<s>,press=<button>,…"), the update
@@ -715,11 +716,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if step == "check" {
                             SoftwareUpdater.shared.check(userInitiated: true)
                         } else if step.hasPrefix("wait=") {
-                            try? await Task.sleep(for: .seconds(Double(step.dropFirst(5)) ?? 1))
+                            try? await Task.mmjSleep(for: .seconds(Double(step.dropFirst(5)) ?? 1))
                         } else if step.hasPrefix("press=") {
                             SoftwareUpdater.shared.debugWindow?.debugPress(String(step.dropFirst(6)))
                         }
-                        try? await Task.sleep(for: .milliseconds(700))
+                        try? await Task.mmjSleep(for: .milliseconds(700))
                         let window = SoftwareUpdater.shared.debugWindow
                         NSLog("MMJ update \(step): \(window?.debugText ?? "no window")")
                         if let number = window?.window?.windowNumber, let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"] {
@@ -735,20 +736,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let html = try? String(contentsOfFile: file, encoding: .utf8)
                 {
                     windowController?.debugRender(html: html)
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_LAYOUT"] != nil {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     NSLog("MMJ message layout: \(windowController?.debugMessageLayout ?? "-")")
                 }
                 if ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_LOAD_REMOTE"] != nil {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     windowController?.debugLoadRemote()
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.mmjSleep(for: .seconds(3))
                 }
                 if let points = Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_SCROLL_MESSAGE"] ?? "") {
                     windowController?.debugScrollMessage(by: points)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 // MMJ_SNAPSHOT_SCROLL=<points>[,<points>…]: scroll the list by each in turn, as the wheel would
                 // (h<points>: the window that much taller, or shorter, at its bottom edge, as dragging it would;
@@ -769,23 +770,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else if let points = Double(step) {
                         windowController?.debugScrollList(by: points)
                     }
-                    try? await Task.sleep(for: .milliseconds(400))
+                    try? await Task.mmjSleep(for: .milliseconds(400))
                 }
                 if let key = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_ROUNDTRIP"] {
                     writeSnapshot(of: windowController?.window, to: path.replacingOccurrences(of: ".png", with: "-before.png"))
                     windowController?.debugSelectSidebar(key: key)
                     // MMJ_SNAPSHOT_AWAY=<seconds>: stay there that long (e.g. for mail to arrive meanwhile).
-                    try? await Task.sleep(for: .seconds(Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_AWAY"] ?? "1") ?? 1))
+                    try? await Task.mmjSleep(for: .seconds(Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_AWAY"] ?? "1") ?? 1))
                     windowController?.debugSelectSidebar(key: "unified.inbox")
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 // MMJ_SNAPSHOT_SETTLE=<seconds>: wait after the scripted actions (e.g. for mail to arrive).
                 if let settle = Double(ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_SETTLE"] ?? "") {
-                    try? await Task.sleep(for: .seconds(settle))
+                    try? await Task.mmjSleep(for: .seconds(settle))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_FOCUS_SIDEBAR"] != nil {
                     windowController?.debugFocusSidebar()
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_MENU"] != nil, let controller = windowController {
                     await controller.debugType("n")  // Brings the window forward with a message selected.
@@ -800,7 +801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let mode = ProcessInfo.processInfo.environment["MMJ_DEBUG_HEADER"] {
                     windowController?.debugHeader(toggle: mode == "toggle")
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_STACK"], let controller = windowController {
                     await debugStack(controller, rows: spec)
@@ -847,7 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             NSLog("MMJ picker rows: \(MailboxPicker.debugFirstRows) frame \(NSStringFromRect(MailboxPicker.debugPanel?.frame ?? .zero)) content \(NSStringFromRect(MailboxPicker.debugPanel?.contentLayoutRect ?? .zero))")
                             // As a click in the main window would: does the picker stay in front?
                             windowController?.window?.makeKeyAndOrderFront(nil)
-                            try? await Task.sleep(for: .milliseconds(300))
+                            try? await Task.mmjSleep(for: .milliseconds(300))
                             let panel = MailboxPicker.debugPanel
                             let order = NSApp.orderedWindows.map { $0 === panel ? "picker" : $0 === windowController?.window ? "main" : "other" }
                             NSLog("MMJ picker after main window front: visible=\(panel?.isVisible ?? false) level=\(panel?.level.rawValue ?? -1) order=\(order)")
@@ -855,29 +856,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             NSLog("MMJ quit requested with \(AppModel.shared?.pendingWork ?? -1) changes under way")
                             NSApp.terminate(nil)  // as ⌘Q
                         } else if part.hasPrefix("|wait:"), let seconds = Double(part.dropFirst(6)) {
-                            try? await Task.sleep(for: .seconds(seconds))  // e.g. to take the server down meanwhile
+                            try? await Task.mmjSleep(for: .seconds(seconds))  // e.g. to take the server down meanwhile
                         } else if part.hasPrefix("|") {
                             // "|filter" chooses the first match; "|filter>Name" makes a submailbox Name inside it.
                             let spec = part.dropFirst().split(separator: ">", maxSplits: 1).map(String.init)
                             MailboxPicker.debugChoose(  // "+" stands for a space in the filter
                                 filter: spec[0].replacingOccurrences(of: "+", with: " "), create: spec.count > 1 ? spec[1] : nil)
-                            try? await Task.sleep(for: .seconds(1))
+                            try? await Task.mmjSleep(for: .seconds(1))
                         } else {
                             await windowController?.debugType(String(part))
                         }
-                        try? await Task.sleep(for: .milliseconds(800))
+                        try? await Task.mmjSleep(for: .milliseconds(800))
                     }
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_GMAIL_REMOTE_CHANGE"] {
                     // "accountId|subject": waits for the watch to connect, then changes it in Gmail directly.
                     let parts = spec.split(separator: "|", maxSplits: 1).map(String.init)
-                    try? await Task.sleep(for: .seconds(10))
+                    try? await Task.mmjSleep(for: .seconds(10))
                     await AppModel.shared.debugRemoteReadChange(accountId: parts[0], subject: parts[1])
                 }
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_GMAIL_ARRIVAL"] {
                     // "accountId" or "accountId|count": test mail added in Gmail, timed until it shows here.
                     let parts = spec.split(separator: "|").map(String.init)
-                    try? await Task.sleep(for: .seconds(10))  // the watch connects first
+                    try? await Task.mmjSleep(for: .seconds(10))  // the watch connects first
                     await AppModel.shared.debugRemoteArrival(accountId: parts[0], count: parts.count > 1 ? Int(parts[1]) ?? 1 : 1)
                 }
                 if let accountId = ProcessInfo.processInfo.environment["MMJ_DEBUG_GMAIL_IMAP"] {
@@ -924,9 +925,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 } else {
                                     model.copyAcrossAccounts((try? model.store.refs(ids: [id])) ?? [], toMailboxId: target.id)
                                 }
-                                try? await Task.sleep(for: .seconds(4))
+                                try? await Task.mmjSleep(for: .seconds(4))
                                 model.sync(accountId: target.accountId)
-                                try? await Task.sleep(for: .seconds(6))
+                                try? await Task.mmjSleep(for: .seconds(6))
                                 NSLog("MMJ message actions after \(action): copied")
                                 continue
                             }
@@ -935,17 +936,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     .first(where: { $0.name == action.dropFirst(7) && $0.accountId == accountId })
                             {
                                 model.perform(.move(toMailboxId: target.id), on: [id]) { _ in false }
-                                try? await Task.sleep(for: .seconds(4))
+                                try? await Task.mmjSleep(for: .seconds(4))
                                 model.sync(accountId: accountId)
-                                try? await Task.sleep(for: .seconds(6))
+                                try? await Task.mmjSleep(for: .seconds(6))
                                 NSLog("MMJ message actions after \(action): \(state(id))")
                                 continue
                             }
                             guard let message else { continue }
                             model.perform(message, on: [id]) { _ in false }
-                            try? await Task.sleep(for: .seconds(4))
+                            try? await Task.mmjSleep(for: .seconds(4))
                             model.sync(accountId: accountId)
-                            try? await Task.sleep(for: .seconds(6))
+                            try? await Task.mmjSleep(for: .seconds(6))
                             NSLog("MMJ message actions after \(action): \(state(id))")
                         }
                     } else {
@@ -960,10 +961,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     for name in actions.split(separator: ",") {
                         windowController?.debugPerform(String(name))
                         if badges {
-                            try? await Task.sleep(for: .milliseconds(80))
+                            try? await Task.mmjSleep(for: .milliseconds(80))
                             NSLog("MMJ badges 80 ms after \(name): \(windowController?.debugSidebarBadges ?? "")")
                         }
-                        try? await Task.sleep(for: .seconds(gap))
+                        try? await Task.mmjSleep(for: .seconds(gap))
                         NSLog("MMJ after \(name): selection \(windowController?.debugSelection ?? [])")
                         if badges { NSLog("MMJ badges settled after \(name): \(windowController?.debugSidebarBadges ?? "")") }
                     }
@@ -971,28 +972,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // MMJ_DEBUG_SEND=1 (with MMJ_DEBUG_ACTIONS opening a compose window): fill it from MMJ_DEBUG_*,
                 // send it (unless MMJ_DEBUG_NOSEND) and snapshot it to <snapshot>-compose.png.
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_SEND"] != nil {
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                     ComposeWindowController.debugSendFrontmost(ProcessInfo.processInfo.environment)
                     if let count = Int(ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB"] ?? ""),
                         let window = ComposeWindowController.debugSnapshotFrontmost()
                     { debugLogTabOrder(in: window, count: count) }
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                     writeSnapshot(of: ComposeWindowController.debugSnapshotFrontmost(), to: path.replacingOccurrences(of: ".png", with: "-compose.png"))
                     // Also a real screen capture of just that window (what the display shows); it takes the
                     // focus, so not with MMJ_DEBUG_NO_ACTIVATE.
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_NO_ACTIVATE"] == nil,
                         let number = ComposeWindowController.debugSnapshotFrontmost()?.windowNumber
                     {
-                        NSApp.activate()
+                        NSApp.activate(ignoringOtherApps: true)
                         ComposeWindowController.debugSnapshotFrontmost()?.makeKeyAndOrderFront(nil)
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                         let capture = Process()
                         capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                         capture.arguments = ["-x", "-o", "-l\(number)", path.replacingOccurrences(of: ".png", with: "-screen.png")]
                         try? capture.run()
                         capture.waitUntilExit()
                     }
-                    try? await Task.sleep(for: .seconds(4))
+                    try? await Task.mmjSleep(for: .seconds(4))
                 }
                 if let subject = ProcessInfo.processInfo.environment["MMJ_DEBUG_OPEN_DRAFT"] {
                     // Opens the draft with this subject as a double-click on it does, then logs the window.
@@ -1001,10 +1002,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let id {
                         AppModel.shared.openDraft(messageId: id, window: windowController?.window)
                         if ProcessInfo.processInfo.environment["MMJ_DEBUG_OPEN_TWICE"] != nil {
-                            try? await Task.sleep(for: .seconds(2))
+                            try? await Task.mmjSleep(for: .seconds(2))
                             AppModel.shared.openDraft(messageId: id, window: windowController?.window)
                         }
-                        try? await Task.sleep(for: .seconds(3))
+                        try? await Task.mmjSleep(for: .seconds(3))
                         ComposeWindowController.debugLogFrontmost()
                         if let action = ProcessInfo.processInfo.environment["MMJ_DEBUG_DRAFT_THEN"] {
                             await ComposeWindowController.debugEditThen(action, text: "\nMore text.")
@@ -1018,7 +1019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 {
                     // Quits as ⌘Q would, then captures the compose window (its prompt, if any).
                     NSApp.terminate(nil)
-                    try? await Task.sleep(for: .seconds(1.5))
+                    try? await Task.mmjSleep(for: .seconds(1.5))
                     let capture = Process()
                     capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                     capture.arguments = ["-x", "-o", "-l\(window.windowNumber)", path.replacingOccurrences(of: ".png", with: "-quit.png")]
@@ -1028,7 +1029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_ATTACHMENTS"] != nil {
                     await windowController?.debugCheckAttachments()
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_RAW"] != nil {
                     await windowController?.debugCheckRawMessage()
@@ -1050,42 +1051,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let keys = ProcessInfo.processInfo.environment["MMJ_DEBUG_EXPAND"] {
                     for key in keys.split(separator: ",") { windowController?.debugExpandSidebar(key: String(key)) }
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                 }
                 NSLog("MMJ correspondence \(windowController?.debugCorrespondenceThreads ?? "")")
                 if let mode = ProcessInfo.processInfo.environment["MMJ_DEBUG_COLLAPSE"] {
                     windowController?.debugCollapseFirstThread(expand: mode != "collapse")
                     if mode == "fold" {
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                         windowController?.debugOpenFirstBranch()
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                         if ProcessInfo.processInfo.environment["MMJ_DEBUG_LEFT"] != nil {
                             await windowController?.debugLeftArrows(fromRow: 2, times: 3)
                         }
                     }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                 }
                 NSLog("MMJ inbox badge after: \(windowController?.debugInboxBadge ?? -1)")
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_BACK"] != nil {
                     NSLog("MMJ before back: selected \(windowController?.debugSelection ?? [])")
                     windowController?.goBack(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     NSLog("MMJ after back: selected \(windowController?.debugSelection ?? [])")
                     windowController?.goForward(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     NSLog("MMJ after forward: selected \(windowController?.debugSelection ?? [])")
                 }
                 var target = windowController?.window
                 if ProcessInfo.processInfo.environment["MMJ_DEBUG_NEW_SMART"] != nil {
                     windowController?.newSmartMailbox(nil)
-                    try? await Task.sleep(for: .seconds(1.5))
+                    try? await Task.mmjSleep(for: .seconds(1.5))
                     target = NSApp.windows.first { $0.windowController is MailboxEditorWindowController } ?? target
                 }
                 // MMJ_SNAPSHOT_EDITOR="<sidebar key>|<tab>": the mailbox editor on that mailbox and tab.
                 if let spec = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_EDITOR"] {
                     let parts = spec.split(separator: "|").map(String.init)
                     MailboxEditorWindowController.show(key: parts[0], model: AppModel.shared, over: target)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     if parts.count > 1 { MailboxEditorWindowController.debugShow(tab: parts[1]) }
                     if let width = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_WIDTH"] ?? ""),
                         let editor = NSApp.windows.first(where: { $0.windowController is MailboxEditorWindowController })
@@ -1093,29 +1094,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         var frame = editor.frame
                         frame.size.width = width
                         editor.setFrame(frame, display: true)  // as dragging its edge would
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     // MMJ_DEBUG_EDITOR_REOPEN=<width>: closes the editor, opens it again and drags it to that width.
                     if let width = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_REOPEN"] ?? ""),
                         let editor = NSApp.windows.first(where: { $0.windowController is MailboxEditorWindowController })
                     {
                         editor.performClose(nil)
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         MailboxEditorWindowController.show(key: parts[0], model: AppModel.shared, over: target)
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         let editors = NSApp.windows.filter { $0.windowController is MailboxEditorWindowController }
                         if let again = editors.first(where: \.isVisible) {
                             NSLog("MMJ editor reopened at \(again.frame.size), autosave \"\(again.frameAutosaveName)\", \(editors.count) editor window(s)")
                             var frame = again.frame
                             frame.size.width = width
                             again.setFrame(frame, display: true)
-                            try? await Task.sleep(for: .milliseconds(500))
+                            try? await Task.mmjSleep(for: .milliseconds(500))
                         }
                     }
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_HOVER"] != nil { MailboxEditorWindowController.debugHoverTabs() }
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_TIPS"] != nil { MailboxEditorWindowController.debugLogToolTips() }
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_MAILBOX_MENU"] != nil {
-                        try? await Task.sleep(for: .seconds(1))  // "is" suggestions are read off the main thread
+                        try? await Task.mmjSleep(for: .seconds(1))  // "is" suggestions are read off the main thread
                         MailboxEditorWindowController.debugDumpMailboxMenu()
                     }
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_DUP_UNGROUP"] != nil { MailboxEditorWindowController.debugDuplicateAndUngroup() }
@@ -1124,11 +1125,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_PRESS_ADD"] != nil { MailboxEditorWindowController.debugPressAddRule() }
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_ADD_RULE"] != nil {
                         MailboxEditorWindowController.debugClickAddRule()
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     if let row = Int(ProcessInfo.processInfo.environment["MMJ_DEBUG_RULE_ROW"] ?? "") {
                         MailboxEditorWindowController.debugSelectRule(row: row)
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     // MMJ_DEBUG_RULE_CONDITIONS=<n>: that many more conditions on the rule shown: the editors
                     // scroll between the description and the buttons (captured at the top and the end); reverted.
@@ -1136,10 +1137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let rules = MailboxEditorWindowController.debugRules
                     {
                         NSLog("MMJ rule layout: \(rules.debugAddConditions(count))")
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         capture(MailboxEditorWindowController.debugWindow, "rules")
                         rules.debugScrollToEnd()
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         capture(MailboxEditorWindowController.debugWindow, "rules-end")
                         rules.debugRevert()
                         NSLog("MMJ rule layout after Revert: \(rules.debugAddConditions(0))")
@@ -1156,12 +1157,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_MOVE"] {
                         MailboxEditorWindowController.debugMoveSidebar(spec)  // dragging in the editor's sidebar
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                         NSLog("MMJ main sidebar after editor move: \(windowController?.debugSidebarOrder ?? "-")")
                     }
                     if let width = ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_SIDEBAR"] {
                         MailboxEditorWindowController.debugSidebarWidth(set: Double(width).map { CGFloat($0) })
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     // MMJ_DEBUG_EDITOR_TOGGLE="main:<key>;editor:<key>": opens or closes a row in either sidebar, as its
                     // triangle does, logging the rows open in both after each.
@@ -1172,25 +1173,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         for step in steps.split(separator: ";") {
                             let parts = step.split(separator: ":", maxSplits: 1).map(String.init)
                             (parts[0] == "main" ? main : editor)?.debugToggle(key: parts[1])
-                            try? await Task.sleep(for: .milliseconds(600))
+                            try? await Task.mmjSleep(for: .milliseconds(600))
                             NSLog("MMJ open rows after \(step): main [\(main?.debugOpenRows ?? "-")] editor [\(editor?.debugOpenRows ?? "-")]; selected: main \(main?.selectedNode?.key ?? "-"), editor \(editor?.selectedNode?.key ?? "-")")
                         }
                     }
                     if let steps = ProcessInfo.processInfo.environment["MMJ_DEBUG_DRAG_ROWS"] {
                         MailboxEditorWindowController.debugDrag(steps)  // "from:x:y;..." in the editor
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     if let text = ProcessInfo.processInfo.environment["MMJ_DEBUG_TYPE_ADD"] {
                         MailboxEditorWindowController.debugTypeThenAdd(text)  // type into a condition, then its ⊕
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                     }
                     if let points = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_EDITOR_SCROLL"] ?? "") {
                         MailboxEditorWindowController.debugScrollSidebar(by: points)
                     }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     if parts.count > 2 {
                         MailboxEditorWindowController.debugAddRow(text: parts[2])
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                     }
                     target = NSApp.windows.first { $0.windowController is MailboxEditorWindowController }
                 }
@@ -1204,7 +1205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         SettingsWindowController.shared.show()
                     }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     target = SettingsWindowController.shared.window?.attachedSheet ?? SettingsWindowController.shared.window
                     if let steps = ProcessInfo.processInfo.environment["MMJ_DEBUG_SETTINGS_SWITCH"],
                         let number = SettingsWindowController.shared.window.map({ CGWindowID($0.windowNumber) })
@@ -1241,7 +1242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 }
                                 return seen
                             }
-                            try? await Task.sleep(for: .milliseconds(60))
+                            try? await Task.mmjSleep(for: .milliseconds(60))
                             SettingsWindowController.shared.debugSelectPane(label)
                             NSLog("MMJ settings switch to \(label): \(await sampler.value.joined(separator: ", "))")
                         }
@@ -1251,7 +1252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let help = SettingsWindowController.shared.debugSignaturesPane.debugShowHelp()
                     {
                         // The help popover, as its button opens it, captured as <MMJ_SNAPSHOT>-help.png.
-                        try? await Task.sleep(for: .milliseconds(600))
+                        try? await Task.mmjSleep(for: .milliseconds(600))
                         let capture = Process()
                         capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                         capture.arguments = ["-x", "-o", "-l\(help.windowNumber)", path.replacingOccurrences(of: ".png", with: "-help.png")]
@@ -1268,7 +1269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             isARepeat: false, keyCode: 53)
                         sheet.makeFirstResponder(sheet.contentView?.subviews.lazy.compactMap { ($0 as? NSScrollView)?.documentView }.first)
                         NSLog("MMJ editor escape: first responder \(sheet.firstResponder.map { String(describing: type(of: $0)) } ?? "-"), handled \(escape.map { sheet.performKeyEquivalent(with: $0) } ?? false)")
-                        try? await Task.sleep(for: .milliseconds(500))
+                        try? await Task.mmjSleep(for: .milliseconds(500))
                         NSLog("MMJ editor escape: sheet still up \(SettingsWindowController.shared.window?.attachedSheet != nil)")
                     }
                     if let seconds = ProcessInfo.processInfo.environment["MMJ_DEBUG_WATCH_SIGNATURES"].flatMap(Int.init) {
@@ -1278,14 +1279,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             let rows = SettingsWindowController.shared.debugSignaturesPane.debugRows
                             if rows != last { NSLog("MMJ signatures pane: \(rows)") }
                             last = rows
-                            try? await Task.sleep(for: .seconds(5))
+                            try? await Task.mmjSleep(for: .seconds(5))
                         }
                     }
                     if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_SIGNATURE_SAVE"] {
                         // The editor's fields filled and OK pressed (see `SignatureEditor.debugFillAndSave`), then
                         // the signatures as stored once the server has answered.
                         SettingsWindowController.shared.debugSignaturesPane.debugFillAndSave(spec)
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.mmjSleep(for: .seconds(4))
                         for s in AppModel.shared.signatures() {
                             NSLog("MMJ signature: \(s.name) | \(s.addresses) | \(s.text.replacingOccurrences(of: "\n", with: "⏎")) | server \(s.server?.email ?? "-")")
                         }
@@ -1296,10 +1297,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // "accountId|new description|password" (empty password keeps it).
                     let p = spec.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
                     windowController?.editAccount(id: p[0])
-                    try? await Task.sleep(for: .milliseconds(500))
+                    try? await Task.mmjSleep(for: .milliseconds(500))
                     windowController?.accountSettings?.debugEdit(
                         description: p[1], password: p[2], emails: p.count > 3 ? p[3] : nil)
-                    try? await Task.sleep(for: .seconds(5))
+                    try? await Task.mmjSleep(for: .seconds(5))
                     let record = try? AppModel.shared.store.account(id: p[0])
                     NSLog("MMJ edit result: open=\(windowController?.accountSettings != nil) name=\(record?.name ?? "nil") url=\(record?.sessionURL ?? "") emails=\(record?.emailAddresses ?? "")")
                     let sheet = windowController?.accountSettings?.window?.attachedSheet
@@ -1312,7 +1313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     alert.layout()
                     alert.window.center()
                     alert.window.orderFront(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     let capture = Process()
                     capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                     capture.arguments = ["-x", "-l\(alert.window.windowNumber)", path.replacingOccurrences(of: ".png", with: "-remove.png")]
@@ -1326,7 +1327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     windowController?.addAccount(nil)
                     for (n, address) in list.split(separator: ",").map(String.init).enumerated() {
                         windowController?.accountSettings?.debugTypeEmail(address, user: nil)
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.mmjSleep(for: .seconds(4))
                         NSLog("MMJ account type \(address): \(windowController?.accountSettings?.debugTypeState ?? "-")")
                         if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_ACCOUNT"],
                             let number = windowController?.accountSettings?.window?.windowNumber
@@ -1351,7 +1352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Adds an account through the window, checks it, then removes it again.
                     windowController?.addAccount(nil)
                     windowController?.accountSettings?.debugAdd(spec)
-                    try? await Task.sleep(for: .seconds(6))
+                    try? await Task.mmjSleep(for: .seconds(6))
                     if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_ACCOUNT"],
                         let number = windowController?.accountSettings?.window?.windowNumber
                     {
@@ -1365,11 +1366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSLog("MMJ account window: open=\(windowController?.accountSettings != nil) added=\(added.map { "\($0.sessionURL) user=\($0.username) fullName=\($0.fullName) emails=\($0.emailAddresses)" } ?? "no")")
                     NSLog("MMJ account window: my addresses include dave=\((try? AppModel.shared.store.myAddresses())?.contains("dave@mmj.test") ?? false)")
                     if let added { AppModel.shared.removeAccount(id: added.id) }
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.mmjSleep(for: .seconds(2))
                 }
                 if ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_SHEET"] != nil {
                     windowController?.addAccount(nil)
-                    try? await Task.sleep(for: .seconds(1.5))
+                    try? await Task.mmjSleep(for: .seconds(1.5))
                     target = windowController?.accountSettings?.window
                 }
                 // MMJ_DEBUG_SYMBOL_PANEL=<sidebar key>: Symbol ▸ Custom… on it (=key|list: with its list open,
@@ -1378,14 +1379,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let spec = ProcessInfo.processInfo.environment["MMJ_DEBUG_SYMBOL_PANEL"] {
                     let parts = spec.split(separator: "|").map(String.init)
                     SymbolPanel.show(key: parts[0], defaultSymbol: "folder")
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     target = NSApp.windows.first { $0 is SymbolPanel } ?? target
                     if parts.count > 1, parts[1] == "pick" {
                         await SymbolPanel.debugPickSelectedRow()
                     } else if parts.count > 1, let frame = target?.frame, let screen = NSScreen.screens.first {
-                        NSApp.activate()
+                        NSApp.activate(ignoringOtherApps: true)
                         SymbolPanel.debugOpenList()
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.mmjSleep(for: .seconds(1))
                         let rect = "\(Int(frame.minX)),\(Int(screen.frame.maxY - frame.maxY)),\(Int(frame.width)),\(Int(frame.height) + 220)"
                         let capture = Process()
                         capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -1397,9 +1398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 writeSnapshot(of: target, to: path)
                 // MMJ_SNAPSHOT_SCREEN: also a real screen capture of that window (<snapshot>-screen.png).
                 if ProcessInfo.processInfo.environment["MMJ_SNAPSHOT_SCREEN"] != nil, let number = target?.windowNumber {
-                    NSApp.activate()
+                    NSApp.activate(ignoringOtherApps: true)
                     target?.makeKeyAndOrderFront(nil)
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.mmjSleep(for: .seconds(1))
                     let capture = Process()
                     capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                     capture.arguments = ["-x", "-o", "-l\(number)", path.replacingOccurrences(of: ".png", with: "-screen.png")]
@@ -1443,19 +1444,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return String(decoding: output, as: UTF8.self).split(separator: "\n").filter { $0.contains("WebContent") }.count
             }
             let count = controller.debugSelectRows(bounds[0]..<bounds[1])
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.mmjSleep(for: .seconds(3))
             var stack = controller.debugStack
             NSLog("MMJ stack: rows=\(count) shown=\(stack.ids) height=\(stack.height) \(stack.showing)")
             capture(controller.window, "stack")
             _ = controller.debugReturn(focus: "list", row: -1)
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.mmjSleep(for: .seconds(3))
             if let message = MessageWindowController.debugShown.first {
                 NSLog("MMJ stack window: “\(message.window?.title ?? "-")” ids=\(message.messageIDs) stacked=\(message.debugStackIDs)")
                 capture(message.window, "window")
                 message.close()
             }
             controller.debugSelectRows(0..<150)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             stack = controller.debugStack
             NSLog("MMJ stack 150: shown=\(stack.ids.count) \(stack.showing)")
             let before = webProcesses()
@@ -1463,7 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.debugSelectRows(0..<100)
             var last: CGFloat = -1, steady = Date()
             while Date().timeIntervalSince(start) < 30 {
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.mmjSleep(for: .milliseconds(100))
                 let height = controller.debugStack.height
                 if height != last { last = height; steady = Date() }
                 if Date().timeIntervalSince(steady) > 2, height > 0 { break }
@@ -1480,22 +1481,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard parts.count == 3, bounds.count == 2 else { return }
             let view = controller.debugMessageView
             controller.debugSelectRows(bounds[0]..<bounds[1])
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.mmjSleep(for: .seconds(3))
             view.debugFind(parts[1])
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             NSLog("MMJ stack find “\(parts[1])”: \(view.debugFindState)")
             for step in 1...7 {
                 view.findNext(forward: true)
-                try? await Task.sleep(for: .milliseconds(600))
+                try? await Task.mmjSleep(for: .milliseconds(600))
                 NSLog("MMJ stack find next \(step): \(view.debugFindState)")
             }
             capture(controller.window, "find")
             view.findNext(forward: false)
-            try? await Task.sleep(for: .milliseconds(600))
+            try? await Task.mmjSleep(for: .milliseconds(600))
             NSLog("MMJ stack find previous: \(view.debugFindState)")
             view.hideFind()
             view.debugHighlight(parts[2])
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             capture(controller.window, "search")
             view.debugHighlight("")
         }
@@ -1537,10 +1538,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             log("start")
             first?.debugOpenInViewer(key: "unified.sent", asTab: true)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             log("Sent in a new tab")
             first?.newViewerWindow(nil)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             log("New Viewer Window")
             NSLog("MMJ viewers menus: File: \(menu("File")) || View: \(menu("View")) || Window: \(menu("Window"))")
             if let path = ProcessInfo.processInfo.environment["MMJ_SNAPSHOT"] {
@@ -1552,41 +1553,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             weak let other = MainWindowController.viewers[2]
             // Keys in the third window only: g i (Go to Inbox) there; the tab stays on Sent.
             other?.debugOpenInViewer(key: "unified.sent", asTab: false)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             weak let fourth = MainWindowController.viewers[3]
             type("gi", in: fourth?.window)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             log("g i typed in the fourth")
             // Unread in the tab (its first message, if read), back to read after.
             first?.debugSelectSidebar(key: "unified.inbox")
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             if let id = fourth?.debugFirstListID {
                 tab?.debugMark(id, unread: true)
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
                 log("message \(id) marked unread in the tab")
                 tab?.debugMark(id, unread: false)
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
                 log("and read again")
             }
             first?.window?.performClose(nil)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             log("first window closed (freed: \(first == nil))")
             if let id = fourth?.debugFirstListID {
                 tab?.debugMark(id, unread: true)
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
                 log("message \(id) marked unread in the tab")
                 tab?.debugMark(id, unread: false)
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
                 log("and read again")
             }
             for viewer in MainWindowController.viewers.dropFirst() { viewer.window?.performClose(nil) }
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             log("others closed (freed: \([other, fourth].map { $0 == nil }))")
             MainWindowController.viewers.first?.window?.performClose(nil)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             log("last closed (kept)")
             NSApp.delegate.map { _ = ($0 as? AppDelegate)?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) }
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             log("Dock click")
         }
 
@@ -1600,15 +1601,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let count = parts.count > 2 ? Int(parts[2]) ?? 40 : 40
             let gaps = parts.count > 3 ? parts[3].split(separator: "/").compactMap { Double($0) } : [0.15]
             first.debugSelectSidebar(key: parts[0])
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             let firstRow = first.debugSelectReadRow()
             first.debugOpenInViewer(key: parts[1], asTab: true)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             guard let second = MainWindowController.viewers.last, second !== first,
                 let one = first.window, let two = second.window
             else { return NSLog("MMJ tabs: no second tab") }
             let secondRow = second.debugSelectReadRow()
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.mmjSleep(for: .seconds(3))
             NSLog("MMJ tabs: rows \(String(describing: firstRow)) / \(String(describing: secondRow)), tabs \(one.tabbedWindows?.count ?? 0); switching")
             // Views (and constraints) AppKit walks when a window's key state changes, by part of the window.
             func census(_ view: NSView) -> (views: Int, constraints: Int, fields: Int, images: Int) {
@@ -1635,7 +1636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let loopStart = CACurrentMediaTime()
             for _ in 0..<20 { one.recalculateKeyViewLoop() }
             NSLog("MMJ tabs: key view loop %.1f ms", (CACurrentMediaTime() - loopStart) * 1000 / 20)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             func summary(_ values: [Double]) -> String {
                 let sorted = values.sorted()
                 return String(format: "median %.1f ms, max %.1f ms, first %.1f ms", sorted[sorted.count / 2], sorted.last ?? 0, values.first ?? 0)
@@ -1645,7 +1646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if active {
                 NSApp.activate(ignoringOtherApps: true)
                 one.makeKeyAndOrderFront(nil)
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.mmjSleep(for: .seconds(1))
             }
             // MMJ_DEBUG_TAB_PANES=a,b,…: after the timing as it is, the same again with each pane taken out in turn.
             let panes = [""] + (ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_PANES"]?.split(separator: ",").map(String.init) ?? [])
@@ -1655,7 +1656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 second.debugDetach(pane)
                 one.displayIfNeeded()
                 two.displayIfNeeded()
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.mmjSleep(for: .seconds(1))
                 if let frame = one.contentView?.superview {
                     func count(_ v: NSView) -> Int { 1 + v.subviews.map(count).reduce(0, +) }
                     NSLog("MMJ tabs: without \(pane): window views \(count(frame))")
@@ -1665,12 +1666,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var swapped: [Double] = [], drawn: [Double] = [], free: [Double] = []
                 var keyed = 0
                 for index in 0..<count {
-                    try? await Task.sleep(for: .seconds(gap))
+                    try? await Task.mmjSleep(for: .seconds(gap))
                     // MMJ_DEBUG_TAB_CHURN: store changes meanwhile, as a sync makes them (lists reload, hidden ones too).
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_TAB_CHURN"] != nil {
                         for _ in 0..<2 {
                             NotificationCenter.default.post(name: .mailStoreDidChange, object: nil)
-                            try? await Task.sleep(for: .milliseconds(400))
+                            try? await Task.mmjSleep(for: .milliseconds(400))
                         }
                     }
                     let target = index.isMultiple(of: 2) ? two : one
@@ -1704,13 +1705,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             controller.debugSelectSidebar(key: "account.dev-alice")
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.mmjSleep(for: .seconds(2))
             let list = controller.debugListController, correspondence = controller.debugCorrespondenceController
             for depth in 0..<2 where list.debugOpenThread(depth: depth) {
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
             }
             let selected = list.debugSelectRead(withReplies: true)
-            try? await Task.sleep(for: .seconds(2.5))
+            try? await Task.mmjSleep(for: .seconds(2.5))
             let colored = (selected ?? 0) == 2 ? 3 : 2
             list.debugInjectRowColor(row: colored, .systemGreen)
             func snap(_ name: String, panes: [(String, NSView?)]) {
@@ -1725,15 +1726,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
                 controller.debugFocus("list")
                 list.debugScrollToFirst("top")
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.mmjSleep(for: .seconds(1))
                 list.debugEmphasize()
                 snap("\(appearance)-focused", panes: both)
                 controller.debugFocus("sidebar")
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.mmjSleep(for: .seconds(1))
                 snap("\(appearance)-unfocused", panes: both)
                 for kind in ["unread", "attachment", "answered"] {
                     let row = list.debugScrollToFirst(kind)
-                    try? await Task.sleep(for: .seconds(0.6))
+                    try? await Task.mmjSleep(for: .seconds(0.6))
                     NSLog("MMJ pixels: \(appearance) \(kind) at row \(String(describing: row))")
                     snap("\(appearance)-\(kind)", panes: [("list", list.debugScrollView)])
                     // MMJ_DEBUG_LIST_PIXELS_SCREEN: the window as on screen too, taken by `screencapture -l`
@@ -1743,7 +1744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     {
                         let frame = scroll.convert(scroll.bounds, to: nil)
                         NSLog("MMJ pixels: capture \(window.windowNumber) \(appearance) list \(Int(frame.minX)),\(Int(content.bounds.height - frame.maxY)) \(Int(frame.width))x\(Int(frame.height))")
-                        try? await Task.sleep(for: .seconds(3))
+                        try? await Task.mmjSleep(for: .seconds(3))
                     }
                 }
             }
@@ -1755,7 +1756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let (date, subject) = (table.column(withIdentifier: .init("date")), table.column(withIdentifier: .init("subject")))
             if date >= 0, subject >= 0 { table.moveColumn(date, toColumn: subject) }
             _ = list.debugHeaderMenu(run: "Source Mailbox")
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             snap("dark-columns", panes: [("list", list.debugScrollView)])
             _ = list.debugHeaderMenu(run: "Source Mailbox")
             let moved = table.column(withIdentifier: .init("date"))
@@ -1764,15 +1765,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("MMJ pixels: columns back: \(list.debugColumns)")
             NSApp.appearance = nil
             list.debugScrollToFirst("top")
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             // A plain click on a read row's subject selects it.
             if let read = (0..<min(12, list.ids.count)).last(where: { $0 != selected }) {
                 list.debugClickCell(row: read, column: "subject")
             }
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             // A thread's chevron clicked: opens or folds it; does the selection change?
             list.debugClickChevron(after: selected ?? -1)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             NSLog("MMJ pixels: selected row \(String(describing: selected)), colored row \(colored)")
             for line in list.debugGeometry(rows: 0..<14) + correspondence.debugGeometry(rows: 0..<4) { NSLog("MMJ pixels: \(line)") }
             NSLog("MMJ pixels: done")
@@ -1789,7 +1790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sa.debugSetExpanded(row, true)
             sa.debugSetExpanded(other, true)
             a.debugOpenInViewer(key: "account.dev-alice", asTab: true)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             guard let b = MainWindowController.viewers.last, b !== a else { return NSLog("MMJ expansion: no tab") }
             let sb = b.debugSidebarController
             func state(_ step: String) {
@@ -1798,29 +1799,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             state("both open, B opened from A")
             sa.debugSetExpanded(row, false)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             state("closed in A")
             a.debugOpenInViewer(key: "account.dev-bob", asTab: true)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             let c = MainWindowController.viewers.last
             NSLog("MMJ expansion: C opened from A: \(row) \(c?.debugSidebarController.debugExpansion(row) ?? "-"), \(other) \(c?.debugSidebarController.debugExpansion(other) ?? "-")")
             MailboxEditorWindowController.show(key: "unified.inbox", model: AppModel.shared, over: b.window)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             state("editor opened from B")
             MailboxEditorWindowController.debugSidebar?.debugSetExpanded(other, false)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             state("closed in the editor")
             sb.debugSetExpanded(other, true)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             state("opened again in B")
             MailboxEditorWindowController.show(key: "unified.inbox", model: AppModel.shared, over: a.window)
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.mmjSleep(for: .seconds(1.5))
             state("editor opened from A")
             sb.debugSetExpanded(other, false)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             state("closed in B")
             sa.debugSetExpanded(other, false)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             state("closed in A")
             // As they were.
             sa.debugSetExpanded(row, rowWas == "open")
@@ -1839,7 +1840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             let sidebar = controller.debugSidebarController
             controller.debugSelectSidebar(key: "account.dev-alice")
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.mmjSleep(for: .seconds(3))
             func snap(_ name: String) async {
                 let view = sidebar.view
                 if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -1848,18 +1849,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let frame = view.convert(view.bounds, to: nil)
                 NSLog("MMJ sidebar pixels: capture \(window.windowNumber) \(name) active \(NSApp.isActive) key \(window.isKeyWindow) frame \(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height))")
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.mmjSleep(for: .seconds(1.5))
             }
             for appearance in ["dark", "light"] {
                 NSApp.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
                 for place in ["top", "sources"] {
                     if place == "top" { sidebar.debugScrollToTop() } else { sidebar.debugScrollToRow(key: "header.sources") }
                     controller.debugFocus("sidebar")
-                    try? await Task.sleep(for: .seconds(0.8))
+                    try? await Task.mmjSleep(for: .seconds(0.8))
                     sidebar.debugEmphasize()
                     await snap("\(appearance)-\(place)-focused")
                     controller.debugFocus("list")
-                    try? await Task.sleep(for: .seconds(0.8))
+                    try? await Task.mmjSleep(for: .seconds(0.8))
                     await snap("\(appearance)-\(place)-list")
                 }
             }
@@ -1867,7 +1868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // An account offline: its name red, " (offline)" after it, truncated in the middle if need be.
             sidebar.debugScrollToRow(key: "header.sources")
             sidebar.debugShow(key: "account.dev-carol", offline: true)
-            try? await Task.sleep(for: .seconds(0.5))
+            try? await Task.mmjSleep(for: .seconds(0.5))
             await snap("dark-offline")
             sidebar.debugShow(key: "account.dev-carol", offline: false)
             // A busy row: its spinner in place of the badge, gone after.
@@ -1879,10 +1880,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sidebar.debugScrollToTop()
             NSLog("MMJ sidebar pixels: rows \(sidebar.debugRowViews)")
             if sidebar.debugBeginRename(key: "smart.2") {
-                try? await Task.sleep(for: .seconds(0.8))
+                try? await Task.mmjSleep(for: .seconds(0.8))
                 await snap("dark-rename")
                 sidebar.debugFinishRename(nil)
-                try? await Task.sleep(for: .seconds(0.8))
+                try? await Task.mmjSleep(for: .seconds(0.8))
                 await snap("dark-renamed")
             } else {
                 NSLog("MMJ sidebar pixels: couldn't rename")
@@ -1893,14 +1894,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         private func debugWindowNext(_ controller: MainWindowController) async {
             _ = controller.debugReturn(focus: "list", row: 0)
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.mmjSleep(for: .seconds(2))
             guard let message = MessageWindowController.debugShown.first, let window = message.window else { return NSLog("MMJ next: no window") }
             let before = (message.messageIDs, window.title)
             message.archiveMessages(nil)
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.mmjSleep(for: .seconds(2))
             NSLog("MMJ next: archived \(before.0) “\(before.1)” → window shows \(message.messageIDs) “\(window.title)” \(message.debugShowing) open=\(window.isVisible) list selected=\(controller.debugSelectedRows.map(\.id))")
             window.undoManager?.undo()
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.mmjSleep(for: .seconds(2))
             NSLog("MMJ next: after Undo list selected=\(controller.debugSelectedRows.map(\.id))")
             message.close()
         }
@@ -1910,7 +1911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         private func debugOpenMessage(_ controller: MainWindowController) async {
             NSLog("MMJ open: Return in sidebar taken=\(controller.debugReturn(focus: "sidebar", row: -1)) windows=\(MessageWindowController.debugShown.count)")
             let taken = controller.debugReturn(focus: "list", row: 0)
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.mmjSleep(for: .seconds(2))
             let shown = MessageWindowController.debugShown
             NSLog("MMJ open: Return in list taken=\(taken) windows=\(shown.count) selected=\(controller.debugSelectedRows)")
             guard let message = shown.first, let window = message.window else { return }
@@ -1923,16 +1924,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("MMJ open: toolbar \(items.joined(separator: " "))")
             capture(window, "message")
             message.toggleFlag(nil)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             NSLog("MMJ open: after Flag selected=\(controller.debugSelectedRows) undo=\(window.undoManager?.undoActionName ?? "-") same=\(window.undoManager === controller.window?.undoManager)")
             window.undoManager?.undo()
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             NSLog("MMJ open: after Undo selected=\(controller.debugSelectedRows)")
             _ = controller.debugReturn(focus: "list", row: 0)
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.mmjSleep(for: .milliseconds(500))
             NSLog("MMJ open: Return again windows=\(MessageWindowController.debugShown.count)")
             message.close()
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.mmjSleep(for: .milliseconds(500))
             NSLog("MMJ open: closed windows=\(MessageWindowController.debugShown.count)")
         }
 

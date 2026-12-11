@@ -1,6 +1,5 @@
 import AppKit
 import MailStore
-import Synchronization
 
 /// A mailbox's icon color, as MailMate's Color menu sets it.
 enum MailboxColor: Equatable {
@@ -83,8 +82,8 @@ enum MailboxColors {
     static let listAffectedKey = "listAffected"
     static let defaultsKey = "MailboxColors"
 
-    private static let colorsCache = Mutex<[String: String]?>(nil)
-    private static let listCache = Mutex<[String]?>(nil)
+    private static let colorsCache = Locked<[String: String]?>(nil)
+    private static let listCache = Locked<[String]?>(nil)
 
     static func invalidateCache() {
         colorsCache.withLock { $0 = nil }
@@ -399,7 +398,7 @@ enum MailboxSymbols {
         symbol.draw(in: NSRect(origin: origin, size: symbol.size))
     }
 
-    private static let symbolsCache = Mutex<[String: String]?>(nil)
+    private static let symbolsCache = Locked<[String: String]?>(nil)
 
     static func invalidateCache() { symbolsCache.withLock { $0 = nil } }
 

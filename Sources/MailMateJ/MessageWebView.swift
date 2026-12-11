@@ -1,3 +1,4 @@
+import MailStore
 import AppKit
 import WebKit
 
@@ -74,7 +75,7 @@ final class MessageWebView: WKWebView {
             || (event.phase.isEmpty && event.momentumPhase.isEmpty)
         if settled {
             scrollSettleTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.mmjSleep(for: .milliseconds(100))
                 guard !Task.isCancelled, let self else { return }
                 self.scrollSettleTask = nil
                 self.hitTest()

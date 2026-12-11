@@ -455,7 +455,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
         for identity in setup.identities {
             let nested = grouped && (perAccount[identity.accountId]?.count ?? 0) > 1
             if nested, identity.accountId != lastAccount {
-                fromPopup.menu?.addItem(.sectionHeader(title: names[identity.accountId] ?? ""))
+                fromPopup.menu?.addItem(.mmjSectionHeader(title: names[identity.accountId] ?? ""))
             }
             lastAccount = identity.accountId
             fromPopup.addItem(withTitle: Compose.format(EmailAddress(name: identity.name, email: identity.email)))
@@ -1795,7 +1795,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             if let body = env["MMJ_DEBUG_BODY"] { c.textView.string = body + c.textView.string }
             if let typed = env["MMJ_DEBUG_TYPE_TO"], let window = c.window {
                 // Keys typed into To as a user would; then what the field shows (inline completion selected).
-                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
                 window.makeFirstResponder(c.toField)
                 for (i, char) in typed.enumerated() {
@@ -1856,14 +1856,14 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             guard let c = open.first(where: { $0.window?.isVisible == true }) else { return NSLog("MMJ draft: no window") }
             c.textView.setSelectedRange(NSRange(location: (c.textView.string as NSString).length, length: 0))
             c.textView.insertText(text, replacementRange: c.textView.selectedRange())
-            try? await Task.sleep(for: .seconds(Self.autosaveDelay + 3))
+            try? await Task.mmjSleep(for: .seconds(Self.autosaveDelay + 3))
             NSLog("MMJ draft: autosaved=\(c.autosaved?.remoteId ?? "-") opened=\(c.openedDraft?.remoteId ?? "-")")
             switch action {
             case "send":
                 c.sendMessage(nil)
             case "dontsave", "save":
                 c.window?.performClose(nil)
-                try? await Task.sleep(for: .milliseconds(800))
+                try? await Task.mmjSleep(for: .milliseconds(800))
                 // The alert's buttons: Save, Cancel, Don't Save.
                 if let sheet = c.window?.attachedSheet {
                     let buttons = sheet.contentView.map(debugButtons) ?? []
@@ -1874,7 +1874,7 @@ final class ComposeWindowController: NSWindowController, NSWindowDelegate, NSToo
             default:
                 break
             }
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.mmjSleep(for: .seconds(4))
             NSLog("MMJ draft: after \(action): windows=\(open.count)")
         }
 

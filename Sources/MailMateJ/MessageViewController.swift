@@ -474,7 +474,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             markAll(revealing: true)
         } else {
             findDebounceTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.mmjSleep(for: .milliseconds(100))
                 guard !Task.isCancelled, let self else { return }
                 self.findDebounceTask = nil
                 self.markAll(revealing: true)
@@ -979,7 +979,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
         preparingRules = Task {
             #if DEBUG
                 if let seconds = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_SLOW_RULES"] ?? "") {
-                    try? await Task.sleep(for: .seconds(seconds))  // as if compiling took that long
+                    try? await Task.mmjSleep(for: .seconds(seconds))  // as if compiling took that long
                 }
             #endif
             await compileBlockRules()
@@ -1360,8 +1360,8 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
                 return NSLog("MMJ attachment timing: no attachment")
             }
             final class Beat: @unchecked Sendable {
-                var last = ContinuousClock.now
-                var longest: Duration = .zero
+                var last = MonotonicClock.now
+                var longest: CompatDuration = .zero
             }
             for round in ["first", "again"] {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Attachments/\(id)-0", isDirectory: true)
@@ -1369,11 +1369,11 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
                 let beat = Beat()
                 beat.last = .now
                 let timer = Timer.scheduledTimer(withTimeInterval: 0.002, repeats: true) { _ in
-                    let now = ContinuousClock.now
+                    let now = MonotonicClock.now
                     beat.longest = max(beat.longest, now - beat.last)
                     beat.last = now
                 }
-                let start = ContinuousClock.now
+                let start = MonotonicClock.now
                 let url = try? await model.attachmentFile(messageId: id, index: 0, accountId: detail.accountId, part: part)
                 let took = start.duration(to: .now)
                 timer.invalidate()
@@ -1397,7 +1397,7 @@ final class MessageViewController: NSViewController, WKNavigationDelegate, WKScr
             }
             if ProcessInfo.processInfo.environment["MMJ_DEBUG_QUICKLOOK"] != nil {
                 quickLookAttachment(1)
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.mmjSleep(for: .seconds(2))
                 NSLog("MMJ attachment Quick Look visible: \(QLPreviewPanel.shared()?.isVisible ?? false) item=\(previewURLs.first?.lastPathComponent ?? "none")")
             }
             withAttachmentFile(0) { url in

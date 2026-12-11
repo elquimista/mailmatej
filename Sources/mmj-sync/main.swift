@@ -58,11 +58,11 @@ let coordinator = SyncCoordinator(store: store, credentials: { _ in credentials 
 })
 try await coordinator.loadAccounts(push: false)
 
-let clock = ContinuousClock()
+let clock = MonotonicClock()
 let start = clock.now
 let result = try await coordinator.syncNow(account.id)
 let elapsed = clock.now - start
-print("Synced \(account.name) in \(elapsed.formatted(.units(allowed: [.seconds, .milliseconds]))): "
+print("Synced \(account.name) in \(String(format: "%.2f s", elapsed.totalSeconds)): "
     + "\(result.mailboxes) mailbox changes, \(result.created) new, \(result.updated) updated, \(result.destroyed) removed")
 
 let total = try store.messageIDs(scope: .account(account.id)).count

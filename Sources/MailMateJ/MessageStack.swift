@@ -198,7 +198,7 @@ final class MessageStack: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, 
         downloadAllTask?.cancel()
         let current = generation
         downloadAllTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.mmjSleep(for: .milliseconds(50))
             guard !Task.isCancelled, let self, current == self.generation else { return }
             self.downloadAllTask = nil
             let total = self.downloadAll

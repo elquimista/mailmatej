@@ -159,7 +159,7 @@ public actor GmailAccountSync {
     }
 
     /// How long a full sync's round fetches messages before it stops for others to have a turn.
-    static var fullSyncRound: Duration {
+    static var fullSyncRound: CompatDuration {
         #if DEBUG
             if let seconds = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_GMAIL_ROUND"] ?? "") { return .seconds(seconds) }
         #endif
@@ -237,7 +237,7 @@ public actor GmailAccountSync {
         // listing without paging through it from the start).
         let listed: Set<String>
         do {
-            let round = ContinuousClock.now + Self.fullSyncRound
+            let round = MonotonicClock.now + Self.fullSyncRound
             guard let all = try await imapList(refetchKnown: refetchKnown, until: round, into: &result, progress: progress) else {
                 #if DEBUG
                     if ProcessInfo.processInfo.environment["MMJ_DEBUG_GMAIL"] != nil {
@@ -312,7 +312,7 @@ public actor GmailAccountSync {
     /// those stored here get only their labels). Returns every message's id, or nil when it stopped
     /// at `deadline` (once the batches under way were in) with more to fetch.
     private func imapList(
-        refetchKnown: Bool, until deadline: ContinuousClock.Instant, into result: inout JMAPAccountSync.Result,
+        refetchKnown: Bool, until deadline: MonotonicClock.Instant, into result: inout JMAPAccountSync.Result,
         progress: @Sendable (Int, Int) async -> Void
     ) async throws -> Set<String>? {
         let pool = try await connectIMAP(Self.imapConnections)
@@ -590,7 +590,7 @@ public actor GmailAccountSync {
         lastRecount = .now
     }
 
-    private var lastRecount: ContinuousClock.Instant?
+    private var lastRecount: MonotonicClock.Instant?
 
     /// Where these messages are over IMAP, found by their Gmail ids: in All Mail, or else in Spam or Trash
     /// (their folders, UIDs and sizes); those Gmail doesn't have are left out. Only they are looked up:
@@ -843,7 +843,7 @@ public actor GmailAccountSync {
                     }
                 }
                 signal()
-                while !Task.isCancelled { try await imap.idle(for: .seconds(240), onChange: signal) }
+                while !Task.isCancelled { try await imap.idle(for: 240, onChange: signal) }
             } catch {
                 syncLog.notice("Gmail watch for \(self.account.name, privacy: .public) stopped: \(ErrorText.technical(error), privacy: .public)")
                 signInExpired = error as? GoogleOAuthError == .signInExpired
@@ -854,7 +854,7 @@ public actor GmailAccountSync {
             await imap.close()
             // Only signing in again helps, and that starts a new watch (see `SyncCoordinator.takeOnline`).
             guard !Task.isCancelled, !signInExpired else { return }
-            try? await Task.sleep(for: .seconds(backoff))
+            try? await Task.mmjSleep(for: .seconds(backoff))
             backoff = min(backoff * 2, 300)
         }
     }
@@ -1209,7 +1209,7 @@ public actor GmailAccountSync {
     /// connection, none starts after `deadline` (those under way finish). Returns whether all did.
     @discardableResult
     private func fetchWhole(
-        _ batches: [[UInt32]], in folder: String, over connections: [GmailIMAP], until deadline: ContinuousClock.Instant? = nil,
+        _ batches: [[UInt32]], in folder: String, over connections: [GmailIMAP], until deadline: MonotonicClock.Instant? = nil,
         handle: ([UInt32], [GmailIMAP.Message]) async throws -> Void
     ) async throws -> Bool {
         guard !batches.isEmpty else { return true }
@@ -1220,7 +1220,7 @@ public actor GmailAccountSync {
         return try await withThrowingTaskGroup(of: (Int, [UInt32], [GmailIMAP.Message]).self) { group in
             var free = Array(connections.indices)
             var next = 0
-            func more() -> Bool { next < batches.count && deadline.map { ContinuousClock.now < $0 } ?? true }
+            func more() -> Bool { next < batches.count && deadline.map { MonotonicClock.now < $0 } ?? true }
             func start(on connection: Int) {
                 let imap = connections[connection], uids = batches[next]
                 next += 1

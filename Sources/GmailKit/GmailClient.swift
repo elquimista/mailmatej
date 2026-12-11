@@ -334,7 +334,7 @@ public struct GmailClient: Sendable {
             #endif
             if (limited || status >= 500), pause <= 64 {
                 let asked = http?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
-                try await Task.sleep(for: .seconds(asked ?? pause))
+                try await Task.sleep(nanoseconds: UInt64(max(0, (asked ?? pause)) * 1_000_000_000.0))
                 pause *= 2
                 continue
             }
@@ -423,7 +423,7 @@ actor QuotaGate {
     private let rate: Double
     private let capacity: Double
     private var available: Double
-    private var updated = ContinuousClock.now
+    private var updatedNanos = DispatchTime.now().uptimeNanoseconds
 
     init(unitsPerSecond rate: Double = 95, burst capacity: Double = 600) {
         self.rate = rate
@@ -432,14 +432,16 @@ actor QuotaGate {
     }
 
     func spend(_ cost: Double) async {
-        let now = ContinuousClock.now
-        let elapsed = now - updated
-        available = min(capacity, available + rate * (Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18))
-        updated = now
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsedSeconds = now > updatedNanos ? Double(now - updatedNanos) / 1_000_000_000.0 : 0
+        available = min(capacity, available + rate * elapsedSeconds)
+        updatedNanos = now
         // Reserved at once (the balance may go below zero), then waited out: requests leave in order,
         // each as soon as its share has built up.
         let shortfall = cost - available
         available -= cost
-        if shortfall > 0 { try? await Task.sleep(for: .seconds(shortfall / rate)) }
+        if shortfall > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(max(0, (shortfall / rate) * 1_000_000_000.0)))
+        }
     }
 }

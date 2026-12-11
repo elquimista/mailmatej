@@ -699,7 +699,7 @@ public actor JMAPAccountSync {
                 }
             }
             if pending.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(200 * attempt))
+            try? await Task.mmjSleep(for: .milliseconds(200 * attempt))
         }
         if !gone.isEmpty { try? store.deleteMessages(accountId: account.id, remoteIds: gone) }
         guard refused.isEmpty else {
@@ -861,7 +861,7 @@ public actor JMAPAccountSync {
                 try store.deleteMessages(accountId: account.id, remoteIds: batch.filter { refused[$0] == nil && !again.contains($0) })
                 if again.isEmpty { break }
                 batch = Array(again)
-                try? await Task.sleep(for: .milliseconds(200 * attempt))
+                try? await Task.mmjSleep(for: .milliseconds(200 * attempt))
             }
         }
         if !refused.isEmpty {

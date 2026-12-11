@@ -1,12 +1,11 @@
 import Foundation
-import Synchronization
 import zlib
 
 /// Raw RFC 5322 messages on disk, gzip-compressed: `Messages/<accountId>/<xx>/<blobId>.eml.gz` (Archive
 /// Utility, or any gzip tool, opens them). Some stored before are plain `.eml` files.
 public struct BlobStore: Sendable {
     private final class DirCache: Sendable {
-        let paths = Mutex<Set<String>>([])
+        let paths = Locked<Set<String>>([])
     }
 
     public let root: URL

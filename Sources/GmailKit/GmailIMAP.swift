@@ -223,7 +223,7 @@ public actor GmailIMAP {
     /// within the 29 minutes servers allow), then ends the IDLE. Reading just waits for the server; a
     /// timer ends the IDLE when its time is up, and if the server doesn't answer that within `timeout`
     /// the connection is taken for dead: closed, and this throws.
-    public func idle(for duration: Duration, timeout: Double = 20, onChange: @Sendable () -> Void) async throws {
+    public func idle(for durationSeconds: Double, timeout: Double = 20, onChange: @Sendable () -> Void) async throws {
         guard let connection else { throw IMAPError.closed }
         let tag = nextTag()
         try await connection.send(Data("\(tag) IDLE\r\n".utf8))
@@ -234,17 +234,17 @@ public actor GmailIMAP {
         }
         let finished = Finished()
         let renewal = Task {
-            try? await Task.sleep(for: duration)
+            try? await Task.sleep(nanoseconds: UInt64(max(0, durationSeconds) * 1_000_000_000.0))
             guard !finished.isSet else { return }
             try? await connection.send(Data("DONE\r\n".utf8))
-            try? await Task.sleep(for: .seconds(timeout))
+            try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000.0))
             if !finished.isSet { await connection.close() }  // no answer: the connection is gone
         }
         defer {
             finished.set()
             renewal.cancel()
         }
-        let wait = Double(duration.components.seconds) + timeout + 60
+        let wait = durationSeconds + timeout + 60
         while true {
             let response = try await connection.readResponse(timeout: wait)
             if response.first?.atom == tag { return }  // the IDLE ended (by the timer, or the server)

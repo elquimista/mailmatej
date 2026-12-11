@@ -694,7 +694,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         lastSelectionChange = now
         guard rapid else { return reloadCorrespondence(for: id) }
         correspondenceTask = Task {
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.mmjSleep(for: .milliseconds(60))
             guard !Task.isCancelled else { return }
             reloadCorrespondence(for: id)
         }
@@ -1229,7 +1229,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             var checked = 0, nested = 0, wrong: [Int64] = []
             for index in 0..<min(count, list.ids.count) {
                 list.tableView.selectRowIndexes([index], byExtendingSelection: false)
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.mmjSleep(for: .milliseconds(120))
                 guard let id = list.selectedID, correspondent != nil, !correspondence.ids.isEmpty else { continue }
                 checked += 1
                 if (correspondence.threadRows[id]?.depth ?? 0) > 0 { nested += 1 }
@@ -1261,7 +1261,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
                         String(UnicodeScalar(NSLeftArrowFunctionKey)!), isARepeat: false, keyCode: 123)
                 else { return }
                 list.tableView.keyDown(with: event)
-                try? await Task.sleep(for: .milliseconds(600))
+                try? await Task.mmjSleep(for: .milliseconds(600))
                 let sel = list.selectedID
                 NSLog("MMJ ← \(step): selected row \(list.tableView.selectedRow) depth \(sel.flatMap { list.threadRows[$0]?.depth } ?? -1), rows \(list.ids.count)")
             }
@@ -1275,7 +1275,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
             let before = list.ids.count
             toggle(row, collapse: false)
             Task {
-                try? await Task.sleep(for: .milliseconds(600))
+                try? await Task.mmjSleep(for: .milliseconds(600))
                 NSLog("MMJ branch opened: rows \(before) -> \(list.ids.count), depths \(list.ids.prefix(4).compactMap { list.threadRows[$0]?.depth })")
             }
         }
@@ -1345,7 +1345,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
         }
 
         func debugFocusSidebar() {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             window?.makeKeyAndOrderFront(nil)
             sidebar.debugFocus()
         }
@@ -3121,10 +3121,10 @@ extension MainWindowController {
         /// where Next Unread Message goes from the first row; then marks `leaf` read again.
         func debugNestedUnread(root: Int64, leaf: Int64, capture: (String) -> Void) async {
             perform(.markUnread, on: [leaf])
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
             guard let thread = list.threadRows[root]?.thread else { return NSLog("MMJ nested: \(root) isn't listed") }
             func step(_ name: String) async {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.mmjSleep(for: .seconds(1))
                 let rows = list.ids.compactMap { list.threadRows[$0] }.filter { $0.thread == thread }
                 if let last = rows.last.flatMap({ list.ids.firstIndex(of: $0.id) }) { list.tableView.scrollRowToVisible(last) }
                 NSLog("MMJ nested \(name): rows \(rows.map { "\($0.id)@\($0.depth)" }) unread-under \(list.debugUnreadThreads())")
@@ -3145,13 +3145,13 @@ extension MainWindowController {
             await step("branch")
             perform(.markRead, on: [leaf])
             setThread(thread, collapsed: true)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.mmjSleep(for: .seconds(1))
         }
 
         /// Stacks these messages in the pane, as a selection of them would; then each card as drawn.
         func debugShowStack(_ ids: [Int64]) async -> String {
             messageView.show(messageID: nil, selection: ids)
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.mmjSleep(for: .seconds(4))
             return await messageView.debugStackCards()
         }
 
@@ -3167,7 +3167,7 @@ extension MainWindowController {
 
         /// Presses keys as typed (each char a key; "^r" for ⌃R), 400 ms apart, logging the selection.
         func debugType(_ keys: String) async {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             window?.makeKeyAndOrderFront(nil)
             window?.makeFirstResponder(list.tableView)
             var chars = Array(keys)
@@ -3187,7 +3187,7 @@ extension MainWindowController {
                 if let selector = ["N": "nextUnreadMessage:", "T": "nextUnreadThread:", "R": "rootOfThread:", "L": "lastOfThread:",
                     "Y": "quickLookAttachments:"][key], keys.hasPrefix("@") {
                     perform(Selector(selector), with: nil)  // A Message menu command, as its menu item would.
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.mmjSleep(for: .milliseconds(600))
                     NSLog("MMJ menu \(selector): selected=\(activeList.selectedIDs.prefix(6)) rows=\(activeList.ids.count)")
                     continue
                 }
@@ -3202,7 +3202,7 @@ extension MainWindowController {
                         windowNumber: window?.windowNumber ?? 0, context: nil, characters: chars, charactersIgnoringModifiers: chars,
                         isARepeat: false, keyCode: code)
                     let handled = menuEvent.map { NSApp.mainMenu?.performKeyEquivalent(with: $0) ?? false } ?? false
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.mmjSleep(for: .milliseconds(600))
                     NSLog("MMJ menu key \(key): handled=\(handled) selected=\(activeList.selectedIDs.prefix(6)) rows=\(activeList.ids.count)")
                     continue
                 }
@@ -3215,7 +3215,7 @@ extension MainWindowController {
                 // Through the event queue, as a real key press arrives (so undo groups per key press).
                 NSApp.postEvent(event, atStart: false)
                 let handled = true
-                try? await Task.sleep(for: .milliseconds(400))
+                try? await Task.mmjSleep(for: .milliseconds(400))
                 NSLog("MMJ key \(flags == .control ? "^" : "")\(key): handled=\(handled) scope=\(sidebar.selectedKey ?? "-") selected=\(activeList.selectedIDs.prefix(6)) rows=\(activeList.ids.count)")
             }
         }

@@ -68,23 +68,23 @@ public actor SyncCoordinator {
     private var gmailPollTasks: [String: Task<Void, Never>] = [:]
     /// Each Gmail account's Inbox watched over IMAP IDLE (what Gmail announces there arrives at once).
     private var gmailWatchTasks: [String: Task<Void, Never>] = [:]
-    private let gmailPollInterval: Duration = .seconds(60)
+    private let gmailPollInterval: CompatDuration = .seconds(60)
     /// While the app is in use (and 2 minutes after), Gmail accounts are checked this often: Gmail's own
     /// IMAP announces changes made elsewhere late or not at all, while its history (2 quota units a
     /// look) has them at once.
-    private let gmailActivePollInterval: Duration = .seconds(10)
+    private let gmailActivePollInterval: CompatDuration = .seconds(10)
     private var inUse = false
-    private var leftAt: ContinuousClock.Instant?
-    private var lastGmailCheck: [String: ContinuousClock.Instant] = [:]
+    private var leftAt: MonotonicClock.Instant?
+    private var lastGmailCheck: [String: MonotonicClock.Instant] = [:]
     /// JMAP accounts: when push last delivered anything (pings too), and when a sync last succeeded.
-    private var lastPushSignal: [String: ContinuousClock.Instant] = [:]
-    private var lastSynced: [String: ContinuousClock.Instant] = [:]
+    private var lastPushSignal: [String: MonotonicClock.Instant] = [:]
+    private var lastSynced: [String: MonotonicClock.Instant] = [:]
     /// JMAP accounts whose push works are still asked whether anything changed (see
     /// `JMAPAccountSync.serverChanged`), as push can stay quiet about some changes: this often while the
     /// app is in use (and 2 minutes after), else every `stateCheckInterval`. A sync counts as a look.
-    private let stateCheckActiveInterval: Duration = .seconds(30)
-    private let stateCheckInterval: Duration = .seconds(120)
-    private var lastLooked: [String: ContinuousClock.Instant] = [:]
+    private let stateCheckActiveInterval: CompatDuration = .seconds(30)
+    private let stateCheckInterval: CompatDuration = .seconds(120)
+    private var lastLooked: [String: MonotonicClock.Instant] = [:]
     private var stateCheckTask: Task<Void, Never>?
     private var statuses: [String: AccountSyncStatus] = [:]
     private var running: Set<String> = []
@@ -93,7 +93,7 @@ public actor SyncCoordinator {
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var fastPollTasks: [String: Task<Void, Never>] = [:]
     /// How often an account is checked for new mail while its push doesn't work.
-    private let fastPollInterval: Duration = .seconds(20)
+    private let fastPollInterval: CompatDuration = .seconds(20)
     /// Full downloads run for at most this many accounts at a time, separately from syncing.
     private let downloadLimiter = AsyncLimiter(limit: 3)
     /// Gmail's quota is per account (and each paces itself), so more of them download at once.
@@ -132,21 +132,21 @@ public actor SyncCoordinator {
     }
 
     /// Loads all enabled accounts, syncs them, and keeps them current with push plus a fallback poll.
-    public func start(pollInterval: Duration = .seconds(300), push: Bool = true) throws {
+    public func start(pollInterval: CompatDuration = .seconds(300), push: Bool = true) throws {
         try store.retryFailedDownloads()
         try loadAccounts(push: push)
         syncAll()
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: pollInterval)
+                try? await Task.mmjSleep(for: pollInterval)
                 await self?.checkAll()
             }
         }
         stateCheckTask?.cancel()
         stateCheckTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.mmjSleep(for: .seconds(5))
                 await self?.checkStatesIfDue()
             }
         }
@@ -210,24 +210,24 @@ public actor SyncCoordinator {
     /// `pushHealthy`) is left to it, but for a sync every `pushedCheckInterval` in case it missed
     /// something; Gmail accounts have checks of their own (`checkGmailIfDue`).
     private func checkAll() {
-        let now = ContinuousClock.now
+        let now = MonotonicClock.now
         for id in engines.keys where !Self.leftToPush(lastSignal: lastPushSignal[id], lastSynced: lastSynced[id], now: now) {
             requestSync(id)
         }
     }
 
-    static func leftToPush(lastSignal: ContinuousClock.Instant?, lastSynced: ContinuousClock.Instant?, now: ContinuousClock.Instant) -> Bool {
+    static func leftToPush(lastSignal: MonotonicClock.Instant?, lastSynced: MonotonicClock.Instant?, now: MonotonicClock.Instant) -> Bool {
         guard let lastSignal, let lastSynced else { return false }
         return now - lastSignal < pushHealthy && now - lastSynced < pushedCheckInterval
     }
 
-    static let pushHealthy: Duration = .seconds(90)  // push pings every 30 s
-    static let pushedCheckInterval: Duration = .seconds(1800)
+    static let pushHealthy: CompatDuration = .seconds(90)  // push pings every 30 s
+    static let pushedCheckInterval: CompatDuration = .seconds(1800)
 
     /// Accounts whose push works are asked whether anything changed that push didn't tell of (accounts
     /// whose push doesn't work are synced every `fastPollInterval` instead).
     private func checkStatesIfDue() {
-        let now = ContinuousClock.now
+        let now = MonotonicClock.now
         let interval = recentlyInUse ? stateCheckActiveInterval : stateCheckInterval
         for (id, engine) in engines
         where !running.contains(id) && statuses[id]?.isOffline != true
@@ -239,7 +239,7 @@ public actor SyncCoordinator {
     }
 
     static func stateCheckDue(
-        lastSignal: ContinuousClock.Instant?, lastLooked: ContinuousClock.Instant?, now: ContinuousClock.Instant, interval: Duration
+        lastSignal: MonotonicClock.Instant?, lastLooked: MonotonicClock.Instant?, now: MonotonicClock.Instant, interval: CompatDuration
     ) -> Bool {
         guard let lastSignal, now - lastSignal < pushHealthy else { return false }
         return lastLooked.map { now - $0 >= interval } ?? true
@@ -681,7 +681,7 @@ public actor SyncCoordinator {
         gmailPollTasks[account.id]?.cancel()
         gmailPollTasks[account.id] = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.mmjSleep(for: .seconds(5))
                 await self?.checkGmailIfDue(account.id)
             }
         }
@@ -700,7 +700,7 @@ public actor SyncCoordinator {
     public func setInUse(_ active: Bool) {
         if active {
             // Avoid firing a sync storm across all accounts on rapid ⌘Tab switches.
-            let wasAway = leftAt.map { ContinuousClock.now - $0 >= .seconds(10) } ?? false
+            let wasAway = leftAt.map { MonotonicClock.now - $0 >= .seconds(10) } ?? false
             if !inUse, wasAway {
                 for id in gmailEngines.keys { requestSync(id) }
                 lastLooked.removeAll()
@@ -713,13 +713,13 @@ public actor SyncCoordinator {
         }
     }
 
-    private var recentlyInUse: Bool { inUse || leftAt.map { ContinuousClock.now - $0 < .seconds(120) } == true }
+    private var recentlyInUse: Bool { inUse || leftAt.map { MonotonicClock.now - $0 < .seconds(120) } == true }
 
-    private var gmailInterval: Duration { recentlyInUse ? gmailActivePollInterval : gmailPollInterval }
+    private var gmailInterval: CompatDuration { recentlyInUse ? gmailActivePollInterval : gmailPollInterval }
 
     private func checkGmailIfDue(_ accountId: String) {
         guard let last = lastGmailCheck[accountId] else { return requestSync(accountId) }
-        if ContinuousClock.now - last >= gmailInterval { requestSync(accountId) }
+        if MonotonicClock.now - last >= gmailInterval { requestSync(accountId) }
     }
 
     /// A Gmail check that's taking a while shows as syncing (a quick one, every 10 s, doesn't flicker).
@@ -740,7 +740,7 @@ public actor SyncCoordinator {
                 await slots.acquire()
                 lastGmailCheck[accountId] = .now
                 let spinner = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(1.5))
+                    try? await Task.mmjSleep(for: .seconds(1.5))
                     if !Task.isCancelled { await self?.showSyncing(accountId) }
                 }
                 defer { spinner.cancel() }
@@ -864,7 +864,7 @@ public actor SyncCoordinator {
             #if DEBUG
                 // A slow server's downloads, to see new mail show up only once it's downloaded.
                 if let seconds = Double(ProcessInfo.processInfo.environment["MMJ_DEBUG_SLOW_DOWNLOAD"] ?? "") {
-                    try? await Task.sleep(for: .seconds(seconds))
+                    try? await Task.mmjSleep(for: .seconds(seconds))
                 }
             #endif
             let outcome: Swift.Result<JMAPAccountSync.DownloadBatchResult, Error>
@@ -885,7 +885,7 @@ public actor SyncCoordinator {
             case .failure(let error):
                 syncLog.error("Download failed for \(name, privacy: .public): \(ErrorText.technical(error), privacy: .public)")
                 if backoff > 600 { break downloading }  // Give up until the next sync restarts it.
-                try? await Task.sleep(for: .seconds(backoff))
+                try? await Task.mmjSleep(for: .seconds(backoff))
                 backoff *= 2
             }
         }
@@ -930,7 +930,7 @@ public actor SyncCoordinator {
             var backoff: Double = 5
             var reconnecting = false
             while !Task.isCancelled {
-                let started = ContinuousClock.now
+                let started = MonotonicClock.now
                 var signals = 0
                 var failure: String?
                 do {
@@ -954,7 +954,7 @@ public actor SyncCoordinator {
                 }
                 guard !Task.isCancelled else { return }
                 reconnecting = true
-                let seconds = (ContinuousClock.now - started).components.seconds
+                let seconds = (MonotonicClock.now - started).components.seconds
                 syncLog.notice("Push over \(transport.rawValue, privacy: .public) ended for \(name, privacy: .public) after \(seconds)s with \(signals) signals\(failure.map { ": " + $0 } ?? "", privacy: .public)")
                 if signals == 0 {
                     await self?.setPushWorking(accountId, false, name: name)
@@ -968,7 +968,7 @@ public actor SyncCoordinator {
                     backoff = 5
                 }
                 await self?.requestSync(accountId)  // Catch up on anything missed while disconnected.
-                try? await Task.sleep(for: .seconds(backoff))
+                try? await Task.mmjSleep(for: .seconds(backoff))
                 if signals == 0 { backoff = min(backoff * 2, 300) }
             }
         }
@@ -994,7 +994,7 @@ public actor SyncCoordinator {
             syncLog.notice("Push not working for \(name, privacy: .public); checking for new mail every \(Int(self.fastPollInterval.components.seconds))s")
             fastPollTasks[accountId] = Task { [weak self, fastPollInterval] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: fastPollInterval)
+                    try? await Task.mmjSleep(for: fastPollInterval)
                     await self?.requestSync(accountId)
                 }
             }

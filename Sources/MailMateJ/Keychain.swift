@@ -1,6 +1,6 @@
 import Foundation
+import MailStore
 import Security
-import os
 
 /// Account secrets (passwords, API tokens), keyed by local account id.
 ///
@@ -13,7 +13,7 @@ enum Keychain {
     /// Per-account items written by earlier builds; migrated into the single item on first read.
     private static let legacyService = "app.mailmatej.account"
 
-    private static let state = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
+    private static let state = Locked<[String: String]?>(nil)
 
     static func set(_ secret: String, account: String) throws {
         try state.withLock { secrets in

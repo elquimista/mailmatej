@@ -277,7 +277,7 @@ final class MailboxPicker: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard choice.count == nil, let scope = choice.countScope, let counter else { return }
         // Counted once the selection rests (not for every row ↓ passes), off the main thread.
         counting = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.mmjSleep(for: .milliseconds(60))
             guard !Task.isCancelled else { return }
             let count = await Task.detached(priority: .userInitiated) { counter(scope) }.value
             guard let self, !Task.isCancelled, let count else { return }

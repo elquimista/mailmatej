@@ -60,7 +60,7 @@ public enum GoogleOAuth {
     /// Signs in through the browser (`open` shows the page) and returns the account's tokens.
     /// `loginHint` (an address) preselects the Google account. Gives up after `timeout`.
     public static func authorize(
-        client: GoogleClient, loginHint: String?, timeout: Duration = .seconds(300),
+        client: GoogleClient, loginHint: String?, timeoutSeconds: Double = 300,
         open: @escaping @Sendable (URL) -> Void
     ) async throws -> Tokens {
         let verifier = randomURLSafe(bytes: 32)
@@ -88,7 +88,7 @@ public enum GoogleOAuth {
         let query = try await withThrowingTaskGroup(of: [String: String].self) { group in
             group.addTask { try await receiver.request() }
             group.addTask {
-                try await Task.sleep(for: timeout)
+                try await Task.sleep(nanoseconds: UInt64(max(0, timeoutSeconds) * 1_000_000_000.0))
                 throw GoogleOAuthError.timedOut
             }
             defer { group.cancelAll() }

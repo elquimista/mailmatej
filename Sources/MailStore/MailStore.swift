@@ -1,6 +1,5 @@
 import Foundation
 import GRDB
-import Synchronization
 
 /// The local source of truth. Sync engines write here; the UI only reads from here.
 public final class MailStore: Sendable {
@@ -10,7 +9,8 @@ public final class MailStore: Sendable {
     public let directory: URL
 
     public static var defaultDirectory: URL {
-        URL.applicationSupportDirectory.appendingPathComponent("MailMateJ", isDirectory: true)
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("MailMateJ", isDirectory: true)
     }
 
     let smartCatalog = SmartCatalog()
@@ -64,7 +64,7 @@ public final class MailStore: Sendable {
 
     #if DEBUG
         final class TransactionTracer: @unchecked Sendable {
-            private var began: ContinuousClock.Instant?
+            private var began: MonotonicClock.Instant?
             private var first: String?
             private var statements = 0
 
@@ -100,7 +100,7 @@ public final class MailStore: Sendable {
         guard !Thread.isMainThread else {
             return try dbPool.write { db in
                 let result = try updates(db)
-                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                self.maybeHasChangedMessages.store(true)
                 return result
             }
         }
@@ -108,7 +108,7 @@ public final class MailStore: Sendable {
         defer { backgroundWrites.signal() }
         return try dbPool.write { db in
             let result = try updates(db)
-            self.maybeHasChangedMessages.store(true, ordering: .releasing)
+            self.maybeHasChangedMessages.store(true)
             return result
         }
     }
@@ -120,7 +120,7 @@ public final class MailStore: Sendable {
         do {
             let result = try await dbPool.write { db in
                 let value = try updates(db)
-                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                self.maybeHasChangedMessages.store(true)
                 return value
             }
             await asyncBackgroundWrites.release()
@@ -136,7 +136,7 @@ public final class MailStore: Sendable {
         guard !Thread.isMainThread else {
             return try dbPool.writeWithoutTransaction { db in
                 let result = try updates(db)
-                self.maybeHasChangedMessages.store(true, ordering: .releasing)
+                self.maybeHasChangedMessages.store(true)
                 return result
             }
         }
@@ -144,7 +144,7 @@ public final class MailStore: Sendable {
         defer { backgroundWrites.signal() }
         return try dbPool.writeWithoutTransaction { db in
             let result = try updates(db)
-            self.maybeHasChangedMessages.store(true, ordering: .releasing)
+            self.maybeHasChangedMessages.store(true)
             return result
         }
     }
@@ -153,7 +153,7 @@ public final class MailStore: Sendable {
     private let asyncBackgroundWrites = AsyncWriteGate()
     /// Cleared inside `takeChangedMessages()` under the writer lock; set on every write so idle
     /// smart-mailbox opens can skip acquiring the write lock altogether.
-    private let maybeHasChangedMessages = Atomic<Bool>(true)
+    private let maybeHasChangedMessages = AtomicBool(true)
 
     // MARK: Accounts
 
@@ -2649,14 +2649,14 @@ public final class MailStore: Sendable {
     /// and whether a mailbox was renamed or changed role. Short-circuits without taking a write lock
     /// when no writes have occurred since the last take.
     func takeChangedMessages() throws -> (full: [Int64], flagOnly: [Int64], mailboxesChanged: Bool) {
-        guard maybeHasChangedMessages.load(ordering: .acquiring) else { return ([], [], false) }
+        guard maybeHasChangedMessages.load() else { return ([], [], false) }
         func run() throws -> (full: [Int64], flagOnly: [Int64], mailboxesChanged: Bool) {
             try dbPool.write { db in
                 let rows = try Row.fetchAll(db, sql: "SELECT id, kind FROM changed_message")
                 if !rows.isEmpty {
                     try db.execute(sql: "DELETE FROM changed_message")
                 }
-                self.maybeHasChangedMessages.store(false, ordering: .releasing)
+                self.maybeHasChangedMessages.store(false)
                 var full: [Int64] = []
                 var flagOnly: [Int64] = []
                 var mailboxesChanged = false
@@ -2701,11 +2701,20 @@ public final class MailStore: Sendable {
         }
     }
 
+    private static let replyPrefixRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:re|fwd?|aw|sv|wg|tr)\s*(?:\[\d+\])?\s*:\s*"#, options: .caseInsensitive)
+
     static func sortSubject(_ subject: String) -> String {
-        var s = Substring(subject)
-        let pattern = /^\s*(?i:re|fwd?|aw|sv|wg|tr)\s*(\[\d+\])?\s*:\s*/
-        while let match = s.prefixMatch(of: pattern) { s = s[match.range.upperBound...] }
-        return s.trimmingCharacters(in: .whitespaces).lowercased()
+        let ns = subject as NSString
+        var offset = 0
+        while offset < ns.length {
+            let range = NSRange(location: offset, length: ns.length - offset)
+            guard let match = replyPrefixRegex.firstMatch(in: subject, options: [], range: range), match.range.length > 0 else {
+                break
+            }
+            offset = match.range.location + match.range.length
+        }
+        return ns.substring(from: offset).trimmingCharacters(in: .whitespaces).lowercased()
     }
 
     /// Turns free text into an FTS5 query: every word must match, as a prefix.

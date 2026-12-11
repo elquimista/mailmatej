@@ -1,6 +1,5 @@
 import Foundation
 import GRDB
-import Synchronization
 
 /// Smart mailboxes' unread counts and by-account submailboxes, kept from what each write changed
 /// rather than counted anew: a refresh tests just the messages written since the last one against
@@ -12,7 +11,7 @@ public final class SmartCounter: @unchecked Sendable {
     private let store: MailStore
     private let lock = NSLock()
     /// Counting everything anew (seconds in a big store): a list doesn't wait for it.
-    private let recounting = Atomic(false)
+    private let recounting = AtomicBool(false)
 
     /// What each smart mailbox's messages are tested with: its conditions, as SQL for all mail and for a
     /// few messages; for one that includes its submailboxes' messages, its own (`smartOwnFilter`) when
@@ -45,7 +44,7 @@ public final class SmartCounter: @unchecked Sendable {
     private var accountIndex: [String: Int32] = [:]
     private var accountNames: [String: String] = [:]
     /// The catalog it was counted from, and when it was last counted anew.
-    private var counted: (generation: Int, at: ContinuousClock.Instant)?
+    private var counted: (generation: Int, at: MonotonicClock.Instant)?
     /// Smart mailboxes some of whose messages changed in the last refresh (joined, left, or were marked).
     private var touched: Set<Int64> = []
     private var values: [ValuesKey: [(value: String, unread: Int)]] = [:]
@@ -66,9 +65,9 @@ public final class SmartCounter: @unchecked Sendable {
     /// More changed messages than this are counted anew, which is quicker then.
     static let retestLimit = 5_000
     /// Counted anew this often anyway.
-    let recountInterval: Duration
+    let recountInterval: CompatDuration
 
-    public init(store: MailStore, recountingEvery recountInterval: Duration = .seconds(600)) throws {
+    public init(store: MailStore, recountingEvery recountInterval: CompatDuration = .seconds(600)) throws {
         self.store = store
         self.recountInterval = recountInterval
         try store.noteChangedMessages()
@@ -97,7 +96,7 @@ public final class SmartCounter: @unchecked Sendable {
     /// doesn't wait for those). Its count anew every `recountInterval` (a check, not a need) waits for
     /// the next refresh, so a quiet spell doesn't leave lists to their conditions.
     public func members(listing id: Int64) -> Set<Int64>? {
-        if recounting.load(ordering: .relaxed) {
+        if recounting.load() {
             Self.debugWhy("counting anew")
             return nil
         }
@@ -229,8 +228,8 @@ public final class SmartCounter: @unchecked Sendable {
     // MARK: Counting
 
     private func recount(generation: Int) throws {
-        recounting.store(true, ordering: .relaxed)
-        defer { recounting.store(false, ordering: .relaxed) }
+        recounting.store(true)
+        defer { recounting.store(false) }
         var tests: [Int64: Test] = [:]
         var volatile = Set<Int64>()
         for record in store.smartCatalog.all {
@@ -262,8 +261,8 @@ public final class SmartCounter: @unchecked Sendable {
             // Parallelize independent smart-mailbox queries across GRDB's concurrent reader pool
             // so recounting doesn't pin one snapshot for seconds or stay single-core.
             let entries = Array(tests)
-            let results = Mutex<[(Int64, Set<Int64>)]>([])
-            let firstError = Mutex<Error?>(nil)
+            let results = Locked<[(Int64, Set<Int64>)]>([])
+            let firstError = Locked<Error?>(nil)
             let store = self.store
             DispatchQueue.concurrentPerform(iterations: entries.count) { i in
                 if firstError.withLock({ $0 != nil }) { return }
