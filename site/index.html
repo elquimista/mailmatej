@@ -3,38 +3,475 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MailMateJ</title>
-<meta name="description" content="MailMateJ is a native macOS mail client for JMAP and Gmail accounts, in the style of MailMate.">
+<title>MailMateJ — Native macOS Mail Client for JMAP &amp; Gmail</title>
+<meta name="description" content="MailMateJ is a native macOS mail client for JMAP and Gmail accounts, in the style of MailMate — keyboard-driven, fast, and built with zero servers of its own.">
+<meta property="og:title" content="MailMateJ — Native macOS Mail Client for JMAP &amp; Gmail">
+<meta property="og:description" content="MailMate’s keyboard-driven layout, smart mailboxes, and Correspondence view in a fast native AppKit client for JMAP and Gmail.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="assets/app-icon.png">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem('mmj-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 </head>
 <body>
+
+<header class="site-nav">
+  <div class="container nav-inner">
+    <a class="brand" href="./">
+      <img class="brand-icon" src="assets/app-icon.png" alt="" width="30" height="30">
+      <span>MailMateJ</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#features">Features</a>
+      <a href="#performance">Performance</a>
+      <a href="#gmail">Gmail &amp; Privacy</a>
+      <a href="privacy.html">Privacy Policy</a>
+    </nav>
+
+    <div class="nav-actions">
+      <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle Light or Dark appearance">
+        <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <span data-theme-label>Light</span>
+      </button>
+    </div>
+  </div>
+</header>
+
 <main>
-  <header>
-    <h1>MailMateJ</h1>
-    <p class="lede">A native macOS mail client for JMAP and Gmail accounts, in the style of MailMate.</p>
-  </header>
+  <!-- ====================================================================
+       Hero + Interactive macOS Window Showcase
+       ==================================================================== -->
+  <section class="hero">
+    <div class="container">
+      <div class="hero-header">
+        <div class="hero-icon-wrap">
+          <img class="hero-icon" src="assets/app-icon.png" alt="MailMateJ app icon — a tilted blue postage stamp with an @ symbol" width="112" height="112">
+        </div>
 
-  <section>
-    <h2>What it is</h2>
-    <p>MailMateJ is a personal email app for the Mac. It shows many accounts in one window, with
-      MailMate's keyboard-driven layout: unified mailboxes, threads, a Correspondence view of all mail
-      with a person, smart mailboxes built from conditions, and rules that file new mail.</p>
-    <p>It works with mail servers that speak JMAP (such as Fastmail and Stalwart) and with Gmail.</p>
+        <div>
+          <span class="platform-pill">
+            <span class="dot" aria-hidden="true"></span>
+            Native AppKit · macOS 12+ · Apple Silicon &amp; Intel
+          </span>
+        </div>
+
+        <h1>Native macOS email,<br>built for <span class="gradient-text">JMAP &amp; Gmail.</span></h1>
+
+        <p class="hero-lede">
+          MailMateJ is a personal email app for the Mac designed after
+          <a href="https://freron.com" target="_blank" rel="noopener">MailMate</a>. Manage dozens of
+          accounts in one keyboard-driven window — with unified mailboxes, smart conditions, a
+          Correspondence view, and zero servers of its own.
+        </p>
+
+        <div class="hero-cta-row">
+          <a class="btn btn-primary" href="#features">
+            Explore Features
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+          </a>
+          <a class="btn btn-secondary" href="privacy.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+            Privacy &amp; Data Access
+          </a>
+        </div>
+      </div>
+
+      <!-- Real Native macOS App Screenshot (Light & Dark Mode) -->
+      <div class="window-stage">
+        <figure class="app-shot-frame">
+          <img
+            class="app-shot app-shot-light"
+            src="assets/screenshot-light.png"
+            alt="MailMateJ running natively on macOS in Light Mode showing unified mailboxes, threaded message list, Correspondence pane, PDF attachment row, and message view"
+            width="2800"
+            height="1760"
+            decoding="async"
+          >
+          <img
+            class="app-shot app-shot-dark"
+            src="assets/screenshot-dark.png"
+            alt="MailMateJ running natively on macOS in Dark Mode showing unified mailboxes, threaded message list, Correspondence pane, PDF attachment row, and adaptive dark message view"
+            width="2800"
+            height="1760"
+            decoding="async"
+          >
+        </figure>
+
+        <div class="shot-controls">
+          <div class="appearance-segmented" role="group" aria-label="App appearance">
+            <button type="button" class="seg-btn" data-set-theme="light" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+              Light
+            </button>
+            <button type="button" class="seg-btn" data-set-theme="dark" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+              Dark
+            </button>
+          </div>
+          <span class="shot-caption">Actual macOS window · Correspondence layout with Fastmail, Stalwart &amp; Gmail</span>
+        </div>
+      </div>
+    </div>
   </section>
 
-  <section>
-    <h2>Gmail accounts</h2>
-    <p>To add a Gmail account, MailMateJ asks you to sign in with Google in your browser and to allow
-      it full access to your Gmail. It uses that access only to do what a mail app does for you: show
-      your mail and labels, keep them in step with Gmail, mark, flag, move, label and delete messages
-      when you ask, and send the mail you write.</p>
-    <p>Your mail is kept on your Mac. MailMateJ has no servers of its own: it talks only to Google
-      and to your other mail servers. See the <a href="privacy.html">privacy policy</a>.</p>
+  <!-- ====================================================================
+       Bento Feature Showcase
+       ==================================================================== -->
+  <section id="features" class="section">
+    <div class="container">
+      <div class="section-header centered reveal">
+        <span class="eyebrow">What It Is</span>
+        <h2>Everything you love about MailMate, built for modern mail.</h2>
+        <p>
+          Designed after <a href="https://freron.com" target="_blank" rel="noopener">MailMate by Freron Software</a>,
+          and built from the ground up as a fast, keyboard-first desktop client for people who manage
+          high-volume email across multiple accounts.
+        </p>
+      </div>
+
+      <div class="bento-grid">
+        <!-- Card 1: JMAP & Gmail -->
+        <article class="bento-card span-7 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+            </div>
+            <h3>JMAP native, with first-class Gmail support</h3>
+            <p>
+              Built directly on the JMAP standard (RFC 8620/8621) with automatic DNS &amp;
+              <code>/.well-known/jmap</code> discovery, batched requests, and WebSocket or
+              EventSource push for Fastmail and Stalwart — alongside full Gmail &amp; Google
+              Workspace accounts over OAuth, IMAP IDLE, Gmail API, and SMTP.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="proto-rows">
+              <div class="proto-row">
+                <span class="proto-name"><span class="proto-dot" style="background:#2c8cde"></span>Fastmail &amp; Stalwart</span>
+                <span class="proto-tags">
+                  <span class="tag-chip accent">JMAP</span>
+                  <span class="tag-chip">WebSocket Push</span>
+                  <span class="tag-chip">Batched Sync</span>
+                </span>
+              </div>
+              <div class="proto-row">
+                <span class="proto-name"><span class="proto-dot" style="background:#1d9a4a"></span>Gmail &amp; Workspace</span>
+                <span class="proto-tags">
+                  <span class="tag-chip accent">OAuth 2.0</span>
+                  <span class="tag-chip">IMAP IDLE</span>
+                  <span class="tag-chip">Labels as Mailboxes</span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 2: Keyboard-First -->
+        <article class="bento-card span-5 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M8 12h.001"/><path d="M12 12h.001"/><path d="M16 12h.001"/><path d="M7 16h10"/></svg>
+            </div>
+            <h3>Keyboard-driven, instant undo</h3>
+            <p>
+              Fly through your inbox with Gmail &amp; Vimium bindings, Go to Mailbox jumping, and
+              an offline change queue that keeps every action instant — even when a server is unreachable.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="kbd-grid">
+              <div class="kbd-item">
+                <span>Move to Mailbox</span>
+                <span class="kbd-keys"><span class="kbd">⌥</span><span class="kbd">⌘</span><span class="kbd">T</span></span>
+              </div>
+              <div class="kbd-item">
+                <span>New Message</span>
+                <span class="kbd-keys"><span class="kbd">⌘</span><span class="kbd">N</span></span>
+              </div>
+              <div class="kbd-item">
+                <span>Mark Unread</span>
+                <span class="kbd-keys"><span class="kbd">⇧</span><span class="kbd">⌘</span><span class="kbd">U</span></span>
+              </div>
+              <div class="kbd-item">
+                <span>Navigate</span>
+                <span class="kbd-keys"><span class="kbd">j</span><span class="kbd">k</span></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 3: Smart Mailboxes & Rules -->
+        <article class="bento-card span-6 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            </div>
+            <h3>SQL-compiled Smart Mailboxes &amp; Rules</h3>
+            <p>
+              Build nested smart mailboxes across addresses, Subject, Date, Unquoted Text,
+              Content-Type, or <code>#Thread-Id</code> — and automatically split them into dynamic
+              submailboxes. Pair them with rules that file, tag, delete, forward, or redirect mail.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="rule-builder">
+              <div class="rule-line">
+                <span class="rule-select">All of the following</span>
+              </div>
+              <div class="rule-line">
+                <span class="rule-select">Unquoted Text</span>
+                <span class="rule-select">contains</span>
+                <span class="rule-input">invoice</span>
+              </div>
+              <div class="rule-line">
+                <span class="rule-select">Submailboxes</span>
+                <span class="rule-select">Split by</span>
+                <span class="rule-input">From → Domain</span>
+              </div>
+              <div class="rule-sql-note">
+                <span>Compiled to indexed SQLite query</span>
+                <span>&lt; 2 ms</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 4: Markdown & Multi-Identity Compose -->
+        <article class="bento-card span-6 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            </div>
+            <h3>Markdown composer &amp; multiple identities</h3>
+            <p>
+              Compose crisp HTML email directly in CommonMark &amp; GitHub-flavored Markdown. Drafts
+              sync automatically and reopen with your original Markdown, Bcc, and attachments intact —
+              with ordered <code>From</code> addresses per account.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="md-split">
+              <div class="md-pane raw">
+                ## Release v1.22<br>
+                - **Universal** binary<br>
+                - Supports `macOS 12+`
+              </div>
+              <div class="md-pane rendered">
+                <strong>Release v1.22</strong><br>
+                • <strong>Universal</strong> binary<br>
+                • Supports <code>macOS 12+</code>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 5: Correspondence & Threads -->
+        <article class="bento-card span-6 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            </div>
+            <h3>Correspondence view &amp; virtualized threads</h3>
+            <p>
+              Threads group strictly by reply headers and sort cleanly by newest message. Switch into
+              Correspondence layout to see every email you’ve ever exchanged with a person right beside
+              the message you’re reading — and save any search as a smart mailbox.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="thread-tree">
+              <div class="thread-node">
+                <span><strong>Claire Moreau</strong> · JMAP WebSocket push benchmarks</span>
+                <span class="tn-meta">Dec 11</span>
+              </div>
+              <div class="thread-node is-reply">
+                <span><strong>You</strong> · Re: JMAP WebSocket push benchmarks</span>
+                <span class="tn-meta">Yesterday</span>
+              </div>
+              <div class="thread-node is-reply">
+                <span><strong>Claire Moreau</strong> · Re: JMAP WebSocket push benchmarks</span>
+                <span class="tn-meta">10:42</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 6: Native macOS Craftsmanship -->
+        <article class="bento-card span-6 reveal">
+          <div>
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+            </div>
+            <h3>Tailored for the Mac</h3>
+            <p>
+              Reorder your sidebar by dragging, assign custom colors and SF Symbols to any mailbox,
+              Quick Look or drag out attachments, and track custom unread counters directly on your
+              Dock icon.
+            </p>
+          </div>
+          <div class="mini-surface">
+            <div class="mailbox-chips">
+              <span class="mb-chip"><span class="sb-color-dot" style="background:#1858d6"></span>Unified Inbox <span class="count">12</span></span>
+              <span class="mb-chip"><span class="sb-color-dot" style="background:#c97a08"></span>Flagged <span class="count">4</span></span>
+              <span class="mb-chip"><span class="sb-color-dot" style="background:#1d9a4a"></span>Receipts <span class="count">89</span></span>
+              <span class="mb-chip"><span class="sb-color-dot" style="background:#8b5cf6"></span>Waiting <span class="count">3</span></span>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
   </section>
 
-  <footer>
-    <a href="privacy.html">Privacy policy</a>
-  </footer>
+  <!-- ====================================================================
+       Native AppKit Performance Band
+       ==================================================================== -->
+  <section id="performance" class="section-tight">
+    <div class="container">
+      <div class="perf-panel reveal">
+        <div class="section-header" style="margin-bottom: 0;">
+          <span class="eyebrow">Engineered in Swift &amp; AppKit</span>
+          <h2>Pure native speed. Built for scale.</h2>
+          <p>
+            No Electron, no bundled browser runtime, and no cloud relay. Every message is stored
+            locally in SQLite with raw <code>.eml</code> fidelity — profiled under a 100-account,
+            30,000-message soak test.
+          </p>
+        </div>
+
+        <div class="perf-grid">
+          <div class="perf-stat">
+            <div class="perf-value">0%</div>
+            <div class="perf-label">Idle CPU</div>
+            <div class="perf-detail">With 100 live push connections active across accounts.</div>
+          </div>
+          <div class="perf-stat">
+            <div class="perf-value">~70 MB</div>
+            <div class="perf-label">Memory Footprint</div>
+            <div class="perf-detail">Steady footprint with 30,000 messages indexed locally.</div>
+          </div>
+          <div class="perf-stat">
+            <div class="perf-value">~120 ms</div>
+            <div class="perf-label">Threaded Reload</div>
+            <div class="perf-detail">16,000-message threaded list rebuilt off the main thread.</div>
+          </div>
+          <div class="perf-stat">
+            <div class="perf-value">macOS 12+</div>
+            <div class="perf-label">Universal Binary</div>
+            <div class="perf-detail">Native Apple Silicon &amp; Intel AppKit with Light &amp; Dark Mode.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================================================================
+       Gmail Accounts & Zero-Server Privacy Architecture
+       ==================================================================== -->
+  <section id="gmail" class="section">
+    <div class="container">
+      <div class="section-header reveal">
+        <span class="eyebrow">Gmail &amp; Privacy</span>
+        <h2>Your mail stays on your Mac. Nowhere else.</h2>
+        <p>
+          MailMateJ has no servers of its own. It connects directly from your Mac to Google and your
+          other mail providers — with full transparency into how Gmail access works.
+        </p>
+      </div>
+
+      <div class="trust-grid">
+        <div class="trust-card reveal">
+          <h3>Gmail accounts</h3>
+          <p>
+            To add a Gmail account, MailMateJ asks you to sign in with Google in your browser and to
+            allow it full access to your Gmail (the <code>https://mail.google.com/</code> scope).
+          </p>
+          <p>
+            It uses that access only to do what a mail app does for you: show your mail and labels,
+            keep them in step with Gmail over IMAP IDLE and the Gmail API, mark, flag, move, label,
+            archive, and delete messages when you ask, and send or redirect the mail you write over
+            SMTP.
+          </p>
+          <p>
+            Your mail is kept on your Mac, and your OAuth tokens are stored exclusively in the macOS
+            Keychain. MailMateJ has no servers of its own: it talks only to Google and to your other
+            mail servers.
+          </p>
+
+          <div class="policy-link-bar">
+            <span style="font-size:14px; color:var(--text-muted);">
+              Adheres to the Google API Services User Data Policy, including Limited Use.
+            </span>
+            <a class="btn btn-secondary" href="privacy.html" style="height:38px; padding:0 16px; font-size:14px;">
+              Read Privacy Policy
+            </a>
+          </div>
+        </div>
+
+        <div class="trust-card reveal">
+          <div class="arch-diagram">
+            <div class="arch-flow" aria-label="Direct encrypted connection from your Mac to your mail servers">
+              <div class="arch-node">
+                <div class="arch-node-title">Your Mac</div>
+                <div class="arch-node-sub">MailMateJ · SQLite<br>macOS Keychain</div>
+              </div>
+              <div class="arch-link">
+                <span>Direct TLS</span>
+                <span class="arch-link-line" aria-hidden="true"></span>
+                <span>No Intermediary</span>
+              </div>
+              <div class="arch-node">
+                <div class="arch-node-title">Your Mail Servers</div>
+                <div class="arch-node-sub">Google · Fastmail<br>Stalwart · JMAP</div>
+              </div>
+            </div>
+
+            <ul class="trust-checklist">
+              <li>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span><strong>Zero developer servers</strong> — no cloud proxy, no syncing relay, no third-party storage.</span>
+              </li>
+              <li>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span><strong>Remote content blocked</strong> — images and tracking pixels load only when you explicitly allow them, with hover link previews.</span>
+              </li>
+              <li>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span><strong>No analytics or AI training</strong> — zero telemetry, zero ads, and your messages are never used to train models.</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <img src="assets/app-icon.png" alt="" width="24" height="24">
+        <span><strong>MailMateJ</strong> · Native macOS mail for JMAP &amp; Gmail</span>
+      </div>
+      <div class="footer-links">
+        <a href="#features">Features</a>
+        <a href="#performance">Performance</a>
+        <a href="https://freron.com" target="_blank" rel="noopener">MailMate</a>
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="mailto:privacy@mailmatej.com">Contact</a>
+      </div>
+    </div>
+    <p class="footer-credit">
+      Design after <a href="https://freron.com" target="_blank" rel="noopener">MailMate</a> by
+      <a href="https://freron.com" target="_blank" rel="noopener">Freron Software</a>.
+      MailMateJ is an independent project and is not affiliated with Freron Software.
+    </p>
+  </div>
+</footer>
+
+<script src="app.js" defer></script>
 </body>
 </html>
