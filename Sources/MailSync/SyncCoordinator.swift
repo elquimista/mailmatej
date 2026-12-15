@@ -1,5 +1,6 @@
 import Foundation
 import GmailKit
+import IMAPKit
 import JMAPKit
 import MailStore
 import Network
@@ -68,6 +69,14 @@ public actor SyncCoordinator {
     private var gmailPollTasks: [String: Task<Void, Never>] = [:]
     /// Each Gmail account's Inbox watched over IMAP IDLE (what Gmail announces there arrives at once).
     private var gmailWatchTasks: [String: Task<Void, Never>] = [:]
+    /// IMAP + SMTP accounts (Yahoo Mail and generic IMAP): Inbox watched over IMAP IDLE, plus periodic STATUS checks.
+    private var imapEngines: [String: IMAPAccountSync] = [:]
+    private var imapPollTasks: [String: Task<Void, Never>] = [:]
+    private var imapWatchTasks: [String: Task<Void, Never>] = [:]
+    private let imapPollInterval: CompatDuration = .seconds(60)
+    private let imapActivePollInterval: CompatDuration = .seconds(20)
+    private var lastIMAPCheck: [String: MonotonicClock.Instant] = [:]
+    private let imapFullSyncLimiter = AsyncLimiter(limit: 2)
     private let gmailPollInterval: CompatDuration = .seconds(60)
     /// While the app is in use (and 2 minutes after), Gmail accounts are checked this often: Gmail's own
     /// IMAP announces changes made elsewhere late or not at all, while its history (2 quota units a
@@ -165,7 +174,9 @@ public actor SyncCoordinator {
 
     /// Creates engines for all enabled accounts without syncing them.
     public func loadAccounts(push: Bool) throws {
-        for account in try store.accounts() where account.isEnabled && engines[account.id] == nil && gmailEngines[account.id] == nil {
+        for account in try store.accounts()
+        where account.isEnabled && engines[account.id] == nil && gmailEngines[account.id] == nil && imapEngines[account.id] == nil
+        {
             register(account, push: push)
         }
     }
@@ -179,9 +190,13 @@ public actor SyncCoordinator {
         for task in fastPollTasks.values { task.cancel() }
         for task in gmailPollTasks.values { task.cancel() }
         for task in gmailWatchTasks.values { task.cancel() }
+        for task in imapPollTasks.values { task.cancel() }
+        for task in imapWatchTasks.values { task.cancel() }
         fastPollTasks.removeAll()
         for task in pushTasks.values { task.cancel() }
         pushTasks.removeAll()
+        let toDisconnect = Array(imapEngines.values)
+        Task { for engine in toDisconnect { await engine.disconnect() } }
     }
 
     public func addAccount(_ account: AccountRecord) {
@@ -197,13 +212,19 @@ public actor SyncCoordinator {
         gmailEngines.removeValue(forKey: id)
         gmailPollTasks.removeValue(forKey: id)?.cancel()
         gmailWatchTasks.removeValue(forKey: id)?.cancel()
+        if let imap = imapEngines.removeValue(forKey: id) {
+            Task { await imap.disconnect() }
+        }
+        imapPollTasks.removeValue(forKey: id)?.cancel()
+        imapWatchTasks.removeValue(forKey: id)?.cancel()
+        lastIMAPCheck.removeValue(forKey: id)
         statuses.removeValue(forKey: id)
         lastLooked.removeValue(forKey: id)
         pending.remove(id)
     }
 
     public func syncAll() {
-        for id in Array(engines.keys) + Array(gmailEngines.keys) { requestSync(id) }
+        for id in Array(engines.keys) + Array(gmailEngines.keys) + Array(imapEngines.keys) { requestSync(id) }
     }
 
     /// The timed check: an account whose push is delivering (a signal, even a ping, within the last
@@ -259,11 +280,14 @@ public actor SyncCoordinator {
     private func networkReturned() {
         for (id, engine) in engines where pushTasks[id] != nil { startPush(id, engine: engine) }
         for (id, engine) in gmailEngines where gmailWatchTasks[id] != nil { watchGmail(id, engine: engine) }
+        for (id, engine) in imapEngines where imapWatchTasks[id] != nil { watchIMAP(id, engine: engine) }
         syncAll()
     }
 
     public func requestSync(_ accountId: String) {
-        guard engines[accountId] != nil || gmailEngines[accountId] != nil, statuses[accountId]?.isOffline != true else { return }
+        guard engines[accountId] != nil || gmailEngines[accountId] != nil || imapEngines[accountId] != nil,
+            statuses[accountId]?.isOffline != true
+        else { return }
         if running.contains(accountId) {
             pending.insert(accountId)
             return
@@ -280,7 +304,7 @@ public actor SyncCoordinator {
 
     /// Take Offline: the account stops syncing (push, checks, downloads) until Take Online.
     public func takeOffline(_ accountId: String) {
-        guard engines[accountId] != nil || gmailEngines[accountId] != nil else { return }
+        guard engines[accountId] != nil || gmailEngines[accountId] != nil || imapEngines[accountId] != nil else { return }
         try? store.setSyncState("user", accountId: accountId, type: Self.offlineState)
         stopSyncing(accountId)
         update(accountId, .idle, offline: true, needsSignIn: false)
@@ -299,7 +323,12 @@ public actor SyncCoordinator {
         fastPollTasks.removeValue(forKey: accountId)?.cancel()
         gmailWatchTasks.removeValue(forKey: accountId)?.cancel()
         gmailPollTasks.removeValue(forKey: accountId)?.cancel()
+        imapWatchTasks.removeValue(forKey: accountId)?.cancel()
+        imapPollTasks.removeValue(forKey: accountId)?.cancel()
         downloadTasks.removeValue(forKey: accountId)?.cancel()
+        if let imap = imapEngines[accountId] {
+            Task { await imap.disconnect() }
+        }
     }
 
     /// What an offline account can't do: fetch what isn't downloaded yet (a message, an attachment).
@@ -375,6 +404,7 @@ public actor SyncCoordinator {
     public func downloadBlob(accountId: String, blobId: String, type: String, name: String) async throws -> Data {
         try refuseIfOffline(accountId)
         if let gmail = gmailEngines[accountId] { return try await gmail.downloadBlob(blobId: blobId, type: type, name: name) }
+        if let imap = imapEngines[accountId] { return try await imap.downloadBlob(blobId: blobId, type: type, name: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.downloadBlob(blobId: blobId, type: type, name: name)
     }
@@ -382,6 +412,7 @@ public actor SyncCoordinator {
     public func fetchBody(messageId: Int64, accountId: String) async throws -> MessageBody {
         try refuseIfOffline(accountId)
         if let gmail = gmailEngines[accountId] { return try await gmail.fetchBody(messageId: messageId) }
+        if let imap = imapEngines[accountId] { return try await imap.fetchBody(messageId: messageId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.fetchBody(messageId: messageId)
     }
@@ -399,6 +430,7 @@ public actor SyncCoordinator {
         -> [(email: String, reason: String)]
     {
         if let gmail = gmailEngines[accountId] { return try await gmail.ensureIdentities(addresses, name: name) }
+        if let imap = imapEngines[accountId] { return try await imap.ensureIdentities(addresses, name: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.ensureIdentities(addresses, name: name)
     }
@@ -410,15 +442,21 @@ public actor SyncCoordinator {
         if let gmail = gmailEngines[accountId] {
             return try await gmail.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
         }
+        if let imap = imapEngines[accountId] {
+            return try await imap.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
+        }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
     }
 
     /// Gives a mailbox a role on the server, or none (see `JMAPAccountSync.setMailboxRole`). Gmail's
-    /// mailboxes have theirs fixed.
+    /// and IMAP servers' mailbox types are determined by the server.
     public func setMailboxRole(accountId: String, remoteId: String, role: String?) async throws {
         if gmailEngines[accountId] != nil {
             throw JMAPAccountSync.MailboxRefused(reason: "Gmail’s mailboxes can’t change their type.")
+        }
+        if imapEngines[accountId] != nil {
+            throw JMAPAccountSync.MailboxRefused(reason: "IMAP mailboxes keep the type their server gives them.")
         }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.setMailboxRole(remoteId: remoteId, role: role)
@@ -427,6 +465,7 @@ public actor SyncCoordinator {
     /// Deletes mailboxes on the server, each after those inside it (`remoteIds` in that order).
     public func deleteMailboxes(accountId: String, remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.deleteMailboxes(remoteIds: remoteIds) }
+        if let imap = imapEngines[accountId] { return try await imap.deleteMailboxes(remoteIds: remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.deleteMailboxes(remoteIds: remoteIds)
     }
@@ -445,12 +484,16 @@ public actor SyncCoordinator {
         if let gmail = gmailEngines[accountId] {
             return try await gmail.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
         }
+        if let imap = imapEngines[accountId] {
+            return try await imap.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
+        }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
     }
 
     public func restore(accountId: String, remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.restore(remoteIds: remoteIds) }
+        if let imap = imapEngines[accountId] { return try await imap.restore(remoteIds: remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.restore(remoteIds: remoteIds)
     }
@@ -528,14 +571,27 @@ public actor SyncCoordinator {
     /// delete after its copy was confirmed), so a retry doesn't copy the message twice.
     private func make(_ change: QueuedChange, accountId: String) async throws -> QueuedChange? {
         let gmail = gmailEngines[accountId]
+        let imap = imapEngines[accountId]
         let engine = engines[accountId]
-        guard gmail != nil || engine != nil else { throw notLoaded(accountId) }
+        guard gmail != nil || imap != nil || engine != nil else { throw notLoaded(accountId) }
         func destroy(_ remoteIds: [String]) async throws {
-            if let gmail { try await gmail.destroy(remoteIds: remoteIds) } else { try await engine!.destroy(remoteIds: remoteIds) }
+            if let gmail {
+                try await gmail.destroy(remoteIds: remoteIds)
+            } else if let imap {
+                try await imap.destroy(remoteIds: remoteIds)
+            } else {
+                try await engine!.destroy(remoteIds: remoteIds)
+            }
         }
         switch change {
         case .update(let remoteIds, let patch):
-            if let gmail { try await gmail.update(remoteIds: remoteIds, patch: patch) } else { try await engine!.update(remoteIds: remoteIds, patch: patch) }
+            if let gmail {
+                try await gmail.update(remoteIds: remoteIds, patch: patch)
+            } else if let imap {
+                try await imap.update(remoteIds: remoteIds, patch: patch)
+            } else {
+                try await engine!.update(remoteIds: remoteIds, patch: patch)
+            }
         case .destroy(let remoteIds):
             try await destroy(remoteIds)
         case .moveAcross(let remoteId, let blobId, let targetAccountId, let mailboxRemoteId, let keywords, let receivedAt):
@@ -603,6 +659,7 @@ public actor SyncCoordinator {
     public func send(accountId: String, _ message: OutgoingMessage, replacingDrafts: [String] = []) async throws {
         defer { requestSync(accountId) }
         if let gmail = gmailEngines[accountId] { return try await gmail.send(message, replacingDrafts: replacingDrafts) }
+        if let imap = imapEngines[accountId] { return try await imap.send(message, replacingDrafts: replacingDrafts) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.send(message, replacingDrafts: replacingDrafts)
     }
@@ -611,24 +668,28 @@ public actor SyncCoordinator {
     public func saveDraft(accountId: String, _ message: OutgoingMessage, replacing old: [String]) async throws -> String {
         defer { requestSync(accountId) }
         if let gmail = gmailEngines[accountId] { return try await gmail.saveDraft(message, replacing: old) }
+        if let imap = imapEngines[accountId] { return try await imap.saveDraft(message, replacing: old) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.saveDraft(message, replacing: old)
     }
 
     public func destroyDrafts(accountId: String, _ remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.destroyDrafts(remoteIds) }
+        if let imap = imapEngines[accountId] { return try await imap.destroyDrafts(remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.destroyDrafts(remoteIds)
     }
 
     public func loadDraft(accountId: String, remoteId: String) async throws -> SavedDraft {
         if let gmail = gmailEngines[accountId] { return try await gmail.loadDraft(remoteId: remoteId) }
+        if let imap = imapEngines[accountId] { return try await imap.loadDraft(remoteId: remoteId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.loadDraft(remoteId: remoteId)
     }
 
     public func renameMailbox(accountId: String, remoteId: String, to name: String) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.renameMailbox(remoteId: remoteId, to: name) }
+        if let imap = imapEngines[accountId] { return try await imap.renameMailbox(remoteId: remoteId, to: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.renameMailbox(remoteId: remoteId, to: name)
     }
@@ -641,12 +702,14 @@ public actor SyncCoordinator {
 
     public func redirect(accountId: String, remoteId: String, to recipients: [String], identityId: String, mailFrom: String) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.redirect(remoteId: remoteId, to: recipients, mailFrom: mailFrom) }
+        if let imap = imapEngines[accountId] { return try await imap.redirect(remoteId: remoteId, to: recipients, mailFrom: mailFrom) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.redirect(remoteId: remoteId, to: recipients, identityId: identityId, mailFrom: mailFrom)
     }
 
     public func replyHeaders(accountId: String, remoteId: String) async throws -> (inReplyTo: [String], references: [String]) {
         if let gmail = gmailEngines[accountId] { return try await gmail.replyHeaders(remoteId: remoteId) }
+        if let imap = imapEngines[accountId] { return try await imap.replyHeaders(remoteId: remoteId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.replyHeaders(remoteId: remoteId)
     }
@@ -655,6 +718,7 @@ public actor SyncCoordinator {
 
     private func register(_ account: AccountRecord, push: Bool) {
         if account.isGmail { return registerGmail(account, poll: push) }
+        if account.isIMAP { return registerIMAP(account, poll: push) }
         do {
             let engine = try JMAPAccountSync(
                 account: account, credentials: try credentials(account), store: store, urlSession: urlSession)
@@ -663,6 +727,39 @@ public actor SyncCoordinator {
         } catch {
             update(account.id, failure: error)
         }
+    }
+
+    private func registerIMAP(_ account: AccountRecord, poll: Bool) {
+        let engine: IMAPAccountSync
+        do {
+            engine = try IMAPAccountSync(account: account, credentials: try credentials(account), store: store)
+            imapEngines[account.id] = engine
+        } catch {
+            return update(account.id, failure: error)
+        }
+        guard !staysOffline(account.id), poll else { return }
+        watchIMAP(account.id, engine: engine)
+        imapPollTasks[account.id]?.cancel()
+        imapPollTasks[account.id] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.mmjSleep(for: .seconds(5))
+                await self?.checkIMAPIfDue(account.id)
+            }
+        }
+    }
+
+    private func watchIMAP(_ accountId: String, engine: IMAPAccountSync) {
+        imapWatchTasks[accountId]?.cancel()
+        imapWatchTasks[accountId] = Task { [weak self] in
+            await engine.watch { [weak self] in Task { [weak self] in await self?.requestSync(accountId) } }
+        }
+    }
+
+    private var imapInterval: CompatDuration { recentlyInUse ? imapActivePollInterval : imapPollInterval }
+
+    private func checkIMAPIfDue(_ accountId: String) {
+        guard let last = lastIMAPCheck[accountId] else { return requestSync(accountId) }
+        if MonotonicClock.now - last >= imapInterval { requestSync(accountId) }
     }
 
     /// A Gmail account: its Inbox watched over IMAP IDLE (changes made elsewhere arrive within
@@ -703,6 +800,7 @@ public actor SyncCoordinator {
             let wasAway = leftAt.map { MonotonicClock.now - $0 >= .seconds(10) } ?? false
             if !inUse, wasAway {
                 for id in gmailEngines.keys { requestSync(id) }
+                for id in imapEngines.keys { requestSync(id) }
                 lastLooked.removeAll()
             }
             inUse = true
@@ -764,6 +862,41 @@ public actor SyncCoordinator {
                     update(accountId, failure: error)
                 }
                 await slots.release()
+                continue
+            }
+            if let imap = imapEngines[accountId] {
+                let isInitial = (try? await imap.isInitialSync()) == true
+                let slots = isInitial ? imapFullSyncLimiter : limiter
+                await slots.acquire()
+                lastIMAPCheck[accountId] = .now
+                let spinner = Task { [weak self] in
+                    try? await Task.mmjSleep(for: .seconds(1.5))
+                    if !Task.isCancelled { await self?.showSyncing(accountId) }
+                }
+                defer { spinner.cancel() }
+                var arrived: [String] = []
+                var succeeded = false
+                do {
+                    try await flushQueue(accountId)
+                    let result = try await imap.sync { [weak self] downloaded, total in
+                        await self?.reportHeaders(accountId, downloaded: downloaded, total: total)
+                    }
+                    endHeaders(accountId)
+                    update(accountId, .idle, success: true)
+                    arrived = result.arrived
+                    succeeded = true
+                } catch {
+                    endHeaders(accountId)
+                    update(accountId, failure: error)
+                }
+                await slots.release()
+                if succeeded {
+                    for batch in arrived.chunked(25).map(Array.init) {
+                        try? await imap.fetchBodies(remoteIds: batch)
+                        onArrived(accountId, batch)
+                    }
+                    startDownloads(accountId)
+                }
                 continue
             }
             guard let engine = engines[accountId] else { break }
@@ -843,6 +976,10 @@ public actor SyncCoordinator {
             downloadTasks[accountId] = Task {
                 // No pause between batches: Gmail's limit is per request, and the requests pace themselves.
                 await downloadLoop(accountId, name: gmail.account.name, gmail: true) { try await gmail.downloadNextBatch() }
+            }
+        } else if let imap = imapEngines[accountId] {
+            downloadTasks[accountId] = Task {
+                await downloadLoop(accountId, name: imap.account.name) { try await imap.downloadNextBatch() }
             }
         } else if let engine = engines[accountId] {
             downloadTasks[accountId] = Task {
@@ -1006,7 +1143,7 @@ public actor SyncCoordinator {
     }
 
     private func update(_ accountId: String, failure error: Error) {
-        let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name ?? accountId
+        let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name ?? imapEngines[accountId]?.account.name ?? accountId
         syncLog.error("Sync failed for \(name, privacy: .public): \(ErrorText.technical(error), privacy: .public)")
         if error as? GoogleOAuthError == .signInExpired { return takeOffline(accountId, because: error) }
         update(accountId, .failed(ErrorText.friendly(error)), detail: ErrorText.technical(error))

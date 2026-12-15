@@ -1,0 +1,251 @@
+import Foundation
+import Network
+import Testing
+@testable import IMAPKit
+
+@Suite struct IMAPKitTests {
+    private func text(_ s: String) -> IMAPResponseParser.Segment { .text(Array(s.utf8)) }
+
+    @Test func modifiedUTF7RoundTrip() {
+        let samples = ["INBOX", "Work/Clients", "My été", "R&D & Sales", "日本語フォルダ", "Café & Résumé"]
+        for sample in samples {
+            let encoded = IMAPCodec.encodeModifiedUTF7(sample)
+            let isASCII = encoded.allSatisfy { $0.isASCII }
+            #expect(isASCII)
+            #expect(IMAPCodec.decodeModifiedUTF7(encoded) == sample)
+        }
+        #expect(IMAPCodec.encodeModifiedUTF7("My été") == "My &AOk-t&AOk-")
+        #expect(IMAPCodec.encodeModifiedUTF7("A & B") == "A &- B")
+    }
+
+    @Test func parsesYahooListAndSpecialUse() {
+        let lines = [
+            #"* LIST (\HasNoChildren) "/" "INBOX""#,
+            #"* LIST (\HasNoChildren \Sent) "/" "Sent""#,
+            #"* LIST (\HasNoChildren \Drafts) "/" "Draft""#,
+            #"* LIST (\HasNoChildren \Trash) "/" "Trash""#,
+            #"* LIST (\HasNoChildren \Junk) "/" "Bulk Mail""#,
+            #"* LIST (\HasNoChildren \Archive) "/" "Archive""#,
+            #"* LIST (\HasChildren) "/" "Work""#,
+            #"* LIST (\HasNoChildren) "/" "Work/Caf&AOk-""#,
+            #"* LIST (\Noselect) "/" "[SkipMe]""#,
+        ].map { Array(IMAPResponseParser.parse([text($0)]).dropFirst()) }
+
+        let mailboxes = IMAPClient.parseMailboxes(lines)
+        #expect(mailboxes.count == 9)
+        let byRaw = Dictionary(uniqueKeysWithValues: mailboxes.map { ($0.rawName, $0) })
+        #expect(byRaw["INBOX"]?.role == "inbox")
+        #expect(byRaw["Sent"]?.role == "sent")
+        #expect(byRaw["Draft"]?.role == "drafts")
+        #expect(byRaw["Trash"]?.role == "trash")
+        #expect(byRaw["Bulk Mail"]?.role == "junk")
+        #expect(byRaw["Archive"]?.role == "archive")
+        #expect(byRaw["Work/Caf&AOk-"]?.name == "Work/Café")
+        #expect(byRaw["[SkipMe]"]?.isSelectable == false)
+    }
+
+    @Test func parsesStatusOpenedCopyUIDAndAppendUID() {
+        let statusResp = [
+            Array(IMAPResponseParser.parse([text(#"* STATUS "INBOX" (MESSAGES 42 UNSEEN 5 UIDVALIDITY 1001 UIDNEXT 99 HIGHESTMODSEQ 555)"#)]).dropFirst()),
+        ]
+        let status = IMAPClient.parseStatus(statusResp)
+        #expect(status.messages == 42)
+        #expect(status.unseen == 5)
+        #expect(status.uidValidity == 1001)
+        #expect(status.uidNext == 99)
+        #expect(status.highestModSeq == 555)
+
+        let copyResp = [
+            Array(IMAPResponseParser.parse([text("i5 OK [COPYUID 2002 10:12,15 30:32,40] MOVE completed")]).dropFirst()),
+        ]
+        let copied = IMAPCodec.copyUID(in: copyResp)
+        #expect(copied?.uidValidity == 2002)
+        #expect(copied?.map == [10: 30, 11: 31, 12: 32, 15: 40])
+
+        let appendResp = [
+            Array(IMAPResponseParser.parse([text("i6 OK [APPENDUID 3003 77] APPEND completed")]).dropFirst()),
+        ]
+        let appended = IMAPCodec.appendUID(in: appendResp)
+        #expect(appended?.uidValidity == 3003)
+        #expect(appended?.uid == 77)
+    }
+
+    @Test func parsesObjectIDAndHeaderFetch() throws {
+        let headers = Data("From: Alice <alice@yahoo.com>\r\nSubject: Hello\r\n\r\n".utf8)
+        let response = IMAPResponseParser.parse([
+            text(#"* 1 FETCH (UID 55 FLAGS (\Seen $Forwarded) INTERNALDATE "15-Dec-2026 10:00:00 +0000" RFC822.SIZE 1234 EMAILID (M98765) THREADID (T12345) BODY[HEADER.FIELDS (FROM SUBJECT)] {"# + "\(headers.count)}"),
+            .literal(headers),
+            text(")"),
+        ])
+        let parsed = IMAPClient.parseFetched([Array(response.dropFirst())])
+        let msg = try #require(parsed.first)
+        #expect(msg.uid == 55)
+        #expect(msg.flags == ["\\Seen", "$Forwarded"])
+        #expect(msg.size == 1234)
+        #expect(msg.emailId == "M98765")
+        #expect(msg.threadId == "T12345")
+        #expect(msg.headerData == headers)
+    }
+
+    @Test func imapClientEndToEndOverLocalTCP() async throws {
+        let server = try await ScriptedTCPServer { line, send in
+            if line.contains("LOGIN ") {
+                let tag = line.split(separator: " ").first!
+                send("\(tag) OK [CAPABILITY IMAP4rev1 CONDSTORE MOVE UIDPLUS OBJECTID IDLE ID] LOGIN ok\r\n")
+            } else if line.contains("ID (") {
+                let tag = line.split(separator: " ").first!
+                send("* ID (\"name\" \"YahooIMAP\")\r\n\(tag) OK ID completed\r\n")
+            } else if line.contains("LIST ") {
+                let tag = line.split(separator: " ").first!
+                send("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                send("* LIST (\\HasNoChildren \\Junk) \"/\" \"Bulk Mail\"\r\n")
+                send("\(tag) OK LIST completed\r\n")
+            } else if line.contains("SELECT ") {
+                let tag = line.split(separator: " ").first!
+                send("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n* OK [UIDNEXT 2] ok\r\n* OK [HIGHESTMODSEQ 5] ok\r\n\(tag) OK SELECT completed\r\n")
+            } else if line.contains("UID MOVE ") {
+                let tag = line.split(separator: " ").first!
+                send("* OK [COPYUID 88 1 42] Moved\r\n\(tag) OK UID MOVE completed\r\n")
+            } else if line.contains("LOGOUT") {
+                let tag = line.split(separator: " ").first!
+                send("* BYE\r\n\(tag) OK LOGOUT\r\n")
+            }
+        } greeting: {
+            "* OK [CAPABILITY IMAP4rev1] Yahoo IMAP ready\r\n"
+        }
+
+        let client = IMAPClient(host: "127.0.0.1", port: server.port, useTLS: false, auth: .password(username: "u@yahoo.com", password: "app-password"))
+        try await client.connect()
+        #expect(await client.supportsCondstore)
+        #expect(await client.supportsMove)
+        #expect(await client.supportsUIDPlus)
+        #expect(await client.supportsObjectID)
+
+        let boxes = try await client.listMailboxes()
+        #expect(boxes.map(\.rawName) == ["INBOX", "Bulk Mail"])
+        #expect(boxes[1].role == "junk")
+
+        let opened = try await client.open("INBOX", readOnly: false)
+        #expect(opened.exists == 1 && opened.uidValidity == 77 && opened.highestModSeq == 5)
+
+        let moved = try await client.move([1], to: "Bulk Mail")
+        #expect(moved?.destUidValidity == 88 && moved?.uidMap == [1: 42])
+
+        await client.close()
+    }
+
+    @Test func smtpClientAuthLoginFallbackAndSend() async throws {
+        let state = LockedBox(false)
+        let server = try await ScriptedTCPServer { line, send in
+            if line.hasPrefix("EHLO ") {
+                send("250-smtp.mail.yahoo.com\r\n250-AUTH LOGIN\r\n250 8BITMIME\r\n")
+            } else if line == "AUTH LOGIN" {
+                send("334 VXNlcm5hbWU6\r\n")
+            } else if line == Data("u@yahoo.com".utf8).base64EncodedString() {
+                send("334 UGFzc3dvcmQ6\r\n")
+            } else if line == Data("secret-app-pw".utf8).base64EncodedString() {
+                send("235 2.7.0 Authentication successful\r\n")
+            } else if line.hasPrefix("MAIL FROM:") {
+                send("250 2.1.0 OK\r\n")
+            } else if line.hasPrefix("RCPT TO:") {
+                send("250 2.1.5 OK\r\n")
+            } else if line == "DATA" {
+                state.withLock { $0 = true }
+                send("354 Start mail input\r\n")
+            } else if line == ".", state.withLock({ $0 }) {
+                state.withLock { $0 = false }
+                send("250 2.0.0 OK queued\r\n")
+            } else if line == "QUIT" {
+                send("221 Bye\r\n")
+            }
+        } greeting: {
+            "220 smtp.mail.yahoo.com ESMTP ready\r\n"
+        }
+
+        let smtp = SMTPClient(
+            host: "127.0.0.1", port: server.port, useTLS: false,
+            auth: .password(username: "u@yahoo.com", password: "secret-app-pw"))
+        try await smtp.send(Data("From: u@yahoo.com\r\nTo: r@example.com\r\nSubject: Hi\r\n\r\nHello\r\n".utf8), from: "u@yahoo.com", to: ["r@example.com"])
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func withLock<R>(_ body: (inout T) -> R) -> R { lock.withLock { body(&value) } }
+}
+
+/// Minimal line-oriented local TCP test server for IMAP/SMTP protocol tests.
+private final class ScriptedTCPServer: @unchecked Sendable {
+    private let listener: NWListener
+    let port: Int
+
+    init(
+        onLine: @escaping @Sendable (String, @escaping @Sendable (String) -> Void) -> Void,
+        greeting: @escaping @Sendable () -> String
+    ) async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        self.listener = listener
+        let queue = DispatchQueue(label: "ScriptedTCPServer")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            let handler = ConnectionHandler(connection: connection, onLine: onLine)
+            handler.send(greeting())
+            handler.receiveLoop()
+        }
+        port = try await withCheckedThrowingContinuation { continuation in
+            let resumed = LockedBox(false)
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let first = resumed.withLock { done -> Bool in
+                        defer { done = true }
+                        return !done
+                    }
+                    if first { continuation.resume(returning: Int(listener.port!.rawValue)) }
+                case .failed(let error):
+                    let first = resumed.withLock { done -> Bool in
+                        defer { done = true }
+                        return !done
+                    }
+                    if first { continuation.resume(throwing: error) }
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    deinit { listener.cancel() }
+
+    private final class ConnectionHandler: @unchecked Sendable {
+        let connection: NWConnection
+        let onLine: @Sendable (String, @escaping @Sendable (String) -> Void) -> Void
+        var buffer = Data()
+
+        init(connection: NWConnection, onLine: @escaping @Sendable (String, @escaping @Sendable (String) -> Void) -> Void) {
+            self.connection = connection
+            self.onLine = onLine
+        }
+
+        func send(_ text: String) {
+            connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in })
+        }
+
+        func receiveLoop() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, _ in
+                if let data, !data.isEmpty {
+                    buffer.append(data)
+                    while let nl = buffer.firstIndex(of: 0x0A) {
+                        var lineData = buffer[..<nl]
+                        if lineData.last == 0x0D { lineData = lineData.dropLast() }
+                        buffer.removeSubrange(...nl)
+                        onLine(String(decoding: lineData, as: UTF8.self)) { [self] reply in send(reply) }
+                    }
+                }
+                if !isComplete { receiveLoop() }
+            }
+        }
+    }
+}

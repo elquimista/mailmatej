@@ -1,13 +1,14 @@
 import Foundation
 import Network
 
-/// A TLS byte stream backed by `Network.framework` (`NWConnection`), used by IMAP and SMTP.
+/// A TLS (or plain TCP for tests) byte stream backed by `Network.framework` (`NWConnection`),
+/// shared by IMAP and SMTP.
 ///
 /// Replaces `URLSessionStreamTask`, which is deprecated and has multiple CFNetwork bugs on macOS
 /// (double-resuming timed-out read handlers on hang-up, use-after-free on dropped connecting tasks,
 /// and unsynchronized `NSMutableArray` mutation / heap corruption under concurrent opens on macOS 12).
-final class TLSStream: @unchecked Sendable {
-    enum StreamError: Error, Sendable {
+public final class TLSStream: @unchecked Sendable {
+    public enum StreamError: Error, Sendable {
         case closed
         case timedOut
         case invalidPort
@@ -23,7 +24,7 @@ final class TLSStream: @unchecked Sendable {
     private var nextWaiterID: UInt64 = 0
     private var waiters: [UInt64: @Sendable (Error) -> Void] = [:]
 
-    init(host: String, port: Int, parameters: NWParameters = .tls) {
+    public init(host: String, port: Int, parameters: NWParameters = .tls) {
         self.queue = DispatchQueue(label: "MailMateJ.TLSStream")
         if let rawPort = UInt16(exactly: port), let nwPort = NWEndpoint.Port(rawValue: rawPort) {
             self.connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
@@ -36,7 +37,7 @@ final class TLSStream: @unchecked Sendable {
         close()
     }
 
-    func open() {
+    public func open() {
         lock.withLock {
             guard !started, !closed else { return }
             started = true
@@ -59,7 +60,7 @@ final class TLSStream: @unchecked Sendable {
         }
     }
 
-    func close() {
+    public func close() {
         fail(StreamError.closed)
     }
 
@@ -68,7 +69,7 @@ final class TLSStream: @unchecked Sendable {
         let atEnd: Bool
     }
 
-    func readOnce(minLength: Int, maxLength: Int, timeout: TimeInterval) async throws -> (data: Data?, atEnd: Bool) {
+    public func readOnce(minLength: Int, maxLength: Int, timeout: TimeInterval) async throws -> (data: Data?, atEnd: Bool) {
         let alreadyEOF: Bool = lock.withLock { receivedEOF && terminalError == nil && !closed }
         if alreadyEOF { return (nil, true) }
 
@@ -89,7 +90,7 @@ final class TLSStream: @unchecked Sendable {
         return (result.data, result.atEnd)
     }
 
-    func writeOnce(_ data: Data, timeout: TimeInterval) async throws {
+    public func writeOnce(_ data: Data, timeout: TimeInterval) async throws {
         if data.isEmpty {
             let err: Error? = lock.withLock {
                 if let terminalError { return terminalError }

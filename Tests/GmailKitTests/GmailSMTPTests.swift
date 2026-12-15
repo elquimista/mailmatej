@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import GmailKit
+@testable import IMAPKit
 
 struct GmailSMTPTests {
     @Test func stuffsDotsAndEndsLinesInCRLF() {

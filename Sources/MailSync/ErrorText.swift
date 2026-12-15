@@ -1,12 +1,15 @@
 import Foundation
+import IMAPKit
 import JMAPKit
 
-/// Turns errors from networking, JMAP and the store into sentences a user can act on.
+/// Turns errors from networking, JMAP, IMAP, SMTP and the store into sentences a user can act on.
 /// The raw description stays available (`technical`) for debug builds and logs.
 public enum ErrorText {
     public static func friendly(_ error: Error) -> String {
         if let urlError = error as? URLError { return friendly(urlError) }
         if let jmap = error as? JMAPError { return friendly(jmap) }
+        if let imap = error as? IMAPError { return friendly(imap) }
+        if let smtp = error as? SMTPError { return friendly(smtp) }
         if let method = error as? JMAPMethodError {
             return "The server refused the request (\(method.type))."
         }
@@ -29,6 +32,8 @@ public enum ErrorText {
     /// temporarily unavailable), so the same request may work later, as opposed to being refused.
     public static func isUnreachable(_ error: Error) -> Bool {
         if case JMAPError.http(let status, _, _) = error { return [502, 503, 504].contains(status) }
+        if case IMAPError.closed = error { return true }
+        if case SMTPError.closed = error { return true }
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else { return false }
         let codes: [URLError.Code] = [
@@ -93,6 +98,30 @@ public enum ErrorText {
             return "This server supports JMAP but not JMAP Mail."
         case .tooLarge(let limit):
             return "It’s larger than the server accepts\(limit.map { " (up to \(fileSize($0)))" } ?? "")."
+        }
+    }
+
+    private static func friendly(_ error: IMAPError) -> String {
+        switch error {
+        case .signInRefused:
+            return "The mail server rejected the sign-in. Check the user name and password (for Yahoo Mail, use an App Password)."
+        case .refused(let why):
+            return "The mail server refused the request (\(why))."
+        case .closed:
+            return "The connection to the mail server was lost."
+        case .malformed(let what):
+            return "The mail server’s reply couldn’t be read (\(what))."
+        }
+    }
+
+    private static func friendly(_ error: SMTPError) -> String {
+        switch error {
+        case .signInRefused:
+            return "The outgoing mail server rejected the sign-in. Check the user name and password (for Yahoo Mail, use an App Password)."
+        case .refused(let code, let why):
+            return "The outgoing mail server refused the message (\(code) \(why))."
+        case .closed:
+            return "The connection to the outgoing mail server was lost."
         }
     }
 }

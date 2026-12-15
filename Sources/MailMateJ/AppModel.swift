@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import IMAPKit
 import JMAPKit
 import MailStore
 import MailSync
@@ -174,6 +175,38 @@ final class AppModel {
         return record
     }
 
+    /// Adds a Yahoo Mail or standard IMAP + SMTP account after verifying IMAP credentials.
+    @discardableResult
+    func addIMAPAccount(_ draft: AccountDraft) async throws -> AccountRecord {
+        guard let config = IMAPAccountConfig(sessionURL: draft.sessionURL.absoluteString) else {
+            throw IMAPError.malformed("invalid server address")
+        }
+        let username = draft.username.trimmingCharacters(in: .whitespaces)
+        let client = IMAPClient(
+            host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS,
+            auth: .password(username: username, password: draft.secret))
+        try await client.connect()
+        await client.close()
+
+        let normalizedUser = username.lowercased()
+        if try store.accounts().contains(where: {
+            $0.isIMAP && $0.username.lowercased() == normalizedUser
+                && $0.imapConfig?.imapHost.lowercased() == config.imapHost.lowercased()
+        }) {
+            throw GmailError.alreadyAdded(username)
+        }
+        let record = AccountRecord(
+            name: draft.name.isEmpty ? username : draft.name, kind: AccountRecord.imapKind,
+            sessionURL: config.sessionURL.absoluteString, username: username, authKind: .basic,
+            remoteAccountId: normalizedUser, fullName: draft.fullName,
+            emailAddresses: draft.emailAddresses.isEmpty && username.contains("@") ? username : draft.emailAddresses)
+        try Keychain.set(draft.secret, account: record.id)
+        try store.save(record)
+        refreshNow()
+        await coordinator.addAccount(record)
+        return record
+    }
+
     /// Makes sure the server has a sending identity for each address in the account's Email
     /// Address(es) (named with its Full Name). Returns the ones it refused and why.
     func ensureIdentities(accountId: String) async -> [(email: String, reason: String)] {
@@ -321,6 +354,40 @@ final class AppModel {
             record.emailAddresses = draft.emailAddresses
             try store.save(record)
             return refreshNow()
+        }
+        if old.isIMAP {
+            var record = old
+            record.name = draft.name.isEmpty ? old.name : draft.name
+            record.fullName = draft.fullName
+            record.emailAddresses = draft.emailAddresses
+            record.sessionURL = draft.sessionURL.absoluteString
+            record.username = draft.username
+            let reconnect = record.sessionURL != old.sessionURL || record.username != old.username || !draft.secret.isEmpty
+            if reconnect {
+                guard let config = record.imapConfig else { throw IMAPError.malformed("invalid server address") }
+                var secret = draft.secret
+                if secret.isEmpty {
+                    switch try Self.credentials(for: old) {
+                    case .basic(_, let password): secret = password
+                    case .bearer(let token): secret = token
+                    }
+                }
+                let client = IMAPClient(
+                    host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS,
+                    auth: .password(username: record.username, password: secret))
+                try await client.connect()
+                await client.close()
+                if !draft.secret.isEmpty { try Keychain.set(draft.secret, account: record.id) }
+            }
+            try store.save(record)
+            if reconnect {
+                await coordinator.removeAccount(id: record.id)
+                statuses.removeValue(forKey: record.id)
+                await coordinator.addAccount(record)
+            } else {
+                refreshNow()
+            }
+            return
         }
         var record = old
         record.name = draft.name.isEmpty ? old.name : draft.name

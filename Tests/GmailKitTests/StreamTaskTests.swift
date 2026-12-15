@@ -3,6 +3,7 @@ import Network
 import Testing
 
 @testable import GmailKit
+@testable import IMAPKit
 
 /// Covers stream timeouts, dropped connecting sockets, concurrent opens (which used to trigger a
 /// CFNetwork heap-corruption crash on macOS 12), task cancellation, full-duplex I/O, and refused ports.
@@ -13,7 +14,7 @@ import Testing
         for i in 0..<6 {
             let connection = IMAPConnection(host: "127.0.0.1", port: server.port)
             try await connection.open()
-            await #expect(throws: GmailIMAP.IMAPError.self) { try await connection.readResponse(timeout: 0.3) }
+            await #expect(throws: IMAPError.self) { try await connection.readResponse(timeout: 0.3) }
             if i.isMultiple(of: 2) { kept.append(connection) }  // the others are dropped while connecting
         }
         try await Task.sleep(nanoseconds: 2_500_000_000)  // past the hang-up
@@ -26,7 +27,7 @@ import Testing
         for i in 0..<6 {
             let connection = SMTPConnection(host: "127.0.0.1", port: server.port, timeout: 0.3)
             connection.open()
-            await #expect(throws: GmailSMTP.SMTPError.self) { _ = try await connection.reply() }
+            await #expect(throws: SMTPError.self) { _ = try await connection.reply() }
             if i.isMultiple(of: 2) { kept.append(connection) }
         }
         try await Task.sleep(nanoseconds: 2_500_000_000)
@@ -43,7 +44,7 @@ import Testing
                     try? await connection.open()
                     do {
                         _ = try await connection.readResponse(timeout: 0.25)
-                    } catch is GmailIMAP.IMAPError {
+                    } catch is IMAPError {
                         // expected
                     } catch {
                         Issue.record("Unexpected error: \(error)")
@@ -118,7 +119,7 @@ import Testing
         try await connection.open()
 
         let start = Date()
-        await #expect(throws: GmailIMAP.IMAPError.self) {
+        await #expect(throws: IMAPError.self) {
             _ = try await connection.readResponse(timeout: 30)
         }
         #expect(Date().timeIntervalSince(start) < 5.0)

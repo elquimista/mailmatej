@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MailMateJ — Native macOS Mail Client for JMAP &amp; Gmail</title>
-<meta name="description" content="MailMateJ is a native macOS mail client for JMAP and Gmail accounts, in the style of MailMate — keyboard-driven, fast, and built with zero servers of its own.">
-<meta property="og:title" content="MailMateJ — Native macOS Mail Client for JMAP &amp; Gmail">
-<meta property="og:description" content="MailMate’s keyboard-driven layout, smart mailboxes, and Correspondence view in a fast native AppKit client for JMAP and Gmail.">
+<title>MailMateJ — Native macOS Mail Client for JMAP, Gmail, Yahoo &amp; IMAP</title>
+<meta name="description" content="MailMateJ is a native macOS mail client for JMAP, Gmail, Yahoo Mail, and IMAP accounts, in the style of MailMate — keyboard-driven, fast, and built with zero servers of its own.">
+<meta property="og:title" content="MailMateJ — Native macOS Mail Client for JMAP, Gmail, Yahoo &amp; IMAP">
+<meta property="og:description" content="MailMate’s keyboard-driven layout, smart mailboxes, and Correspondence view in a fast native AppKit client for JMAP, Gmail, Yahoo Mail, and IMAP.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="assets/app-icon.png">
 <link rel="icon" type="image/png" href="assets/favicon.png">
@@ -58,7 +58,7 @@
           </span>
         </div>
 
-        <h1>Native macOS email,<br>built for <span class="gradient-text">JMAP &amp; Gmail.</span></h1>
+        <h1>Native macOS email,<br>built for <span class="gradient-text">JMAP, Gmail, Yahoo &amp; IMAP.</span></h1>
 
         <p class="hero-lede">
           MailMateJ is a personal email app for the Mac designed after
@@ -139,12 +139,12 @@
             <div class="card-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
             </div>
-            <h3>JMAP native, with first-class Gmail support</h3>
+            <h3>JMAP native, with Gmail, Yahoo &amp; IMAP support</h3>
             <p>
               Built directly on the JMAP standard (RFC 8620/8621) with automatic DNS &amp;
               <code>/.well-known/jmap</code> discovery, batched requests, and WebSocket or
-              EventSource push for Fastmail and Stalwart — alongside full Gmail &amp; Google
-              Workspace accounts over OAuth, IMAP IDLE, Gmail API, and SMTP.
+              EventSource push for Fastmail and Stalwart — alongside Gmail &amp; Google Workspace,
+              Yahoo Mail, and standard IMAP/SMTP servers.
             </p>
           </div>
           <div class="mini-surface">
@@ -163,6 +163,14 @@
                   <span class="tag-chip accent">OAuth 2.0</span>
                   <span class="tag-chip">IMAP IDLE</span>
                   <span class="tag-chip">Labels as Mailboxes</span>
+                </span>
+              </div>
+              <div class="proto-row">
+                <span class="proto-name"><span class="proto-dot" style="background:#6001d2"></span>Yahoo Mail &amp; IMAP</span>
+                <span class="proto-tags">
+                  <span class="tag-chip accent">IMAP / SMTP</span>
+                  <span class="tag-chip">CONDSTORE</span>
+                  <span class="tag-chip">IDLE</span>
                 </span>
               </div>
             </div>
@@ -376,28 +384,29 @@
         <span class="eyebrow">Gmail &amp; Privacy</span>
         <h2>Your mail stays on your Mac. Nowhere else.</h2>
         <p>
-          MailMateJ has no servers of its own. It connects directly from your Mac to Google and your
-          other mail providers — with full transparency into how Gmail access works.
+          MailMateJ has no servers of its own. It connects directly from your Mac to Google, Yahoo,
+          and your other mail providers — with full transparency into how account access works.
         </p>
       </div>
 
       <div class="trust-grid">
         <div class="trust-card reveal">
-          <h3>Gmail accounts</h3>
+          <h3>Gmail &amp; Yahoo Mail accounts</h3>
           <p>
             To add a Gmail account, MailMateJ asks you to sign in with Google in your browser and to
             allow it full access to your Gmail (the <code>https://mail.google.com/</code> scope).
+            For Yahoo Mail, MailMateJ connects directly to Yahoo's IMAP and SMTP servers
+            (<code>imap.mail.yahoo.com</code> and <code>smtp.mail.yahoo.com</code>) over TLS.
           </p>
           <p>
-            It uses that access only to do what a mail app does for you: show your mail and labels,
-            keep them in step with Gmail over IMAP IDLE and the Gmail API, mark, flag, move, label,
-            archive, and delete messages when you ask, and send or redirect the mail you write over
-            SMTP.
+            It uses that access only to do what a mail app does for you: show your mail and folders,
+            keep them in step over IMAP IDLE and provider APIs, mark, flag, move, label, archive, and
+            delete messages when you ask, and send or redirect the mail you write over SMTP.
           </p>
           <p>
-            Your mail is kept on your Mac, and your OAuth tokens are stored exclusively in the macOS
-            Keychain. MailMateJ has no servers of its own: it talks only to Google and to your other
-            mail servers.
+            Your mail is kept on your Mac, and your credentials and OAuth tokens are stored
+            exclusively in the macOS Keychain. MailMateJ has no servers of its own: it talks only to
+            Google, Yahoo, and the other mail servers you add.
           </p>
 
           <div class="policy-link-bar">
@@ -424,7 +433,7 @@
               </div>
               <div class="arch-node">
                 <div class="arch-node-title">Your Mail Servers</div>
-                <div class="arch-node-sub">Google · Fastmail<br>Stalwart · JMAP</div>
+                <div class="arch-node-sub">Google · Yahoo<br>Fastmail · JMAP · IMAP</div>
               </div>
             </div>
 
@@ -454,7 +463,7 @@
     <div class="footer-inner">
       <div class="footer-left">
         <img src="assets/app-icon.png" alt="" width="24" height="24">
-        <span><strong>MailMateJ</strong> · Native macOS mail for JMAP &amp; Gmail</span>
+        <span><strong>MailMateJ</strong> · Native macOS mail for JMAP, Gmail, Yahoo &amp; IMAP</span>
       </div>
       <div class="footer-links">
         <a href="#features">Features</a>

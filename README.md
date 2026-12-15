@@ -7,8 +7,9 @@ A MailMate-style, native macOS mail client with JMAP support. Personal use; buil
 | Path | What |
 |---|---|
 | `Sources/JMAPKit` | JMAP client: session, batched requests with back-references, blob upload and download, WebSocket and EventSource push. No UI or storage. |
+| `Sources/IMAPKit` | Standard IMAP + SMTP client over Network.framework TLS (CONDSTORE, MOVE, UIDPLUS, OBJECTID, SPECIAL-USE, IDLE, AUTH PLAIN/LOGIN/XOAUTH2/OAUTHBEARER). No UI or storage. |
 | `Sources/MailStore` | SQLite (GRDB) source of truth: schema, list/correspondence/search queries, raw `.eml` store. Protocol-neutral. |
-| `Sources/MailSync` | `JMAPAccountSync` (state strings + `/changes`, full download, message changes, sending) and `SyncCoordinator` (bounded concurrency, push, polling). |
+| `Sources/MailSync` | `JMAPAccountSync`, `GmailAccountSync`, `IMAPAccountSync`, and `SyncCoordinator` (bounded concurrency, push/IDLE, polling). |
 | `Sources/MailMateJ` | AppKit app: sidebar, virtualized and threaded message lists, Correspondence layout, WebKit message view, composer, account and mailbox settings. SwiftUI only for the Settings window's Counters pane. |
 | `Sources/mmj-sync` | Headless sync CLI for development. |
 | `dev/stalwart` | Local Stalwart server and a seeding script. |
@@ -29,6 +30,8 @@ Add accounts with the toolbar button or **File → Add Account…**, which opens
 - **Fastmail**: `fastmail.com` as the server and an API token (Settings → Privacy & Security → API tokens) as the password.
 
 - **Gmail and Google Workspace**: type the address; **Account Type** switches to Gmail by itself (for gmail.com, and for domains whose mail servers are Google's), or choose it. **Sign In…** opens Google's sign-in in your browser. This needs a Google OAuth client built into the app (see [Gmail](#gmail)). Gmail accounts sync (labels as mailboxes, checked every minute), and marking, flagging, archiving, moving, deleting and Junk work as on other accounts; sending and drafts come later. Archive is MailMate's "[Gmail]/Archive" label (made when first needed) plus mail with no label, so both apps agree. Messages come whole in one step (listed, searchable and downloaded at once, newest first) over Gmail's IMAP, signed in with the same Google token: at the network's speed, where the API's quota (6,000 units a minute per account, 60 a message) would allow about 95 a minute. The API keeps labels, changes and actions in step, and takes over the downloading when IMAP isn't available. A first sync interrupted by quitting carries on where it was.
+- **Yahoo Mail**: type a Yahoo address (`yahoo.*`, `ymail.com`, `rocketmail.com`, `myyahoo.com`, or a domain on Yahoo MX); **Account Type** switches to Yahoo Mail automatically (`imap.mail.yahoo.com:993` + `smtp.mail.yahoo.com:465`). Generate an **App Password** in Yahoo Account Info → Account Security and paste it into the App Password field. Syncs all folders (including `Bulk Mail` as Junk) with IMAP IDLE, CONDSTORE, MOVE, UIDPLUS, and OBJECTID, full background downloads, drafts, and sending (without duplicating Yahoo's server-side Sent copy).
+- **Generic IMAP**: choose **IMAP** in Account Type and enter your IMAP server (and optional SMTP server, defaulting to the IMAP host), user name, and password.
 
 Account Type also fills in the server where the address tells it: Fastmail by its mail servers, other domains by their JMAP DNS record (`_jmap._tcp`).
 

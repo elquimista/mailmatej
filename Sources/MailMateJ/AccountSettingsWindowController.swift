@@ -1,13 +1,11 @@
 import AppKit
-import JMAPKit
 import GmailKit
+import IMAPKit
+import JMAPKit
 import MailStore
 
-/// "JMAP Account Settings": MailMate's IMAP Account Settings window for a JMAP account. JMAP both
-/// receives and sends, so one server section stands in for MailMate's IMAP and SMTP sections.
-/// Account Type, worked out from the first email address (see `detectType`) unless chosen, can make it
-/// "Gmail Account Settings" (gmail.com or a Google Workspace domain): no server or password, Sign In
-/// opens Google's sign-in in the browser.
+/// "JMAP Account Settings" / "Gmail Account Settings" / "Yahoo Mail Account Settings" / "IMAP Account Settings".
+/// Account Type is worked out from the first email address (see `detectType`) unless chosen by hand.
 ///
 /// Laid out with fixed frames at MailMate's positions (measured at 1x, y from the top of the content):
 /// labels right-aligned at 131 pt, fields from 143 pt, 306 pt wide (200 pt beside Port and Require SSL),
@@ -22,19 +20,26 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private let descriptionField = NSTextField()
     private let fullNameField = NSTextField()
     private let emailField = NSTextField()
+    private let serverLabel = NSTextField(labelWithString: "JMAP Server:")
     private let serverField = NSTextField()
     private let portCheckbox = NSButton(checkboxWithTitle: "Port", target: nil, action: nil)
     private let portField = NSTextField()
+    private let smtpLabel = NSTextField(labelWithString: "SMTP Server:")
+    private let smtpServerField = NSTextField()
+    private let smtpPortCheckbox = NSButton(checkboxWithTitle: "Port", target: nil, action: nil)
+    private let smtpPortField = NSTextField()
+    private let userLabel = NSTextField(labelWithString: "User Name:")
     private let userField = NSTextField()
     private let sslCheckbox = NSButton(checkboxWithTitle: "Require SSL", target: nil, action: nil)
+    private let passwordLabel = NSTextField(labelWithString: "Password:")
     private let passwordField = NSSecureTextField()
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let addButton = NSButton(title: "Add", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private var isAdding = false
     private let typePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private var serverLabels: [NSTextField] = []
     private let gmailNote = NSTextField(wrappingLabelWithString: "")
+    private let yahooNote = NSTextField(wrappingLabelWithString: "")
     private let helpButton = NSButton(title: "", target: nil, action: nil)
     /// Account Type was picked by hand, so the address no longer decides it.
     private var typeChosen = false
@@ -42,7 +47,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private var serverFilledIn = false
     private var detectTask: Task<Void, Never>?
 
-    enum AccountType: Int { case jmap, gmail }
+    enum AccountType: Int { case jmap, gmail, yahoo, imap }
 
     init(model: AppModel, editing: AccountRecord? = nil, onClose: @escaping () -> Void) {
         self.model = model
@@ -86,10 +91,13 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         @discardableResult
         func label(_ text: String, row y: CGFloat, inset: CGFloat = 0) -> NSTextField {
             let label = NSTextField(labelWithString: text)
+            configureLabel(label, row: y, inset: inset)
+            return label
+        }
+        func configureLabel(_ label: NSTextField, row y: CGFloat, inset: CGFloat = 0) {
             label.alignment = .right
             label.frame = NSRect(x: 0, y: y + 1, width: 133 + inset, height: 17)
             content.addSubview(label)
-            return label
         }
         func field(_ field: NSTextField, x: CGFloat = 143, y: CGFloat, width: CGFloat) {
             field.frame = NSRect(x: x, y: y, width: width, height: 21)
@@ -118,18 +126,16 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
         // Account Type: what the address says (see `detectType`), or the user's choice.
         let typeLabel = label("Account Type:", row: 125, inset: 2)
-        typePopup.addItems(withTitles: ["JMAP", "Gmail"])
+        typePopup.addItems(withTitles: ["JMAP", "Gmail", "Yahoo Mail", "IMAP"])
         typePopup.sizeToFit()
-        // Its bezel's left edge on the text fields', its title's capitals on the label's (measured at 1x:
-        // centred on the row it sat 2 pt high; the pop-up's reported baseline is 1 pt below its title's).
         let baseline = typeLabel.frame.minY + typeLabel.firstBaselineOffsetFromTop
         typePopup.frame = NSRect(
-            x: 141, y: (baseline - typePopup.firstBaselineOffsetFromTop).rounded() - 1, width: 120, height: typePopup.frame.height)
+            x: 141, y: (baseline - typePopup.firstBaselineOffsetFromTop).rounded() - 1, width: 130, height: typePopup.frame.height)
         typePopup.target = self
         typePopup.action = #selector(typeChosen(_:))
         content.addSubview(typePopup)
 
-        serverLabels.append(label("JMAP Server:", row: 153, inset: 2))
+        configureLabel(serverLabel, row: 153, inset: 2)
         field(serverField, y: 153, width: 200)
         serverField.placeholderString = "mail.example.com"
         portCheckbox.frame = NSRect(x: 350, y: 154, width: 54, height: 18)
@@ -139,13 +145,23 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         field(portField, x: 407, y: 153, width: 42)
         portField.isEnabled = false
 
-        serverLabels.append(label("User Name:", row: 182, inset: 2))
+        configureLabel(smtpLabel, row: 182, inset: 2)
+        field(smtpServerField, y: 182, width: 200)
+        smtpServerField.placeholderString = "Optional (defaults to IMAP)"
+        smtpPortCheckbox.frame = NSRect(x: 350, y: 183, width: 54, height: 18)
+        smtpPortCheckbox.target = self
+        smtpPortCheckbox.action = #selector(smtpPortToggled(_:))
+        content.addSubview(smtpPortCheckbox)
+        field(smtpPortField, x: 407, y: 182, width: 42)
+        smtpPortField.isEnabled = false
+
+        configureLabel(userLabel, row: 182, inset: 2)
         field(userField, y: 182, width: 200)
         sslCheckbox.frame = NSRect(x: 350, y: 183, width: 100, height: 18)
         sslCheckbox.state = .on
         content.addSubview(sslCheckbox)
 
-        serverLabels.append(label("Password:", row: 211, inset: 2))
+        configureLabel(passwordLabel, row: 211, inset: 2)
         field(passwordField, y: 211, width: 200)
 
         // In place of the server rows for Gmail.
@@ -154,6 +170,14 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         gmailNote.frame = NSRect(x: 143, y: 155, width: 306, height: 48)
         gmailNote.isHidden = true
         content.addSubview(gmailNote)
+
+        // Under App Password for Yahoo Mail.
+        yahooNote.stringValue = "Yahoo Mail requires an App Password: in Yahoo Account Info → Account Security, choose Generate app password."
+        yahooNote.textColor = .secondaryLabelColor
+        yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        yahooNote.frame = NSRect(x: 143, y: 213, width: 306, height: 34)
+        yahooNote.isHidden = true
+        content.addSubview(yahooNote)
 
         helpButton.target = self
         helpButton.action = #selector(showHelp(_:))
@@ -248,10 +272,43 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         descriptionField.stringValue = account.name
         fullNameField.stringValue = account.fullName
         emailField.stringValue = account.emailAddresses
-        typePopup.selectItem(at: (account.isGmail ? AccountType.gmail : .jmap).rawValue)
+        let kind: AccountType =
+            if account.isGmail { .gmail }
+            else if account.isYahoo { .yahoo }
+            else if account.isIMAP { .imap }
+            else { .jmap }
+        typePopup.selectItem(at: kind.rawValue)
         typePopup.isEnabled = false  // an account keeps its type
         typeChosen = true
         if account.isGmail {
+            addButton.title = "Save"
+            applyType()
+            updateAddButton()
+            return
+        }
+        if account.isIMAP, let config = account.imapConfig {
+            if !account.isYahoo {
+                serverField.stringValue = config.imapHost
+                sslCheckbox.state = config.imapTLS ? .on : .off
+                let defaultIMAPPort = config.imapTLS ? 993 : 143
+                if config.imapPort != defaultIMAPPort {
+                    portCheckbox.state = .on
+                    portField.isEnabled = true
+                    portField.stringValue = String(config.imapPort)
+                }
+                if config.smtpHost != config.imapHost {
+                    smtpServerField.stringValue = config.smtpHost
+                }
+                let defaultSMTPPort = config.smtpTLS ? 465 : 587
+                if config.smtpPort != defaultSMTPPort {
+                    smtpPortCheckbox.state = .on
+                    smtpPortField.isEnabled = true
+                    smtpPortField.stringValue = String(config.smtpPort)
+                }
+            }
+            userField.stringValue = account.username
+            updateUserPlaceholder()
+            passwordField.placeholderString = "Unchanged"
             addButton.title = "Save"
             applyType()
             updateAddButton()
@@ -271,6 +328,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         updateUserPlaceholder()
         passwordField.placeholderString = "Unchanged"
         addButton.title = "Save"
+        applyType()
         updateAddButton()
     }
 
@@ -279,6 +337,12 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     @objc private func portToggled(_ sender: NSButton) {
         portField.isEnabled = sender.state == .on
         if portField.isEnabled { window?.makeFirstResponder(portField) }
+        updateAddButton()
+    }
+
+    @objc private func smtpPortToggled(_ sender: NSButton) {
+        smtpPortField.isEnabled = sender.state == .on
+        if smtpPortField.isEnabled { window?.makeFirstResponder(smtpPortField) }
         updateAddButton()
     }
 
@@ -313,15 +377,16 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    /// An address's account type: Gmail for gmail.com, and for domains whose mail Google handles
-    /// (Google Workspace, by their MX records); otherwise JMAP, with the server where it's known
-    /// (Fastmail by its mail servers, others by their `_jmap._tcp` record).
+    /// An address's account type: Gmail for gmail.com / Google Workspace; Yahoo Mail for yahoo.*/ymail.com/
+    /// rocketmail.com/myyahoo.com or Yahoo MX; otherwise JMAP (Fastmail or `_jmap._tcp` SRV).
     static func detectType(_ address: String) async -> (type: AccountType, server: String?) {
         guard let at = address.lastIndex(of: "@") else { return (.jmap, nil) }
         let domain = address[address.index(after: at)...].lowercased()
         if domain == "gmail.com" || domain == "googlemail.com" { return (.gmail, nil) }
+        if IMAPAccountConfig.isYahooDomain(domain) { return (.yahoo, nil) }
         let mx = await DNSLookup.mailServers(domain)
         if mx.contains(where: { $0.hasSuffix("google.com") || $0.hasSuffix("googlemail.com") }) { return (.gmail, nil) }
+        if mx.contains(where: { $0.hasSuffix("yahoodns.net") }) { return (.yahoo, nil) }
         if domain.hasPrefix("fastmail.") || mx.contains(where: { $0.hasSuffix("messagingengine.com") }) { return (.jmap, "fastmail.com") }
         if let jmap = await DNSLookup.jmapServer(domain) {
             return (.jmap, jmap.port == 443 ? jmap.host : "\(jmap.host):\(jmap.port)")
@@ -334,38 +399,77 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         userField.placeholderString = emailAddresses.first ?? ""
     }
 
-    private var isFastmail: Bool {
-        let server = serverField.stringValue.lowercased()
-        return server.contains("fastmail.com")
+    private var accountType: AccountType {
+        AccountType(rawValue: typePopup.indexOfSelectedItem) ?? .jmap
     }
 
-    /// Gmail (or Google Workspace), signed in with Google rather than a password.
-    private var isGmail: Bool { typePopup.indexOfSelectedItem == AccountType.gmail.rawValue }
+    private var isFastmail: Bool {
+        accountType == .jmap && serverField.stringValue.lowercased().contains("fastmail.com")
+    }
 
-    /// Shows the window for its account type: Gmail has no server section, just a note about signing in.
+    /// Shows the window for its account type, laying out the rows cleanly and resizing height to fit.
     private func applyType() {
-        let gmail = isGmail
-        window?.title = gmail ? "Gmail Account Settings" : "JMAP Account Settings"
-        for view in serverLabels as [NSView] + [serverField, portCheckbox, portField, userField, sslCheckbox, passwordField] {
-            view.isHidden = gmail
+        let type = accountType
+        window?.title = switch type {
+        case .jmap: "JMAP Account Settings"
+        case .gmail: "Gmail Account Settings"
+        case .yahoo: "Yahoo Mail Account Settings"
+        case .imap: "IMAP Account Settings"
         }
-        gmailNote.isHidden = !gmail || editing != nil
-        if editing == nil { addButton.title = gmail ? "Sign In…" : "Add" }
+
+        let showServer = type == .jmap || type == .imap
+        let showSMTP = type == .imap
+        let showCreds = type != .gmail
+        let showSSL = type == .jmap || type == .imap
+
+        serverLabel.stringValue = type == .imap ? "IMAP Server:" : "JMAP Server:"
+        serverField.placeholderString = type == .imap ? "imap.example.com" : "mail.example.com"
+        passwordLabel.stringValue = type == .yahoo ? "App Password:" : "Password:"
+
+        for view in [serverLabel, serverField, portCheckbox, portField] as [NSView] { view.isHidden = !showServer }
+        for view in [smtpLabel, smtpServerField, smtpPortCheckbox, smtpPortField] as [NSView] { view.isHidden = !showSMTP }
+        for view in [userLabel, userField, passwordLabel, passwordField] as [NSView] { view.isHidden = !showCreds }
+        sslCheckbox.isHidden = !showSSL
+        gmailNote.isHidden = type != .gmail || editing != nil
+        yahooNote.isHidden = type != .yahoo
+
+        // Position rows according to the active account type.
+        let userY: CGFloat = switch type {
+        case .jmap: 182
+        case .yahoo: 153
+        case .imap: 211
+        case .gmail: 182
+        }
+        let passwordY = userY + 29
+
+        userLabel.frame.origin.y = userY + 1
+        userField.frame.origin.y = userY
+        sslCheckbox.frame.origin.y = userY + 1
+        passwordLabel.frame.origin.y = passwordY + 1
+        passwordField.frame.origin.y = passwordY
+        yahooNote.frame.origin.y = passwordY + 29
+
+        if editing == nil { addButton.title = type == .gmail ? "Sign In…" : "Add" }
         fitHeight()
         window?.recalculateKeyViewLoop()
     }
 
-    /// Ends the window 12 pt below its last row, as below the JMAP server section's Password: Gmail's
-    /// sign-in note when adding, else its Account Type row.
+    /// Ends the window 12 pt below its last visible row.
     private func fitHeight() {
         guard let window else { return }
         let last: CGFloat
-        if !isGmail {
+        switch accountType {
+        case .jmap, .imap:
             last = passwordField.frame.maxY
-        } else if !gmailNote.isHidden {
-            last = gmailNote.frame.minY + gmailNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: gmailNote.frame.width, height: 1000)).height
-        } else {
-            last = 125 + 21  // Account Type's row
+        case .yahoo:
+            let noteHeight = yahooNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
+            last = yahooNote.frame.minY + noteHeight
+        case .gmail:
+            if !gmailNote.isHidden {
+                last = gmailNote.frame.minY + gmailNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: gmailNote.frame.width, height: 1000)).height
+            } else {
+                last = 125 + 21  // Account Type's row
+            }
         }
         let height = (last + 12 + 32 + 12).rounded()  // the buttons, then MailMate's 12 pt margin
         guard let content = window.contentView, content.frame.height != height else { return }
@@ -388,15 +492,27 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     private func updateAddButton() {
-        if isGmail || editing?.isGmail == true {
+        switch accountType {
+        case .gmail:
             addButton.isEnabled = !isAdding
-            return
+        case .yahoo:
+            let user = !userName.isEmpty
+            let password = editing != nil || !passwordField.stringValue.isEmpty
+            addButton.isEnabled = user && password && !isAdding
+        case .imap:
+            let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+            let user = !userName.isEmpty
+            let port = portCheckbox.state == .off || Int(portField.stringValue).map { (1...65535).contains($0) } == true
+            let smtpPort = smtpPortCheckbox.state == .off || Int(smtpPortField.stringValue).map { (1...65535).contains($0) } == true
+            let password = editing != nil || !passwordField.stringValue.isEmpty
+            addButton.isEnabled = server && user && port && smtpPort && password && !isAdding
+        case .jmap:
+            let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+            let user = isFastmail || !userName.isEmpty
+            let port = portCheckbox.state == .off || Int(portField.stringValue).map { (1...65535).contains($0) } == true
+            let password = editing != nil || !passwordField.stringValue.isEmpty
+            addButton.isEnabled = server && user && port && password && !isAdding
         }
-        let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
-        let user = isFastmail || !userName.isEmpty
-        let port = portCheckbox.state == .off || Int(portField.stringValue).map { (1...65535).contains($0) } == true
-        let password = editing != nil || !passwordField.stringValue.isEmpty  // Editing keeps the saved one.
-        addButton.isEnabled = server && user && port && password && !isAdding
     }
 
     /// The user name, or (left empty) the first email address, as servers usually expect it.
@@ -406,6 +522,15 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     private var emailAddresses: [String] { AccountRecord.addresses(in: emailField.stringValue) }
+
+    /// The formatted Email Address(es) string, preserving any display names typed.
+    private var formattedEmailAddresses: String {
+        AccountRecord.namedAddresses(in: emailField.stringValue).map { entry in
+            guard let name = entry.name else { return entry.email }
+            let quoted = name.contains(",") || name.contains(";") ? "\"\(name)\"" : name
+            return "\(quoted) <\(entry.email)>"
+        }.joined(separator: ", ")
+    }
 
     /// The server's JMAP session URL: Fastmail's fixed one, else the server's `.well-known/jmap`,
     /// with the scheme from Require SSL and the port if one is set.
@@ -422,8 +547,34 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         return url
     }
 
+    /// Builds an `IMAPAccountConfig` for Yahoo Mail or generic IMAP.
+    private var imapConfig: IMAPAccountConfig? {
+        if accountType == .yahoo { return .yahoo }
+        let rawHost = Self.cleanHost(serverField.stringValue)
+        guard !rawHost.isEmpty else { return nil }
+        let useTLS = sslCheckbox.state == .on
+        let imapPort = (portCheckbox.state == .on ? Int(portField.stringValue) : nil) ?? (useTLS ? 993 : 143)
+        let rawSMTP = Self.cleanHost(smtpServerField.stringValue)
+        let smtpHost = rawSMTP.isEmpty ? rawHost : rawSMTP
+        let smtpPort = (smtpPortCheckbox.state == .on ? Int(smtpPortField.stringValue) : nil) ?? (useTLS ? 465 : 587)
+        return IMAPAccountConfig(
+            imapHost: rawHost, imapPort: imapPort, imapTLS: useTLS,
+            smtpHost: smtpHost, smtpPort: smtpPort, smtpTLS: useTLS)
+    }
+
+    private static func cleanHost(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespaces)
+        if let range = s.range(of: "://") { s = String(s[range.upperBound...]) }
+        if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
     @objc private func add(_ sender: Any?) {
-        if isGmail || editing?.isGmail == true { return addGmail() }
+        switch accountType {
+        case .gmail: return addGmail()
+        case .yahoo, .imap: return addIMAP()
+        case .jmap: break
+        }
         guard let url = sessionURL else {
             return showError("That doesn’t look like a server address.")
         }
@@ -432,12 +583,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             username: isFastmail ? "" : userName, authKind: isFastmail ? .bearer : .basic,
             secret: passwordField.stringValue.trimmingCharacters(in: isFastmail ? .whitespacesAndNewlines : []),
             fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
-            emailAddresses: AccountRecord.namedAddresses(in: emailField.stringValue).map { entry in
-                // Kept as typed: "Name <address>" or the address, so names show in From.
-                guard let name = entry.name else { return entry.email }
-                let quoted = name.contains(",") || name.contains(";") ? "\"\(name)\"" : name
-                return "\(quoted) <\(entry.email)>"
-            }.joined(separator: ", "))
+            emailAddresses: formattedEmailAddresses)
         isAdding = true
         progress.startAnimation(nil)
         updateAddButton()
@@ -455,9 +601,43 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                 } else {
                     accountId = try await model.addAccount(draft).id
                 }
-                // Give listed addresses identities of their own where the server allows; the others are
-                // sent through the account's own identity (see MailStore.identities), so a refusal is fine.
                 _ = await model.ensureIdentities(accountId: accountId)
+                close()
+            } catch {
+                showError(AppModel.describe(error))
+            }
+        }
+    }
+
+    /// Adds (or saves) a Yahoo Mail or generic IMAP account, validating IMAP credentials first.
+    private func addIMAP() {
+        guard let config = imapConfig else {
+            return showError("That doesn’t look like a server address.")
+        }
+        // Yahoo App Passwords are often copied with spaces ("abcd efgh ijkl mnop"); strip spaces for Yahoo.
+        let rawSecret = passwordField.stringValue
+        let secret = config.isYahoo ? rawSecret.filter { !$0.isWhitespace } : rawSecret
+        let draft = AccountDraft(
+            name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
+            sessionURL: config.sessionURL,
+            username: userName, authKind: .basic, secret: secret,
+            fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
+            emailAddresses: formattedEmailAddresses.isEmpty && userName.contains("@") ? userName : formattedEmailAddresses)
+        isAdding = true
+        progress.startAnimation(nil)
+        updateAddButton()
+        Task {
+            defer {
+                isAdding = false
+                progress.stopAnimation(nil)
+                updateAddButton()
+            }
+            do {
+                if let editing {
+                    try await model.updateAccount(editing, with: draft)
+                } else {
+                    try await model.addIMAPAccount(draft)
+                }
                 close()
             } catch {
                 showError(AppModel.describe(error))
@@ -515,12 +695,15 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             Email Address(es) are your addresses on this account, comma-separated; the first one is also \
             the user name if you leave User Name empty.
 
+            Account Type follows the first email address: Gmail for gmail.com and Google Workspace, \
+            Yahoo Mail for yahoo.com, ymail.com, rocketmail.com and myyahoo.com, and JMAP for Fastmail \
+            and domains with a JMAP record. You can also choose it, including generic IMAP.
+
             JMAP Server is the server’s host name, e.g. mail.example.com. For Fastmail, enter fastmail.com \
             and an API token (Settings → Privacy & Security → API tokens) as the password.
 
-            Account Type follows the first email address: Gmail for gmail.com and for domains whose mail \
-            Google handles (Google Workspace). You can also choose it. For Gmail, Sign In opens Google’s \
-            sign-in in your browser.
+            For Yahoo Mail, generate an App Password in Yahoo Account Info → Account Security and paste it \
+            in App Password.
             """)
         text.preferredMaxLayoutWidth = 320
         let controller = NSViewController()

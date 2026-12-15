@@ -421,6 +421,22 @@ enum Schema {
                 """)
         }
 
+        m.registerMigration("v27-imap-location") { db in
+            // Maps each IMAP message's stable remoteId to its current folder UIDVALIDITY and UID,
+            // so moving a message between folders preserves remoteId, blobId, and queued mutations.
+            try db.execute(sql: """
+                CREATE TABLE imap_location (
+                    accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+                    remoteId TEXT NOT NULL,
+                    mailboxRemoteId TEXT NOT NULL,
+                    uidValidity INTEGER NOT NULL,
+                    uid INTEGER NOT NULL,
+                    PRIMARY KEY (accountId, mailboxRemoteId, uid)
+                ) WITHOUT ROWID;
+                CREATE INDEX imap_location_remote ON imap_location(accountId, remoteId);
+                """)
+        }
+
         return m
     }
 }

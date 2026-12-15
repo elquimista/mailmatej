@@ -1,4 +1,5 @@
 import Foundation
+import IMAPKit
 
 /// Gmail over IMAP (imap.gmail.com), signed in with the same Google token as the API (XOAUTH2), for
 /// downloading whole messages fast: IMAP isn't metered per message as the Gmail API is (60 quota units
@@ -68,8 +69,10 @@ public actor GmailIMAP {
     public func connect() async throws {
         guard connection == nil else { return }
         let connection = IMAPConnection(host: host, port: 993)
-        try await connection.open()
-        _ = try await connection.readResponse()  // the greeting
+        try await mapError {
+            try await connection.open()
+            _ = try await connection.readResponse()  // the greeting
+        }
         self.connection = connection
         do {
             let token = try await tokens.accessToken()
@@ -176,25 +179,13 @@ public actor GmailIMAP {
 
     /// SELECT's or EXAMINE's untagged responses' codes: "OK [UIDVALIDITY 3] …", "OK [HIGHESTMODSEQ 9] …".
     static func opened(_ responses: [[IMAPValue]]) -> Opened {
-        var opened = Opened()
-        for code in responses.joined().compactMap(\.atom) where code.hasPrefix("[") {
-            let parts = code.dropFirst().dropLast().split(separator: " ")
-            guard parts.count == 2 else { continue }
-            switch parts[0].uppercased() {
-            case "UIDVALIDITY": opened.uidValidity = UInt32(parts[1])
-            case "HIGHESTMODSEQ": opened.highestModSeq = UInt64(parts[1])
-            default: break
-            }
-        }
-        return opened
+        let parsed = IMAPClient.parseOpened(rawName: "", readOnly: true, responses: responses)
+        return Opened(uidValidity: parsed.uidValidity, highestModSeq: parsed.highestModSeq)
     }
 
     /// The UIDs in SEARCH responses ("SEARCH 4 9 12 (MODSEQ 917)": CONDSTORE's list is skipped).
     static func searchResults(_ responses: [[IMAPValue]]) -> [UInt32] {
-        responses.flatMap { response -> [UInt32] in
-            guard response.first?.atom?.uppercased() == "SEARCH" else { return [] }
-            return response.dropFirst().compactMap { $0.atom.flatMap { UInt32($0) } }
-        }
+        IMAPCodec.searchResults(responses)
     }
 
     /// Flags of the open mailbox's messages, with their Gmail ids: of these UIDs, or of all whose flags or
@@ -218,17 +209,12 @@ public actor GmailIMAP {
 
     // MARK: IDLE
 
-    /// Waits for changes in the open mailbox (IMAP IDLE, RFC 2177) and calls `onChange` for each the
-    /// server announces (new mail, a message gone, flags changed), for `duration` (IDLE is renewed well
-    /// within the 29 minutes servers allow), then ends the IDLE. Reading just waits for the server; a
-    /// timer ends the IDLE when its time is up, and if the server doesn't answer that within `timeout`
-    /// the connection is taken for dead: closed, and this throws.
     public func idle(for durationSeconds: Double, timeout: Double = 20, onChange: @Sendable () -> Void) async throws {
         guard let connection else { throw IMAPError.closed }
         let tag = nextTag()
-        try await connection.send(Data("\(tag) IDLE\r\n".utf8))
+        try await mapError { try await connection.send(Data("\(tag) IDLE\r\n".utf8)) }
         while true {  // "+ idling"
-            let response = try await connection.readResponse(timeout: timeout)
+            let response = try await mapError { try await connection.readResponse(timeout: timeout) }
             if response.first?.atom == "+" { break }
             if response.first?.atom == tag { throw IMAPError.refused("IDLE") }
         }
@@ -238,7 +224,7 @@ public actor GmailIMAP {
             guard !finished.isSet else { return }
             try? await connection.send(Data("DONE\r\n".utf8))
             try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000.0))
-            if !finished.isSet { await connection.close() }  // no answer: the connection is gone
+            if !finished.isSet { await connection.close() }
         }
         defer {
             finished.set()
@@ -246,8 +232,8 @@ public actor GmailIMAP {
         }
         let wait = durationSeconds + timeout + 60
         while true {
-            let response = try await connection.readResponse(timeout: wait)
-            if response.first?.atom == tag { return }  // the IDLE ended (by the timer, or the server)
+            let response = try await mapError { try await connection.readResponse(timeout: wait) }
+            if response.first?.atom == tag { return }
             if response.first?.atom == "*", response.count >= 3,
                 let kind = response[2].atom?.uppercased(), ["EXISTS", "EXPUNGE", "FETCH"].contains(kind)
             {
@@ -256,7 +242,6 @@ public actor GmailIMAP {
         }
     }
 
-    /// Set once, from any thread.
     private final class Finished: @unchecked Sendable {
         private let lock = NSLock()
         private var value = false
@@ -271,20 +256,18 @@ public actor GmailIMAP {
         return "m\(tag)"
     }
 
-    /// Sends a command and collects its untagged responses until it completes; NO or BAD throw. A
-    /// continuation request ("+ …", a failed XOAUTH2 explaining itself) is answered with `onContinuation`.
     private func command(_ text: String, onContinuation: Data? = nil) async throws -> [[IMAPValue]] {
         guard let connection else { throw IMAPError.closed }
         let tag = nextTag()
-        try await connection.send(Data("\(tag) \(text)\r\n".utf8))
+        try await mapError { try await connection.send(Data("\(tag) \(text)\r\n".utf8)) }
         var untagged: [[IMAPValue]] = []
         while true {
-            let response = try await connection.readResponse()
+            let response = try await mapError { try await connection.readResponse() }
             guard let first = response.first?.atom else { continue }
             if first == "*" {
                 untagged.append(Array(response.dropFirst()))
             } else if first == "+" {
-                try await connection.send(onContinuation ?? Data("\r\n".utf8))
+                try await mapError { try await connection.send(onContinuation ?? Data("\r\n".utf8)) }
             } else if first == tag {
                 let status = response.count > 1 ? response[1].atom?.uppercased() : nil
                 guard status == "OK" else {
@@ -295,370 +278,24 @@ public actor GmailIMAP {
         }
     }
 
-    // MARK: Values
-
-    /// A FETCH response's items by name ("UID" → 42, "BODY[]" → the message).
-    static func fetchFields(_ response: [IMAPValue]) -> [String: IMAPValue]? {
-        guard response.count >= 3, response[1].atom?.uppercased() == "FETCH", case .list(let items) = response[2] else { return nil }
-        var fields: [String: IMAPValue] = [:]
-        var index = 0
-        while index + 1 < items.count {
-            if let key = items[index].atom?.uppercased() { fields[key] = items[index + 1] }
-            index += 2
-        }
-        return fields
-    }
-
-    /// "1:5,9,12:20" for UIDs (sorted, runs as ranges).
-    static func uidSet(_ uids: [UInt32]) -> String {
-        let sorted = Array(Set(uids)).sorted()
-        var parts: [String] = []
-        var start = sorted[0], end = sorted[0]
-        for uid in sorted.dropFirst() {
-            if uid == end + 1 {
-                end = uid
-            } else {
-                parts.append(start == end ? "\(start)" : "\(start):\(end)")
-                start = uid
-                end = uid
-            }
-        }
-        parts.append(start == end ? "\(start)" : "\(start):\(end)")
-        return parts.joined(separator: ",")
-    }
-
-    static func quoted(_ text: String) -> String {
-        "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-    }
-
-    /// "17-Jul-1996 02:44:25 -0700" (RFC 3501 INTERNALDATE). Thread-safe, allocation-free ASCII parser.
-    static func internalDate(_ text: String) -> Date? {
-        var s = Substring(text)
-        while let first = s.first, first == " " || first == "\t" { s = s.dropFirst() }
-        while let last = s.last, last == " " || last == "\t" { s = s.dropLast() }
-        // Fast path: "d-MMM-yyyy HH:mm:ss ±HHMM" (25 or 26 ASCII bytes).
-        if let parsed = parseFastInternalDate(s) { return parsed }
-        return internalDateLock.withLock { internalDateFormatter.date(from: String(s)) }
-    }
-
-    private static func parseFastInternalDate(_ s: Substring) -> Date? {
-        let bytes = Array(s.utf8)
-        let n = bytes.count
-        guard n == 25 || n == 26 else { return nil }
-        var i = 0
-        func digit(_ idx: Int) -> Int? {
-            let b = bytes[idx]
-            return (b >= 0x30 && b <= 0x39) ? Int(b - 0x30) : nil
-        }
-        let day: Int
-        if n == 26 {
-            guard let d0 = digit(0), let d1 = digit(1) else { return nil }
-            day = d0 * 10 + d1
-            i = 2
-        } else {
-            guard let d0 = digit(0) else { return nil }
-            day = d0
-            i = 1
-        }
-        guard (1...31).contains(day), bytes[i] == 0x2D else { return nil }  // '-'
-        let month: Int
-        switch (bytes[i + 1] | 0x20, bytes[i + 2] | 0x20, bytes[i + 3] | 0x20) {
-        case (0x6A, 0x61, 0x6E): month = 1
-        case (0x66, 0x65, 0x62): month = 2
-        case (0x6D, 0x61, 0x72): month = 3
-        case (0x61, 0x70, 0x72): month = 4
-        case (0x6D, 0x61, 0x79): month = 5
-        case (0x6A, 0x75, 0x6E): month = 6
-        case (0x6A, 0x75, 0x6C): month = 7
-        case (0x61, 0x75, 0x67): month = 8
-        case (0x73, 0x65, 0x70): month = 9
-        case (0x6F, 0x63, 0x74): month = 10
-        case (0x6E, 0x6F, 0x76): month = 11
-        case (0x64, 0x65, 0x63): month = 12
-        default: return nil
-        }
-        guard bytes[i + 4] == 0x2D,
-            let y0 = digit(i + 5), let y1 = digit(i + 6), let y2 = digit(i + 7), let y3 = digit(i + 8),
-            bytes[i + 9] == 0x20,
-            let h0 = digit(i + 10), let h1 = digit(i + 11), bytes[i + 12] == 0x3A,
-            let m0 = digit(i + 13), let m1 = digit(i + 14), bytes[i + 15] == 0x3A,
-            let s0 = digit(i + 16), let s1 = digit(i + 17), bytes[i + 18] == 0x20,
-            bytes[i + 19] == 0x2B || bytes[i + 19] == 0x2D,
-            let zh0 = digit(i + 20), let zh1 = digit(i + 21), let zm0 = digit(i + 22), let zm1 = digit(i + 23)
-        else { return nil }
-        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
-        let hour = h0 * 10 + h1
-        let minute = m0 * 10 + m1
-        let second = s0 * 10 + s1
-        let zHours = zh0 * 10 + zh1
-        let zMins = zm0 * 10 + zm1
-        guard (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second), zHours <= 23, zMins <= 59 else {
-            return nil
-        }
-        let maxDay: Int = switch month {
-        case 2: (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
-        case 4, 6, 9, 11: 30
-        default: 31
-        }
-        guard day <= maxDay else { return nil }
-        let y = year - (month <= 2 ? 1 : 0)
-        let era = (y >= 0 ? y : y - 399) / 400
-        let yoe = y - era * 400
-        let mp = month + (month > 2 ? -3 : 9)
-        let doy = (153 * mp + 2) / 5 + day - 1
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-        let days = era * 146_097 + doe - 719_468
-        let offset = (zHours * 60 + zMins) * 60 * (bytes[i + 19] == 0x2D ? -1 : 1)
-        return Date(timeIntervalSince1970: Double(days) * 86400.0 + Double(hour * 3600 + minute * 60 + second - offset))
-    }
-
-    private static let internalDateLock = NSLock()
-    private static let internalDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "d-MMM-yyyy HH:mm:ss Z"
-        return formatter
-    }()
-
-    /// IMAP's modified UTF-7 (RFC 3501 §5.1.3), as Gmail writes non-ASCII label names: "&AOk-" is "é".
-    static func decodeModifiedUTF7(_ text: String) -> String {
-        guard text.contains("&") else { return text }
-        var out = ""
-        var rest = text[...]
-        while let amp = rest.firstIndex(of: "&") {
-            out += rest[..<amp]
-            guard let dash = rest[amp...].firstIndex(of: "-") else { out += rest[amp...]; return out }
-            let encoded = rest[rest.index(after: amp)..<dash]
-            if encoded.isEmpty {
-                out += "&"
-            } else {
-                var base64 = encoded.replacingOccurrences(of: ",", with: "/")
-                while base64.count % 4 != 0 { base64 += "=" }
-                if let data = Data(base64Encoded: base64), let decoded = String(data: data, encoding: .utf16BigEndian) {
-                    out += decoded
-                } else {
-                    out += rest[amp...dash]
-                }
-            }
-            rest = rest[rest.index(after: dash)...]
-        }
-        return out + rest
-    }
-}
-
-// MARK: - Responses
-
-/// One value of an IMAP response: an atom (NIL included), a string (quoted or literal), or a list.
-indirect enum IMAPValue: Sendable {
-    case atom(String)
-    case string(Data)
-    case list([IMAPValue])
-
-    var atom: String? {
-        if case .atom(let text) = self { return text }
-        return nil
-    }
-
-    /// An atom or string as text (NIL is nil).
-    var text: String? {
-        switch self {
-        case .atom(let text): text.uppercased() == "NIL" ? nil : text
-        case .string(let data): String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        case .list: nil
-        }
-    }
-
-    var data: Data? {
-        switch self {
-        case .string(let data): data
-        case .atom(let text): text.uppercased() == "NIL" ? nil : Data(text.utf8)
-        case .list: nil
-        }
-    }
-}
-
-/// Reads IMAP responses: a response is a line, continued after each literal ({n} then n bytes).
-struct IMAPResponseParser {
-    enum Segment {
-        case text([UInt8])
-        case literal(Data)
-    }
-
-    /// Parses one whole response into its values.
-    static func parse(_ segments: [Segment]) -> [IMAPValue] {
-        var parser = Cursor(segments: segments)
-        var values: [IMAPValue] = []
-        while let value = parser.next() { values.append(value) }
-        return values
-    }
-
-    private struct Cursor {
-        let segments: [Segment]
-        var segment = 0
-        var offset = 0
-
-        init(segments: [Segment]) { self.segments = segments }
-
-        private var current: [UInt8]? {
-            guard segment < segments.count, case .text(let bytes) = segments[segment] else { return nil }
-            return bytes
-        }
-
-        private mutating func skipSpaces() {
-            while let bytes = current, offset < bytes.count, bytes[offset] == 0x20 { offset += 1 }
-        }
-
-        /// The next value, or nil at a list's end (or the response's).
-        mutating func next(inList: Bool = false) -> IMAPValue? {
-            skipSpaces()
-            guard let bytes = current else { return nil }
-            guard offset < bytes.count else { return nil }
-            let byte = bytes[offset]
-            switch byte {
-            case UInt8(ascii: "("):
-                offset += 1
-                var items: [IMAPValue] = []
-                while true {
-                    skipSpaces()
-                    guard let now = current, offset < now.count else { break }
-                    if now[offset] == UInt8(ascii: ")") {
-                        offset += 1
-                        break
-                    }
-                    guard let item = next(inList: true) else { break }
-                    items.append(item)
-                }
-                return .list(items)
-            case UInt8(ascii: ")") where inList:
-                return nil
-            case UInt8(ascii: "\""):
-                offset += 1
-                var text: [UInt8] = []
-                while offset < bytes.count, bytes[offset] != UInt8(ascii: "\"") {
-                    if bytes[offset] == UInt8(ascii: "\\"), offset + 1 < bytes.count { offset += 1 }
-                    text.append(bytes[offset])
-                    offset += 1
-                }
-                offset += 1
-                return .string(Data(text))
-            case UInt8(ascii: "{"):
-                // A literal: "{n}" ends this text; the data is the next segment.
-                segment += 1
-                offset = 0
-                guard segment < segments.count, case .literal(let data) = segments[segment] else { return .string(Data()) }
-                segment += 1
-                return .string(data)
-            default:
-                // An atom, brackets and all ("BODY[]", "[ALERT]"), up to a space or parenthesis outside them.
-                var text: [UInt8] = []
-                var depth = 0
-                while offset < bytes.count {
-                    let c = bytes[offset]
-                    if c == UInt8(ascii: "[") { depth += 1 }
-                    if c == UInt8(ascii: "]") { depth -= 1 }
-                    if depth <= 0, c == 0x20 || c == UInt8(ascii: "(") || c == UInt8(ascii: ")") { break }
-                    text.append(c)
-                    offset += 1
-                }
-                return .atom(String(decoding: text, as: UTF8.self))
-            }
-        }
-    }
-}
-
-/// A TLS connection reading whole IMAP responses (literals included).
-actor IMAPConnection {
-    private let stream: TLSStream
-    private var buffer: [UInt8] = []
-    private var bufferStart = 0
-
-    init(host: String, port: Int) {
-        stream = TLSStream(host: host, port: port)
-    }
-
-    deinit { stream.close() }
-
-    func open() async throws {
-        stream.open()
-    }
-
-    func close() {
-        stream.close()
-    }
-
-    func send(_ data: Data) async throws {
+    private func mapError<T>(_ work: () async throws -> T) async throws -> T {
         do {
-            try await stream.writeOnce(data, timeout: 60)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw GmailIMAP.IMAPError.closed
-        }
-    }
-
-    /// One response, parsed.
-    func readResponse() async throws -> [IMAPValue] {
-        try await readResponse(timeout: 120)
-    }
-
-    /// One response, parsed; it must start within `timeout` seconds (else the connection counts as gone).
-    func readResponse(timeout: Double) async throws -> [IMAPValue] {
-        do {
-            return try await readWholeResponse(firstLineTimeout: timeout)
-        } catch let error as GmailIMAP.IMAPError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw GmailIMAP.IMAPError.closed  // timed out, refused, or closed under it
-        }
-    }
-
-    private func readWholeResponse(firstLineTimeout: Double) async throws -> [IMAPValue] {
-        var segments: [IMAPResponseParser.Segment] = []
-        var first = true
-        while true {
-            let line = try await readLine(timeout: first ? firstLineTimeout : 120)
-            first = false
-            segments.append(.text(line))
-            // A line ending in "{n}" (or "{n+}") is followed by n bytes, then the response goes on.
-            guard line.last == UInt8(ascii: "}"), let open = line.lastIndex(of: UInt8(ascii: "{")),
-                let count = Int(String(decoding: line[(open + 1)..<(line.count - 1)].filter { $0 != UInt8(ascii: "+") }, as: UTF8.self))
-            else { break }
-            segments.append(.literal(try await readBytes(count)))
-        }
-        return IMAPResponseParser.parse(segments)
-    }
-
-    private func fill(timeout: Double = 120) async throws {
-        let (data, atEnd) = try await stream.readOnce(minLength: 1, maxLength: 1 << 20, timeout: timeout)
-        if let data, !data.isEmpty {
-            if bufferStart > 0, bufferStart > buffer.count / 2 {
-                buffer.removeFirst(bufferStart)
-                bufferStart = 0
+            return try await work()
+        } catch let error as IMAPKit.IMAPError {
+            switch error {
+            case .signInRefused(let why): throw IMAPError.signInRefused(why)
+            case .refused(let why): throw IMAPError.refused(why)
+            case .closed: throw IMAPError.closed
+            case .malformed(let what): throw IMAPError.malformed(what)
             }
-            buffer.append(contentsOf: data)
-        } else if atEnd {
-            throw GmailIMAP.IMAPError.closed
         }
     }
 
-    private func readLine(timeout: Double = 120) async throws -> [UInt8] {
-        while true {
-            if let end = buffer[bufferStart...].firstIndex(of: 0x0A) {
-                var line = Array(buffer[bufferStart..<end])
-                if line.last == 0x0D { line.removeLast() }
-                bufferStart = end + 1
-                return line
-            }
-            try await fill(timeout: timeout)
-        }
-    }
+    // MARK: Values (forwarded to IMAPCodec)
 
-    private func readBytes(_ count: Int) async throws -> Data {
-        while buffer.count - bufferStart < count { try await fill() }
-        let data = Data(buffer[bufferStart..<(bufferStart + count)])
-        bufferStart += count
-        return data
-    }
+    static func fetchFields(_ response: [IMAPValue]) -> [String: IMAPValue]? { IMAPCodec.fetchFields(response) }
+    static func uidSet(_ uids: [UInt32]) -> String { IMAPCodec.uidSet(uids) }
+    static func quoted(_ text: String) -> String { IMAPCodec.quoted(text) }
+    static func internalDate(_ text: String) -> Date? { IMAPCodec.internalDate(text) }
+    static func decodeModifiedUTF7(_ text: String) -> String { IMAPCodec.decodeModifiedUTF7(text) }
 }

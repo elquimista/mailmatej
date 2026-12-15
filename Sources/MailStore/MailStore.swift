@@ -323,13 +323,13 @@ public final class MailStore: Sendable {
     }
 
     /// The JMAP identity sending as this address, whose signature can be kept on its server (Gmail's
-    /// are changed in Gmail).
+    /// are changed in Gmail; IMAP accounts keep signatures locally).
     public func jmapIdentity(email: String) throws -> SignatureRecord.Server? {
         try dbPool.read { db in
             try Row.fetchOne(db, sql: """
                 SELECT i.accountId, i.remoteId, i.email FROM identity i JOIN account a ON a.id = i.accountId
-                WHERE a.isEnabled AND a.kind <> ? AND i.email = ? ORDER BY a.sortOrder LIMIT 1
-                """, arguments: [AccountRecord.gmailKind, email.lowercased()]
+                WHERE a.isEnabled AND a.kind = ? AND i.email = ? ORDER BY a.sortOrder LIMIT 1
+                """, arguments: [AccountRecord.jmapKind, email.lowercased()]
             ).map { SignatureRecord.Server(accountId: $0["accountId"], identityId: $0["remoteId"], email: $0["email"]) }
         }
     }
@@ -340,8 +340,8 @@ public final class MailStore: Sendable {
             var result: [String: SignatureRecord.Server] = [:]
             let rows = try Row.fetchAll(db, sql: """
                 SELECT i.accountId, i.remoteId, i.email FROM identity i JOIN account a ON a.id = i.accountId
-                WHERE a.isEnabled AND a.kind <> ? ORDER BY a.sortOrder
-                """, arguments: [AccountRecord.gmailKind])
+                WHERE a.isEnabled AND a.kind = ? ORDER BY a.sortOrder
+                """, arguments: [AccountRecord.jmapKind])
             for row in rows {
                 let email: String = row["email"]
                 let key = email.lowercased()
@@ -910,6 +910,7 @@ public final class MailStore: Sendable {
                         SELECT p.blobId FROM message_part p JOIN message m ON m.id = p.messageId
                         WHERE m.accountId = ? AND m.remoteId IN (\(marks))
                         """, arguments: arguments))
+                try db.execute(sql: "DELETE FROM imap_location WHERE accountId = ? AND remoteId IN (\(marks))", arguments: arguments)
                 try db.execute(sql: "DELETE FROM message WHERE accountId = ? AND remoteId IN (\(marks))", arguments: arguments)
             }
         }
@@ -925,6 +926,136 @@ public final class MailStore: Sendable {
         for blobId in files.raw { blobs.remove(accountId: accountId, blobId: blobId) }
         for blobId in files.parts { try? FileManager.default.removeItem(at: blobs.partURL(accountId: accountId, blobId: blobId)) }
         if !moves.isEmpty { try refreshSmartCatalog() }
+    }
+
+    // MARK: IMAP locations
+
+    /// All tracked IMAP UID locations in one mailbox of an account.
+    public func imapLocations(accountId: String, mailboxRemoteId: String) throws -> [IMAPLocation] {
+        try dbPool.read { db in
+            try Row.fetchAll(
+                db, sql: """
+                    SELECT remoteId, mailboxRemoteId, uidValidity, uid FROM imap_location
+                    WHERE accountId = ? AND mailboxRemoteId = ?
+                    """, arguments: [accountId, mailboxRemoteId]
+            ).map { row in
+                IMAPLocation(
+                    remoteId: row["remoteId"], mailboxRemoteId: row["mailboxRemoteId"],
+                    uidValidity: UInt32(row["uidValidity"] as Int64), uid: UInt32(row["uid"] as Int64))
+            }
+        }
+    }
+
+    /// All tracked IMAP UID locations for the given message `remoteIds`.
+    public func imapLocations(accountId: String, remoteIds: [String]) throws -> [IMAPLocation] {
+        guard !remoteIds.isEmpty else { return [] }
+        return try dbPool.read { db in
+            var result: [IMAPLocation] = []
+            for chunk in remoteIds.chunked(Self.writeBatch) {
+                let marks = Self.placeholders(chunk.count)
+                let rows = try Row.fetchAll(
+                    db, sql: """
+                        SELECT remoteId, mailboxRemoteId, uidValidity, uid FROM imap_location
+                        WHERE accountId = ? AND remoteId IN (\(marks))
+                        """, arguments: StatementArguments([accountId] + chunk))
+                for row in rows {
+                    result.append(IMAPLocation(
+                        remoteId: row["remoteId"], mailboxRemoteId: row["mailboxRemoteId"],
+                        uidValidity: UInt32(row["uidValidity"] as Int64), uid: UInt32(row["uid"] as Int64)))
+                }
+            }
+            return result
+        }
+    }
+
+    /// Inserts or updates IMAP UID locations.
+    public func upsertIMAPLocations(accountId: String, _ locations: [IMAPLocation]) throws {
+        guard !locations.isEmpty else { return }
+        for chunk in locations.chunked(Self.writeBatch) {
+            try write { db in
+                let stmt = try db.cachedStatement(sql: """
+                    INSERT INTO imap_location (accountId, remoteId, mailboxRemoteId, uidValidity, uid)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (accountId, mailboxRemoteId, uid) DO UPDATE SET
+                        remoteId = excluded.remoteId,
+                        uidValidity = excluded.uidValidity
+                    """)
+                for loc in chunk {
+                    try stmt.execute(arguments: [accountId, loc.remoteId, loc.mailboxRemoteId, Int64(loc.uidValidity), Int64(loc.uid)])
+                }
+            }
+        }
+    }
+
+    /// Removes IMAP UID locations for specific UIDs in one mailbox.
+    public func deleteIMAPLocations(accountId: String, mailboxRemoteId: String, uids: [UInt32]) throws {
+        guard !uids.isEmpty else { return }
+        for chunk in uids.chunked(Self.writeBatch) {
+            try write { db in
+                let marks = Self.placeholders(chunk.count)
+                let args: [(any DatabaseValueConvertible)?] = [accountId, mailboxRemoteId] + chunk.map { Int64($0) }
+                try db.execute(
+                    sql: "DELETE FROM imap_location WHERE accountId = ? AND mailboxRemoteId = ? AND uid IN (\(marks))",
+                    arguments: StatementArguments(args))
+            }
+        }
+    }
+
+    /// Clears all IMAP UID locations for one mailbox (e.g., on UIDVALIDITY change or folder deletion).
+    public func clearIMAPLocations(accountId: String, mailboxRemoteId: String) throws {
+        try write { db in
+            try db.execute(
+                sql: "DELETE FROM imap_location WHERE accountId = ? AND mailboxRemoteId = ?",
+                arguments: [accountId, mailboxRemoteId])
+        }
+    }
+
+    /// Updates `imap_location` when a folder is renamed on the server.
+    public func renameIMAPLocations(accountId: String, from oldMailbox: String, to newMailbox: String) throws {
+        try write { db in
+            try db.execute(
+                sql: "UPDATE imap_location SET mailboxRemoteId = ? WHERE accountId = ? AND mailboxRemoteId = ?",
+                arguments: [newMailbox, accountId, oldMailbox])
+        }
+    }
+
+    /// Existing `blobId`s for the given `remoteIds` (so moving a message via EMAILID preserves its downloaded blob).
+    public func blobIDsByRemoteID(accountId: String, remoteIds: [String]) throws -> [String: String] {
+        guard !remoteIds.isEmpty else { return [:] }
+        return try dbPool.read { db in
+            var result: [String: String] = [:]
+            for chunk in remoteIds.chunked(Self.writeBatch) {
+                let marks = Self.placeholders(chunk.count)
+                let rows = try Row.fetchAll(
+                    db, sql: "SELECT remoteId, blobId FROM message WHERE accountId = ? AND remoteId IN (\(marks))",
+                    arguments: StatementArguments([accountId] + chunk))
+                for row in rows { result[row["remoteId"]] = row["blobId"] }
+            }
+            return result
+        }
+    }
+
+    /// Updates `message_mailbox` for a set of `remoteIds` to match their remaining `imap_location` folders,
+    /// returning those `remoteIds` that no longer exist in any folder (and should be deleted).
+    public func reconcileIMAPMailboxes(accountId: String, remoteIds: [String]) throws -> [String] {
+        guard !remoteIds.isEmpty else { return [] }
+        let remaining = try imapLocations(accountId: accountId, remoteIds: remoteIds)
+        var byRemote: [String: Set<String>] = [:]
+        for loc in remaining { byRemote[loc.remoteId, default: []].insert(loc.mailboxRemoteId) }
+        var gone: [String] = []
+        var updates: [String: (keywords: Set<String>, mailboxes: Set<String>)] = [:]
+        for remoteId in Set(remoteIds) {
+            if let boxes = byRemote[remoteId], !boxes.isEmpty {
+                updates[remoteId] = ([], boxes)
+            } else {
+                gone.append(remoteId)
+            }
+        }
+        if !updates.isEmpty {
+            // managed: [] leaves existing keywords untouched while updating mailbox membership.
+            try setKeywordsAndMailboxes(accountId: accountId, updates, among: [])
+        }
+        return gone
     }
 
     /// Which of `candidates` an account's messages or their parts use.

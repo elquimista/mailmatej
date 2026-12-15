@@ -304,20 +304,22 @@ enum MailboxSymbols {
     ]
 
     /// Sources' symbols, drawn here (`image`), as MailMate picks one by provider: Gmail's G, Fastmail's
-    /// mark, and SF's network globe for the rest.
+    /// mark, Yahoo's Y, and SF's network globe for the rest.
     static let gmail = "mailmatej.gmail"
     static let fastmail = "mailmatej.fastmail"
+    static let yahoo = "mailmatej.yahoo"
     static let network = "mailmatej.network"
     /// Each one's size in the sidebar, in points square (see `sourceImage`), and how it's drawn.
     private static let drawings: [String: (size: CGFloat, draw: @Sendable (CGFloat) -> Void)] = [
-        gmail: (12, drawG), fastmail: (13, drawFastmail), network: (13, drawNetwork),
+        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo), network: (13, drawNetwork),
     ]
     static var drawn: Set<String> { Set(drawings.keys) }
 
-    /// A source's symbol: Gmail's G, Fastmail's mark for an account on its servers (fastmail.com or
-    /// messagingengine.com, as MailMate tells them), else the network globe.
+    /// A source's symbol: Gmail's G, Yahoo's Y, Fastmail's mark for an account on its servers
+    /// (fastmail.com or messagingengine.com, as MailMate tells them), else the network globe.
     static func symbol(for account: AccountRecord) -> String {
         if account.isGmail { return gmail }
+        if account.isYahoo { return yahoo }
         let host = URL(string: account.sessionURL)?.host?.lowercased() ?? ""
         let onFastmail = ["fastmail.com", "messagingengine.com"].contains { host == $0 || host.hasSuffix("." + $0) }
         return onFastmail ? fastmail : network
@@ -386,6 +388,35 @@ enum MailboxSymbols {
         envelope.line(to: NSPoint(x: left, y: bottom))
         envelope.close()
         envelope.fill()
+    }
+
+    /// Yahoo's Y! mark simplified for a 12 pt template sidebar icon: a bold Y with a small dot beside it.
+    private static func drawYahoo(_ size: CGFloat) {
+        let stroke = size / 5.5
+        let path = NSBezierPath()
+        path.lineWidth = stroke
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        let yMidX = size * 0.38
+        let yTop = size * 0.85
+        let yFork = size * 0.44
+        let yBottom = size * 0.14
+        path.move(to: NSPoint(x: size * 0.12, y: yTop))
+        path.line(to: NSPoint(x: yMidX, y: yFork))
+        path.line(to: NSPoint(x: size * 0.64, y: yTop))
+        path.move(to: NSPoint(x: yMidX, y: yFork))
+        path.line(to: NSPoint(x: yMidX, y: yBottom))
+        NSColor.black.set()
+        path.stroke()
+        // The exclamation mark tilted slightly right.
+        let bang = NSBezierPath()
+        bang.lineWidth = stroke * 0.88
+        bang.lineCapStyle = .round
+        bang.move(to: NSPoint(x: size * 0.87, y: yTop))
+        bang.line(to: NSPoint(x: size * 0.78, y: size * 0.42))
+        bang.stroke()
+        let dotR = stroke * 0.52
+        NSBezierPath(ovalIn: NSRect(x: size * 0.75 - dotR, y: size * 0.18 - dotR, width: dotR * 2, height: dotR * 2)).fill()
     }
 
     /// SF's network globe: at a point size equal to the size, its outline is that wide, centred in the

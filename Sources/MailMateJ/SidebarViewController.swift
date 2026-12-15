@@ -1714,7 +1714,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
         // MailMate's "New IMAP Mailbox in “…”…" (without the account's type: "Smart" tells the other apart)
         // and "Edit IMAP Account…", naming it.
-        let kind = node.accountId.map { (try? model.store.account(id: $0))?.isGmail == true ? "Gmail" : "JMAP" }
+        let kind = node.accountId.flatMap { (try? model.store.account(id: $0))?.displayKind }
         var account: [NSMenuItem] = []
         if kind != nil, canHoldMailboxes(node) {
             let new = item("New Mailbox in “\(node.title)”…", #selector(newMailboxClicked(_:)))
@@ -2343,12 +2343,14 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         if select(key: key) { beginRename(key: key, thenEdit: false) }
     }
 
-    /// An account, and its mailboxes, except one of Gmail's own (Inbox, Sent Mail, ...: Gmail nests only
-    /// its labels) and one a Submailboxes tab makes.
+    /// An account, and its mailboxes, except system mailboxes of Gmail or Yahoo (neither nests folders inside
+    /// system mailboxes) and one a Submailboxes tab makes.
     private func canHoldMailboxes(_ node: SidebarNode) -> Bool {
         if node.kind == .account { return true }
         guard isServerMailbox(node), let accountId = node.accountId else { return false }
-        return node.role == nil || (try? model.store.account(id: accountId))?.isGmail != true
+        if node.role == nil { return true }
+        let account = try? model.store.account(id: accountId)
+        return account?.isGmail != true && account?.isYahoo != true
     }
 
     /// A mailbox of an account's server (not one a Submailboxes tab makes).
@@ -2358,12 +2360,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     /// MailMate's Mailbox Type ▸ None, Drafts, Sent Messages, ..., for a JMAP account's mailbox (Gmail's
-    /// are fixed), with the one it is checked; Archive gets a dash for one that's the archive only by its
-    /// name here, not on its server. None for Inbox; greyed out while the account is offline, and while
-    /// its server makes it.
+    /// and IMAP servers' are fixed), with the one it is checked; Archive gets a dash for one that's the
+    /// archive only by its name here, not on its server. None for Inbox; greyed out while the account is
+    /// offline, and while its server makes it.
     private func mailboxTypeItem(_ node: SidebarNode) -> NSMenuItem? {
         guard isServerMailbox(node), node.role != "inbox", let accountId = node.accountId,
-            (try? model.store.account(id: accountId))?.isGmail == false
+            (try? model.store.account(id: accountId))?.isJMAP == true
         else { return nil }
         let item = NSMenuItem(title: "Mailbox Type", action: nil, keyEquivalent: "")
         guard !node.key.contains(MailStore.pendingMailboxPrefix), !model.isOffline(accountId: accountId) else { return item }
@@ -2480,10 +2482,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         return !node.key.contains(MailStore.pendingMailboxPrefix) && !model.isOffline(accountId: accountId)
     }
 
-    /// A server mailbox that can't be renamed: Inbox, and Gmail's own mailboxes (it renames labels only).
+    /// A server mailbox that can't be renamed: Inbox, and Gmail's or Yahoo's system mailboxes.
     private func hasFixedName(_ node: SidebarNode) -> Bool {
         guard let role = node.role else { return false }
-        return role == "inbox" || node.accountId.flatMap { try? model.store.account(id: $0) }?.isGmail == true
+        if role == "inbox" { return true }
+        let account = node.accountId.flatMap { try? model.store.account(id: $0) }
+        return account?.isGmail == true || account?.isYahoo == true
     }
 
     /// Edits a smart mailbox's, account's or folder's name in its row; false if the row isn't shown.
@@ -2604,8 +2608,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     @objc private func removeClicked(_ sender: NSMenuItem) {
         guard let node = sender.representedObject as? SidebarNode, let id = node.accountId else { return }
         // MailMate's: a panel of its own with the app's icon, Remove the default button.
-        let gmail = (try? model.store.account(id: id))?.isGmail == true
-        if Self.removeAccountAlert(name: node.title, kind: gmail ? "Gmail" : "JMAP").runModal() == .alertFirstButtonReturn {
+        let kind = (try? model.store.account(id: id))?.displayKind ?? "JMAP"
+        if Self.removeAccountAlert(name: node.title, kind: kind).runModal() == .alertFirstButtonReturn {
             model.removeAccount(id: id)
         }
     }

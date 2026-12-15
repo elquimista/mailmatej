@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import GmailKit
+@testable import IMAPKit
 
 struct GmailIMAPTests {
     private func text(_ s: String) -> IMAPResponseParser.Segment { .text(Array(s.utf8)) }

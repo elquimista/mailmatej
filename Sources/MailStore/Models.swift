@@ -6,9 +6,31 @@ public struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendab
 
     public enum AuthKind: String, Codable, Sendable { case basic, bearer }
 
+    /// `kind` of a JMAP account (the default).
+    public static let jmapKind = "jmap"
     /// `kind` of a Gmail account (signed in with Google; its keychain secret is the refresh token).
     public static let gmailKind = "gmail"
+    /// `kind` of an IMAP + SMTP account (Yahoo Mail and standard IMAP servers).
+    public static let imapKind = "imap"
+
+    public var isJMAP: Bool { kind == Self.jmapKind }
     public var isGmail: Bool { kind == Self.gmailKind }
+    public var isIMAP: Bool { kind == Self.imapKind }
+    public var isYahoo: Bool { isIMAP && imapConfig?.isYahoo == true }
+
+    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "IMAP").
+    public var displayKind: String {
+        if isGmail { return "Gmail" }
+        if isYahoo { return "Yahoo" }
+        if isIMAP { return "IMAP" }
+        return "JMAP"
+    }
+
+    /// Parsed IMAP + SMTP server configuration for an IMAP account.
+    public var imapConfig: IMAPAccountConfig? {
+        guard isIMAP else { return nil }
+        return IMAPAccountConfig(sessionURL: sessionURL)
+    }
 
     public var id: String
     public var name: String
@@ -96,6 +118,102 @@ extension AccountRecord {
 
     /// This account's own addresses from its settings.
     public var addressList: [String] { Self.addresses(in: emailAddresses) }
+}
+
+/// IMAP + SMTP server configuration stored in an IMAP account's `sessionURL`.
+public struct IMAPAccountConfig: Sendable, Hashable {
+    public var imapHost: String
+    public var imapPort: Int
+    public var imapTLS: Bool
+    public var smtpHost: String
+    public var smtpPort: Int
+    public var smtpTLS: Bool
+
+    public init(
+        imapHost: String, imapPort: Int = 993, imapTLS: Bool = true,
+        smtpHost: String, smtpPort: Int = 465, smtpTLS: Bool = true
+    ) {
+        self.imapHost = imapHost
+        self.imapPort = imapPort
+        self.imapTLS = imapTLS
+        self.smtpHost = smtpHost
+        self.smtpPort = smtpPort
+        self.smtpTLS = smtpTLS
+    }
+
+    public static let yahoo = IMAPAccountConfig(
+        imapHost: "imap.mail.yahoo.com", imapPort: 993, imapTLS: true,
+        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpTLS: true)
+
+    public var isYahoo: Bool {
+        let host = imapHost.lowercased()
+        return host == "yahoo.com" || host.hasSuffix(".yahoo.com")
+    }
+
+    /// Yahoo's SMTP server (`smtp.mail.yahoo.com`) automatically saves a copy of every sent message
+    /// into the Sent folder; appending another copy over IMAP would create duplicates.
+    public var autoSavesSent: Bool { isYahoo }
+
+    /// Domains hosted on Yahoo Mail (including Yahoo regional domains and legacy brands).
+    public static func isYahooDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        if ["ymail.com", "rocketmail.com", "myyahoo.com"].contains(d) { return true }
+        return d.hasPrefix("yahoo.")
+    }
+
+    public var sessionURL: URL {
+        var c = URLComponents()
+        c.scheme = imapTLS ? "imaps" : "imap"
+        c.host = imapHost
+        c.port = imapPort
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "smtp", value: "\(smtpHost):\(smtpPort)"),
+        ]
+        if !smtpTLS { query.append(URLQueryItem(name: "smtpTLS", value: "0")) }
+        c.queryItems = query
+        return c.url!
+    }
+
+    public init?(sessionURL: String) {
+        guard let c = URLComponents(string: sessionURL), let host = c.host, !host.isEmpty else { return nil }
+        let imapTLS = c.scheme?.lowercased() != "imap"
+        let imapPort = c.port ?? (imapTLS ? 993 : 143)
+        let items = Dictionary(
+            (c.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } },
+            uniquingKeysWith: { _, last in last })
+        let smtpTLS = items["smtpTLS"] != "0"
+        var smtpHost = host
+        var smtpPort = smtpTLS ? 465 : 587
+        if let smtp = items["smtp"], !smtp.isEmpty {
+            if let colon = smtp.lastIndex(of: ":"), let parsedPort = Int(smtp[smtp.index(after: colon)...]) {
+                smtpHost = String(smtp[..<colon])
+                smtpPort = parsedPort
+            } else {
+                smtpHost = smtp
+            }
+        } else if host.lowercased() == "imap.mail.yahoo.com" {
+            smtpHost = "smtp.mail.yahoo.com"
+            smtpPort = 465
+        }
+        self.init(
+            imapHost: host, imapPort: imapPort, imapTLS: imapTLS,
+            smtpHost: smtpHost, smtpPort: smtpPort, smtpTLS: smtpTLS)
+    }
+}
+
+/// Maps a stable `message.remoteId` to its current IMAP folder location (`UIDVALIDITY` + `UID`).
+public struct IMAPLocation: Sendable, Hashable {
+    public var remoteId: String
+    public var mailboxRemoteId: String
+    public var uidValidity: UInt32
+    public var uid: UInt32
+
+    public init(remoteId: String, mailboxRemoteId: String, uidValidity: UInt32, uid: UInt32) {
+        self.remoteId = remoteId
+        self.mailboxRemoteId = mailboxRemoteId
+        self.uidValidity = uidValidity
+        self.uid = uid
+    }
 }
 
 public struct MailboxRecord: Codable, FetchableRecord, Sendable, Hashable {

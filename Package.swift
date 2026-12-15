@@ -17,25 +17,28 @@ let package = Package(
     targets: [
         // Protocol layer: JMAP core + mail. No UI, no storage.
         .target(name: "JMAPKit"),
+        // Protocol layer: standard IMAP + SMTP over Network.framework TLS. No UI, no storage.
+        .target(name: "IMAPKit"),
         // Gmail: signing in with Google (OAuth for installed apps) and the Gmail API. No UI, no storage.
-        .target(name: "GmailKit"),
+        .target(name: "GmailKit", dependencies: ["IMAPKit"]),
         // Local source of truth: SQLite schema, queries, raw .eml store.
         .target(
             name: "MailStore",
             dependencies: [.product(name: "GRDB", package: "GRDB.swift")]
         ),
-        // Sync engines (JMAP now, IMAP later) writing into MailStore.
+        // Sync engines (JMAP, Gmail, IMAP) writing into MailStore.
         .target(
             name: "MailSync",
-            dependencies: ["JMAPKit", "GmailKit", "MailStore", .product(name: "Markdown", package: "swift-markdown")]
+            dependencies: ["JMAPKit", "IMAPKit", "GmailKit", "MailStore", .product(name: "Markdown", package: "swift-markdown")]
         ),
         // The AppKit app.
-        .executableTarget(name: "MailMateJ", dependencies: ["MailSync", "MailStore", "JMAPKit", "GmailKit"]),
+        .executableTarget(name: "MailMateJ", dependencies: ["MailSync", "MailStore", "JMAPKit", "IMAPKit", "GmailKit"]),
         // Headless sync tool for development and testing.
         .executableTarget(name: "mmj-sync", dependencies: ["MailSync", "MailStore", "JMAPKit"]),
         .testTarget(name: "JMAPKitTests", dependencies: ["JMAPKit"]),
-        .testTarget(name: "GmailKitTests", dependencies: ["GmailKit"]),
+        .testTarget(name: "IMAPKitTests", dependencies: ["IMAPKit"]),
+        .testTarget(name: "GmailKitTests", dependencies: ["GmailKit", "IMAPKit"]),
         .testTarget(name: "MailStoreTests", dependencies: ["MailStore", .product(name: "GRDB", package: "GRDB.swift")]),
-        .testTarget(name: "MailSyncTests", dependencies: ["MailSync", "JMAPKit", "MailStore"]),
+        .testTarget(name: "MailSyncTests", dependencies: ["MailSync", "JMAPKit", "IMAPKit", "MailStore"]),
     ]
 )
