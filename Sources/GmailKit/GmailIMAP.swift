@@ -568,30 +568,32 @@ struct IMAPResponseParser {
 
 /// A TLS connection reading whole IMAP responses (literals included).
 actor IMAPConnection {
-    private let task: URLSessionStreamTask
+    private let stream: TLSStream
     private var buffer: [UInt8] = []
     private var bufferStart = 0
 
     init(host: String, port: Int) {
-        task = URLSession.shared.streamTask(withHostName: host, port: port)
+        stream = TLSStream(host: host, port: port)
     }
 
-    /// Dropped while still connecting (its greeting timed out), the task must be cancelled: CFNetwork
-    /// otherwise uses it after it's freed once the connection fails, and the app crashes (tested).
-    deinit { task.cancel() }
+    deinit { stream.close() }
 
     func open() async throws {
-        task.startSecureConnection()
-        task.resume()
+        stream.open()
     }
 
     func close() {
-        task.closeWrite()
-        task.cancel()
+        stream.close()
     }
 
     func send(_ data: Data) async throws {
-        try await task.writeOnce(data, timeout: 60)
+        do {
+            try await stream.writeOnce(data, timeout: 60)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw GmailIMAP.IMAPError.closed
+        }
     }
 
     /// One response, parsed.
@@ -605,8 +607,10 @@ actor IMAPConnection {
             return try await readWholeResponse(firstLineTimeout: timeout)
         } catch let error as GmailIMAP.IMAPError {
             throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            throw GmailIMAP.IMAPError.closed  // timed out (URL or POSIX error), or closed under it
+            throw GmailIMAP.IMAPError.closed  // timed out, refused, or closed under it
         }
     }
 
@@ -627,7 +631,7 @@ actor IMAPConnection {
     }
 
     private func fill(timeout: Double = 120) async throws {
-        let (data, atEnd) = try await task.readOnce(minLength: 1, maxLength: 1 << 20, timeout: timeout)
+        let (data, atEnd) = try await stream.readOnce(minLength: 1, maxLength: 1 << 20, timeout: timeout)
         if let data, !data.isEmpty {
             if bufferStart > 0, bufferStart > buffer.count / 2 {
                 buffer.removeFirst(bufferStart)

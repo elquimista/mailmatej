@@ -107,26 +107,23 @@ final class SMTPConnection: @unchecked Sendable {
         var text: String { lines.joined(separator: " ") }
     }
 
-    private let task: URLSessionStreamTask
+    private let stream: TLSStream
     private var buffer: [UInt8] = []
     private let timeout: Double
 
     init(host: String, port: Int, timeout: Double = 120) {
-        task = URLSession.shared.streamTask(withHostName: host, port: port)
+        stream = TLSStream(host: host, port: port)
         self.timeout = timeout
     }
 
-    /// Cancelled when dropped: CFNetwork uses a task it is still connecting after it's freed (a crash).
-    deinit { task.cancel() }
+    deinit { stream.close() }
 
     func open() {
-        task.startSecureConnection()
-        task.resume()
+        stream.open()
     }
 
     func close() {
-        task.closeWrite()
-        task.cancel()
+        stream.close()
     }
 
     func send(_ line: String) async throws {
@@ -135,7 +132,9 @@ final class SMTPConnection: @unchecked Sendable {
 
     func write(_ data: Data) async throws {
         do {
-            try await task.writeOnce(data, timeout: timeout)
+            try await stream.writeOnce(data, timeout: timeout)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw GmailSMTP.SMTPError.closed
         }
@@ -169,7 +168,9 @@ final class SMTPConnection: @unchecked Sendable {
             }
             let data: Data?, atEnd: Bool
             do {
-                (data, atEnd) = try await task.readOnce(minLength: 1, maxLength: 65536, timeout: timeout)
+                (data, atEnd) = try await stream.readOnce(minLength: 1, maxLength: 65536, timeout: timeout)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw GmailSMTP.SMTPError.closed
             }

@@ -1,40 +1,259 @@
 import Foundation
+import Network
 
-/// Reads and writes on a `URLSessionStreamTask` that resume their caller once. CFNetwork calls a read's
-/// completion handler a second time when the read has timed out and the connection then fails (a TLS
-/// handshake that never finishes on a bad network, then a hang-up: tested), which Swift's own async
-/// versions of these calls take for a fatal misuse ("continuation resumed more than once").
-extension URLSessionStreamTask {
+/// A TLS byte stream backed by `Network.framework` (`NWConnection`), used by IMAP and SMTP.
+///
+/// Replaces `URLSessionStreamTask`, which is deprecated and has multiple CFNetwork bugs on macOS
+/// (double-resuming timed-out read handlers on hang-up, use-after-free on dropped connecting tasks,
+/// and unsynchronized `NSMutableArray` mutation / heap corruption under concurrent opens on macOS 12).
+final class TLSStream: @unchecked Sendable {
+    enum StreamError: Error, Sendable {
+        case closed
+        case timedOut
+        case invalidPort
+    }
+
+    private let connection: NWConnection?
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var started = false
+    private var closed = false
+    private var receivedEOF = false
+    private var terminalError: Error?
+    private var nextWaiterID: UInt64 = 0
+    private var waiters: [UInt64: @Sendable (Error) -> Void] = [:]
+
+    init(host: String, port: Int, parameters: NWParameters = .tls) {
+        self.queue = DispatchQueue(label: "MailMateJ.TLSStream")
+        if let rawPort = UInt16(exactly: port), let nwPort = NWEndpoint.Port(rawValue: rawPort) {
+            self.connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
+        } else {
+            self.connection = nil
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    func open() {
+        lock.withLock {
+            guard !started, !closed else { return }
+            started = true
+            guard let conn = connection else {
+                if terminalError == nil { terminalError = StreamError.invalidPort }
+                closed = true
+                return
+            }
+            conn.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .waiting(let error), .failed(let error):
+                    self?.fail(error)
+                case .cancelled:
+                    self?.fail(StreamError.closed)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+        }
+    }
+
+    func close() {
+        fail(StreamError.closed)
+    }
+
+    private struct ReadResult: Sendable {
+        let data: Data?
+        let atEnd: Bool
+    }
+
     func readOnce(minLength: Int, maxLength: Int, timeout: TimeInterval) async throws -> (data: Data?, atEnd: Bool) {
-        let once = Once()
-        return try await withCheckedThrowingContinuation { continuation in
-            readData(ofMinLength: minLength, maxLength: maxLength, timeout: timeout) { data, atEnd, error in
-                guard once.first() else { return }
-                if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: (data, atEnd)) }
+        let alreadyEOF: Bool = lock.withLock { receivedEOF && terminalError == nil && !closed }
+        if alreadyEOF { return (nil, true) }
+
+        let result: ReadResult = try await runOperation(timeout: timeout) { connection, op in
+            connection.receive(minimumIncompleteLength: max(1, minLength), maximumLength: max(1, maxLength)) { [weak self] content, _, isComplete, error in
+                if isComplete {
+                    self?.markEOF()
+                }
+                if let content, !content.isEmpty {
+                    _ = op.finish(.success(ReadResult(data: content, atEnd: isComplete)))
+                } else if let error {
+                    _ = op.finish(.failure(error))
+                } else {
+                    _ = op.finish(.success(ReadResult(data: nil, atEnd: true)))
+                }
+            }
+        }
+        return (result.data, result.atEnd)
+    }
+
+    func writeOnce(_ data: Data, timeout: TimeInterval) async throws {
+        if data.isEmpty {
+            let err: Error? = lock.withLock {
+                if let terminalError { return terminalError }
+                if closed || !started { return StreamError.closed }
+                return nil
+            }
+            if let err { throw err }
+            return
+        }
+
+        let _: Void = try await runOperation(timeout: timeout) { connection, op in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    _ = op.finish(.failure(error))
+                } else {
+                    _ = op.finish(.success(()))
+                }
+            })
+        }
+    }
+
+    private func runOperation<T: Sendable>(
+        timeout: TimeInterval,
+        start: (NWConnection, PendingOperation<T>) -> Void
+    ) async throws -> T {
+        let op = PendingOperation<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                let id = allocateWaiterID()
+                let timeoutItem = DispatchWorkItem { [weak self] in
+                    if op.finish(.failure(StreamError.timedOut)) {
+                        self?.fail(StreamError.timedOut)
+                    }
+                }
+                guard op.attach(
+                    continuation,
+                    timeoutItem: timeoutItem,
+                    onFinish: { [weak self] in self?.removeWaiter(id) }
+                ) else {
+                    return
+                }
+                let registration: Result<NWConnection, Error> = lock.withLock {
+                    if let error = terminalError { return .failure(error) }
+                    if closed || !started { return .failure(StreamError.closed) }
+                    guard let conn = connection else { return .failure(StreamError.invalidPort) }
+                    waiters[id] = { error in _ = op.finish(.failure(error)) }
+                    return .success(conn)
+                }
+                switch registration {
+                case .failure(let error):
+                    _ = op.finish(.failure(error))
+                case .success(let conn):
+                    if op.isFinished {
+                        removeWaiter(id)
+                        return
+                    }
+                    if timeout.isFinite {
+                        queue.asyncAfter(deadline: .now() + max(0, timeout), execute: timeoutItem)
+                    }
+                    start(conn, op)
+                }
+            }
+        } onCancel: {
+            if op.finish(.failure(CancellationError())) {
+                self.fail(StreamError.closed)
             }
         }
     }
 
-    func writeOnce(_ data: Data, timeout: TimeInterval) async throws {
-        let once = Once()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            write(data, timeout: timeout) { error in
-                guard once.first() else { return }
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+    private func allocateWaiterID() -> UInt64 {
+        lock.withLock {
+            nextWaiterID &+= 1
+            return nextWaiterID
+        }
+    }
+
+    private func removeWaiter(_ id: UInt64) {
+        lock.withLock {
+            _ = waiters.removeValue(forKey: id)
+        }
+    }
+
+    private func markEOF() {
+        lock.withLock {
+            receivedEOF = true
+        }
+    }
+
+    private func fail(_ error: Error) {
+        let pending: [@Sendable (Error) -> Void] = lock.withLock {
+            if terminalError == nil { terminalError = error }
+            let wasClosed = closed
+            closed = true
+            if !wasClosed, let conn = connection {
+                conn.stateUpdateHandler = nil
+                conn.cancel()
             }
+            let callbacks = Array(waiters.values)
+            waiters.removeAll()
+            return callbacks
+        }
+        for callback in pending {
+            callback(error)
         }
     }
 }
 
-/// True the first time only.
-private final class Once: @unchecked Sendable {
+/// Coordinates exactly-once resumption of a single async read or write across I/O completion,
+/// timeout, stream failure/close, and Swift task cancellation.
+private final class PendingOperation<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var done = false
+    private var continuation: CheckedContinuation<T, Error>?
+    private var earlyResult: Result<T, Error>?
+    private var finished = false
+    private var timeoutItem: DispatchWorkItem?
+    private var onFinish: (@Sendable () -> Void)?
 
-    func first() -> Bool {
-        lock.withLock {
-            defer { done = true }
-            return !done
+    var isFinished: Bool {
+        lock.lock()
+        let value = finished
+        lock.unlock()
+        return value
+    }
+
+    func attach(
+        _ continuation: CheckedContinuation<T, Error>,
+        timeoutItem: DispatchWorkItem,
+        onFinish: @escaping @Sendable () -> Void
+    ) -> Bool {
+        lock.lock()
+        if let result = earlyResult {
+            earlyResult = nil
+            lock.unlock()
+            timeoutItem.cancel()
+            onFinish()
+            continuation.resume(with: result)
+            return false
         }
+        self.continuation = continuation
+        self.timeoutItem = timeoutItem
+        self.onFinish = onFinish
+        lock.unlock()
+        return true
+    }
+
+    func finish(_ result: Result<T, Error>) -> Bool {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return false
+        }
+        finished = true
+        guard let continuation = self.continuation.take() else {
+            earlyResult = result
+            lock.unlock()
+            return true
+        }
+        let item = self.timeoutItem.take()
+        let cleanup = self.onFinish.take()
+        lock.unlock()
+
+        item?.cancel()
+        cleanup?()
+        continuation.resume(with: result)
+        return true
     }
 }
