@@ -553,7 +553,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
                 MailStore.ThreadedRow(id: $0, thread: "", depth: 0, size: 1, anyUnread: false)
             }
             let listed = Date()
-            var newest = try? store.newestMessageID(scope: scope, search: search)
+            var newest: Int64? =
+                if let list {
+                    list.newestId
+                } else if sort.key == .receivedAt {
+                    sort.ascending ? rows.last?.id : rows.first?.id
+                } else {
+                    try? store.newestMessageID(scope: scope, search: search)
+                }
             // New mail inside a collapsed thread is followed to the thread's row.
             if let list, let id = newest, !rows.contains(where: { $0.id == id }), let thread = list.threadOf[id] {
                 newest = rows.first { $0.thread == thread }?.id ?? id

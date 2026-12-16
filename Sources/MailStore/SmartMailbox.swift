@@ -1149,6 +1149,18 @@ extension MailStore {
     public func smartValues(
         id: Int64?, field: SmartField, account: String? = nil, limit: Int = 1000
     ) throws -> [(value: String, unread: Int)] {
+        let members = id.flatMap { $0 > 0 ? counterSlot.counter?.members(listing: $0, account: account) : nil }
+        return try smartValues(id: id, field: field, account: account, memberIDs: members, limit: limit)
+    }
+
+    func smartValues(
+        id: Int64?, field: SmartField, account: String? = nil, memberIDs: Set<Int64>?, limit: Int = 1000
+    ) throws -> [(value: String, unread: Int)] {
+        if let memberIDs {
+            guard !memberIDs.isEmpty else { return [] }
+            let json = "[" + memberIDs.map(String.init).joined(separator: ",") + "]"
+            return try splitValues(field: field, filter: "m.id IN (SELECT value FROM json_each(?))", args: [json], limit: limit)
+        }
         var (filter, args) = id.map { smartFilter(id: $0) } ?? ("1", [])
         if let account {  // within one account (values grouped under "each account")
             filter = "(\(filter)) AND m.accountId = ?"

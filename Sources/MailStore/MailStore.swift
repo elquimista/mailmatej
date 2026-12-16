@@ -1869,10 +1869,12 @@ public final class MailStore: Sendable {
         return text[start..<end]
     }
 
-    /// A threaded list: its rows, and the thread of every message in it (those inside closed threads too).
+    /// A threaded list: its rows, the thread of every message in it (those inside closed threads too),
+    /// and the most recently received message in the list (avoiding a second query for `newestMessageID`).
     public struct ThreadedList: Sendable {
         public var rows: [ThreadedRow]
         public var threadOf: [Int64: String]
+        public var newestId: Int64?
     }
 
     /// A list's messages grouped into conversations, as MailMate shows threads: each thread where its
@@ -1889,9 +1891,10 @@ public final class MailStore: Sendable {
         let rows = try dbPool.read { db in try Self.threadInputs(db, sql: sql, arguments: args) }
         // Parents and threads worked out once, for the rows and for `threadOf` alike.
         let threads = Threads(rows)
+        let newestId = rows.max { ($0.at, $0.id) < ($1.at, $1.id) }?.id
         return ThreadedList(
             rows: Self.thread(rows, expanded: expanded, opened: opened, placeAtNewest: sort.key == .receivedAt, threads: threads),
-            threadOf: threads.keys(rows))
+            threadOf: threads.keys(rows), newestId: newestId)
     }
 
     /// What threading needs to know of these messages, in the given order (missing ones left out).
@@ -2196,29 +2199,48 @@ public final class MailStore: Sendable {
         return try dbPool.read { db in try Int64.fetchOne(db, sql: sql, arguments: args) }
     }
 
-    /// `filter`, for listing: a smart mailbox (or its messages in one account) as its `SmartCounter`
-    /// has it, when it can tell now, rather than every message tested against its conditions (400 ms for
-    /// one made of nine smart mailboxes, in a store of 108k messages).
+    /// `filter`, for listing: a smart mailbox (or any of its account/value submailboxes) as its
+    /// `SmartCounter` has it, when it can tell now, rather than every message tested against its
+    /// conditions (400 ms for one made of nine smart mailboxes, in a store of 108k messages). Account
+    /// narrowing is done in memory inside `SmartCounter` so SQLite drives directly from `json_each` by
+    /// primary key instead of scanning an entire account via `message_thread (accountId=?)`.
     func listingFilter(scope: MessageScope, search: SmartCondition?) -> (String, StatementArguments) {
-        let id: Int64, account: String?
+        let id: Int64
+        var accounts: Set<String>?
+        var valueFilter: (SmartField, String)?
         switch scope {
-        case .smart(let smart): (id, account) = (smart, nil)
-        case .smartAccount(let smart, let accountId): (id, account) = (smart, accountId)
+        case .smart(let smart): (id, accounts, valueFilter) = (smart, nil, nil)
+        case .smartAccount(let smart, let accountId): (id, accounts, valueFilter) = (smart, [accountId], nil)
+        case .smartValue(let smart, let field, let value): (id, accounts, valueFilter) = (smart, nil, (field, value))
+        case .smartAccountValue(let smart, let accountId, let field, let value):
+            (id, accounts, valueFilter) = (smart, [accountId], (field, value))
         default: return filter(scope: scope, search: search)
         }
+        // When splitting by Source ▸ Account, resolve matching account IDs once so SmartCounter narrows
+        // the member set in memory and SQLite avoids scanning/joining every member of the smart mailbox.
+        if let (field, value) = valueFilter, field == .account, id > 0, counterSlot.counter != nil,
+            let matched = try? dbPool.read({ db in
+                try String.fetchSet(db, sql: "SELECT id FROM account WHERE lower(name) = lower(?)", arguments: [value])
+            })
+        {
+            accounts = accounts.map { $0.intersection(matched) } ?? matched
+            valueFilter = nil
+        }
         // SmartCounter uses negative synthetic IDs (-1 for allMessages, -2 for everything); never match them as smart mailboxes.
-        let members = id > 0 ? counterSlot.counter?.members(listing: id) : nil
+        let members = id > 0 ? counterSlot.counter?.members(listing: id, accounts: accounts) : nil
         #if DEBUG
             if ProcessInfo.processInfo.environment["MMJ_DEBUG_TIMING"] != nil {
                 NSLog("MMJ timing: smart mailbox \(id) listed \(members.map { "from the counter (\($0.count))" } ?? "by its conditions")")
             }
         #endif
         guard let members else { return filter(scope: scope, search: search) }
+        guard !members.isEmpty else { return ("0", StatementArguments()) }
         var clauses = ["m.id IN (SELECT value FROM json_each(?))"]
         var args: [(any DatabaseValueConvertible)?] = ["[" + members.map(String.init).joined(separator: ",") + "]"]
-        if let account {
-            clauses.append("m.accountId = ?")
-            args.append(account)
+        if let (field, value) = valueFilter {
+            let (test, testArgs) = Self.smartValueTest(field, value)
+            clauses.append("(\(test))")
+            args += testArgs
         }
         if let search {
             let (clause, searchArgs) = sql(search)

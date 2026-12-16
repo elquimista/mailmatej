@@ -90,12 +90,17 @@ public final class SmartCounter: @unchecked Sendable {
         }
     }
 
-    /// A smart mailbox's messages as of now, for listing it (the changes since the last refresh taken in
-    /// first), or nil when that would take counting everything anew (left to the next refresh then),
-    /// while it's counting everything anew, or on the main thread while a refresh is under way (a list
-    /// doesn't wait for those). Its count anew every `recountInterval` (a check, not a need) waits for
-    /// the next refresh, so a quiet spell doesn't leave lists to their conditions.
-    public func members(listing id: Int64) -> Set<Int64>? {
+    /// A smart mailbox's messages as of now (optionally narrowed to one or more accounts), for listing
+    /// it (the changes since the last refresh taken in first), or nil when that would take counting
+    /// everything anew (left to the next refresh then), while it's counting everything anew, or on the
+    /// main thread while a refresh is under way (a list doesn't wait for those). Its count anew every
+    /// `recountInterval` (a check, not a need) waits for the next refresh, so a quiet spell doesn't leave
+    /// lists to their conditions.
+    public func members(listing id: Int64, account: String? = nil) -> Set<Int64>? {
+        members(listing: id, accounts: account.map { [$0] })
+    }
+
+    public func members(listing id: Int64, accounts: Set<String>?) -> Set<Int64>? {
         if recounting.load() {
             Self.debugWhy("counting anew")
             return nil
@@ -124,7 +129,7 @@ public final class SmartCounter: @unchecked Sendable {
             Self.debugWhy("\(error)")
             return nil
         }
-        return members(id)
+        return members(id, accounts: accounts)
     }
 
     private static func debugWhy(_ reason: @autoclosure () -> String) {
@@ -177,6 +182,15 @@ public final class SmartCounter: @unchecked Sendable {
         tests[id]?.includes.isEmpty == false ? composed[id] : picked[id]
     }
 
+    /// A smart mailbox's messages, optionally narrowed in memory to one or more accounts.
+    private func members(_ id: Int64, accounts: Set<String>?) -> Set<Int64>? {
+        guard let set = members(id) else { return nil }
+        guard let accounts else { return set }
+        let indices = Set(accounts.compactMap { accountIndex[$0] })
+        guard !indices.isEmpty else { return [] }
+        return set.filter { accountOf[$0].map(indices.contains) == true }
+    }
+
     private func unreadCount(_ set: Set<Int64>) -> Int {
         set.count < unread.count ? set.lazy.filter { self.unread.contains($0) }.count : unread.lazy.filter { set.contains($0) }.count
     }
@@ -219,7 +233,8 @@ public final class SmartCounter: @unchecked Sendable {
                 values[key] = named
                 return named
             }
-            let fresh = try store.smartValues(id: id, field: field, account: account)
+            let fresh = try store.smartValues(
+                id: id, field: field, account: account, memberIDs: members(id, accounts: account.map { [$0] }))
             values[key] = fresh
             return fresh
         }

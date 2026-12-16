@@ -1592,6 +1592,80 @@ import Testing
         #expect(try store.unreadIDs(among: [ids["p1"]!, ids["p2"]!]) == [ids["p1"]!])
         #expect(try store.unreadIDs(among: []).isEmpty)
     }
+
+    @Test func smartSubmailboxListingUsesCounterAndPrimaryKeyPlan() throws {
+        // Two accounts so by-account, by-Source-Account, and by-Source-Mailbox submailboxes each have distinct subsets.
+        try store.save(AccountRecord(
+            id: "acc2", name: "Work", sessionURL: "https://example.com", username: "w@example.com", authKind: .basic))
+        try store.applyMailboxes(accountId: "acc2", upserts: [
+            IncomingMailbox(remoteId: "in2", parentRemoteId: nil, name: "Inbox", role: "inbox", sortOrder: 0, totalEmails: 0, unreadEmails: 0),
+        ], destroyed: [], replaceAll: false)
+
+        try upsert([
+            message("m1", from: "a@x.com", at: 100, subject: "Invoice #1"),
+            message("m2", from: "b@x.com", at: 200, subject: "Newsletter"),
+        ])
+        let acc2Msgs = [
+            message("w1", from: "c@x.com", box: "in2", at: 300, subject: "Invoice #2"),
+            message("w2", from: "d@x.com", box: "in2", at: 400, subject: "Invoice #3", keywords: ["$seen"]),
+        ]
+        try store.upsertMessages(accountId: "acc2", acc2Msgs)
+        let acc2Ids = Array(try store.messageIDsByRemoteID(accountId: "acc2", remoteIds: ["w1", "w2"]).values)
+        try store.setDownloadState(1, messageIds: acc2Ids)
+
+        let smartID = try store.createSmartMailbox(name: "Invoices", parentId: nil)
+        var def = SmartDefinition(sources: SmartSources(scopes: ["all"]))
+        def.condition = .compound(.all, [.rule(.subject, .contains, "invoice")])
+        def.split.byValue = true
+        def.split.field = .mailbox
+        def.split.byAccount = true
+        try store.updateSmartMailbox(id: smartID, definition: def)
+
+        // Baseline without SmartCounter attached.
+        let scopes: [MessageScope] = [
+            .smart(smartID),
+            .smartAccount(smartID, "acc"),
+            .smartAccount(smartID, "acc2"),
+            .smartAccount(smartID, "missing"),
+            .smartValue(smartID, .account, "Work"),
+            .smartValue(smartID, .mailbox, "Inbox \u{2013} Work"),
+            .smartAccountValue(smartID, "acc2", .mailbox, "Inbox \u{2013} Work"),
+        ]
+        let expected = try scopes.map { try store.messageIDs(scope: $0) }
+        let expectedValues = try store.smartValues(id: smartID, field: .mailbox)
+
+        let counter = try SmartCounter(store: store)
+        try counter.refresh()
+
+        for (scope, exp) in zip(scopes, expected) {
+            #expect(try store.messageIDs(scope: scope) == exp, "mismatch for \(scope)")
+            let threaded = try store.threadedMessages(scope: scope, sort: .newestFirst)
+            #expect(threaded.newestId == (try store.newestMessageID(scope: scope)))
+        }
+        let actualValues = try counter.values(smart: smartID, field: .mailbox).map { $0.value }
+        let expectedValueNames = expectedValues.map { $0.value }
+        #expect(actualValues == expectedValueNames)
+
+        // Verify SQLite uses INTEGER PRIMARY KEY via json_each (NOT message_thread accountId scan or full table scan)
+        // for .smartAccount, .smartValue(.account), .smartValue(.mailbox), and .smartAccountValue.
+        for scope in [
+            MessageScope.smartAccount(smartID, "acc2"),
+            .smartValue(smartID, .account, "Work"),
+            .smartValue(smartID, .mailbox, "Inbox \u{2013} Work"),
+            .smartAccountValue(smartID, "acc2", .mailbox, "Inbox \u{2013} Work"),
+        ] {
+            let (whereSQL, args) = store.listingFilter(scope: scope, search: nil)
+            let plan = try store.dbPool.read { db in
+                try Row.fetchAll(
+                    db, sql: "EXPLAIN QUERY PLAN SELECT m.id FROM message m WHERE \(whereSQL) ORDER BY m.receivedAt DESC",
+                    arguments: args
+                ).map { $0["detail"] as String }.joined(separator: " | ")
+            }
+            #expect(plan.contains("INTEGER PRIMARY KEY"), "\(scope): \(plan)")
+            #expect(!plan.contains("message_thread"), "\(scope): \(plan)")
+            #expect(!plan.contains("SCAN m"), "\(scope): \(plan)")
+        }
+    }
 }
 
 final class Counter: @unchecked Sendable {
