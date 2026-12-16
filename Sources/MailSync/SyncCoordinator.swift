@@ -49,13 +49,16 @@ public actor SyncCoordinator {
     public typealias CredentialsProvider = @Sendable (AccountRecord) throws -> Credentials
     /// A Gmail account's sign-in (its refresh token and the app's Google client).
     public typealias GoogleTokensProvider = @Sendable (AccountRecord) throws -> GoogleTokenSource
-    /// A Yahoo Mail OAuth account's sign-in (its refresh token and the app's Yahoo client).
+    /// A Yahoo or AOL Mail OAuth account's sign-in (its refresh token and the app's Yahoo client).
     public typealias YahooTokensProvider = @Sendable (AccountRecord) throws -> YahooTokenSource
+    /// An Outlook / Microsoft 365 OAuth account's sign-in (its refresh token and the app's Microsoft client).
+    public typealias OutlookTokensProvider = @Sendable (AccountRecord) throws -> OutlookTokenSource
 
     private let store: MailStore
     private let credentials: CredentialsProvider
     private let googleTokens: GoogleTokensProvider
     private let yahooTokens: YahooTokensProvider
+    private let outlookTokens: OutlookTokensProvider
     /// New messages of an account, by remote id, after a sync (for rules).
     private let onArrived: @Sendable (String, [String]) -> Void
     private let onStatus: @Sendable (AccountSyncStatus) -> Void
@@ -126,6 +129,7 @@ public actor SyncCoordinator {
         store: MailStore, maxConcurrentSyncs: Int = 6, credentials: @escaping CredentialsProvider,
         googleTokens: @escaping GoogleTokensProvider = { _ in throw GoogleOAuthError.signInExpired },
         yahooTokens: @escaping YahooTokensProvider = { _ in throw YahooOAuthError.signInExpired },
+        outlookTokens: @escaping OutlookTokensProvider = { _ in throw OutlookOAuthError.signInExpired },
         onStatus: @escaping @Sendable (AccountSyncStatus) -> Void = { _ in },
         onArrived: @escaping @Sendable (_ accountId: String, _ remoteIds: [String]) -> Void = { _, _ in },
         onQueuedChangeRefused: @escaping @Sendable (_ accountId: String, _ error: Error) -> Void = { _, _ in }
@@ -135,6 +139,7 @@ public actor SyncCoordinator {
         self.credentials = credentials
         self.googleTokens = googleTokens
         self.yahooTokens = yahooTokens
+        self.outlookTokens = outlookTokens
         self.onStatus = onStatus
         self.onArrived = onArrived
         self.limiter = AsyncLimiter(limit: maxConcurrentSyncs)
@@ -356,9 +361,15 @@ public actor SyncCoordinator {
         if state == "user" {
             update(accountId, .idle, offline: true, needsSignIn: false)
         } else {
-            let expired: Error = (try? store.account(id: accountId))?.isYahoo == true
-                ? YahooOAuthError.signInExpired
-                : GoogleOAuthError.signInExpired
+            let account = try? store.account(id: accountId)
+            let expired: Error
+            if account?.usesOutlookOAuth == true {
+                expired = OutlookOAuthError.signInExpired
+            } else if account?.usesYahooOAuth == true {
+                expired = YahooOAuthError.signInExpired
+            } else {
+                expired = GoogleOAuthError.signInExpired
+            }
             takeOffline(accountId, because: expired)  // still: only signing in helps
         }
         reportQueue(accountId)  // the changes still waiting for it
@@ -457,14 +468,13 @@ public actor SyncCoordinator {
         try await engine.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
     }
 
-    /// Gives a mailbox a role on the server, or none (see `JMAPAccountSync.setMailboxRole`). Gmail's
-    /// and IMAP servers' mailbox types are determined by the server.
+    /// Gives a mailbox a role on the server (JMAP) or locally (generic IMAP), or none.
     public func setMailboxRole(accountId: String, remoteId: String, role: String?) async throws {
         if gmailEngines[accountId] != nil {
             throw JMAPAccountSync.MailboxRefused(reason: "Gmail’s mailboxes can’t change their type.")
         }
-        if imapEngines[accountId] != nil {
-            throw JMAPAccountSync.MailboxRefused(reason: "IMAP mailboxes keep the type their server gives them.")
+        if let imap = imapEngines[accountId] {
+            return try await imap.setMailboxRole(remoteId: remoteId, role: role)
         }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.setMailboxRole(remoteId: remoteId, role: role)
@@ -569,6 +579,7 @@ public actor SyncCoordinator {
         ErrorText.isUnreachable(error)
             || error as? GoogleOAuthError == .signInExpired
             || error as? YahooOAuthError == .signInExpired
+            || error as? OutlookOAuthError == .signInExpired
     }
 
     private func enqueue(_ change: QueuedChange, accountId: String) throws {
@@ -742,8 +753,10 @@ public actor SyncCoordinator {
     private func registerIMAP(_ account: AccountRecord, poll: Bool) {
         let engine: IMAPAccountSync
         do {
-            if account.isYahoo && account.authKind == .bearer {
+            if account.usesYahooOAuth {
                 engine = try IMAPAccountSync(account: account, yahooTokens: try yahooTokens(account), store: store)
+            } else if account.usesOutlookOAuth {
+                engine = try IMAPAccountSync(account: account, outlookTokens: try outlookTokens(account), store: store)
             } else {
                 engine = try IMAPAccountSync(account: account, credentials: try credentials(account), store: store)
             }
@@ -1159,7 +1172,10 @@ public actor SyncCoordinator {
     private func update(_ accountId: String, failure error: Error) {
         let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name ?? imapEngines[accountId]?.account.name ?? accountId
         syncLog.error("Sync failed for \(name, privacy: .public): \(ErrorText.technical(error), privacy: .public)")
-        if error as? GoogleOAuthError == .signInExpired || error as? YahooOAuthError == .signInExpired {
+        if error as? GoogleOAuthError == .signInExpired
+            || error as? YahooOAuthError == .signInExpired
+            || error as? OutlookOAuthError == .signInExpired
+        {
             return takeOffline(accountId, because: error)
         }
         update(accountId, .failed(ErrorText.friendly(error)), detail: ErrorText.technical(error))

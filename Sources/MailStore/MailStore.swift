@@ -2206,7 +2206,8 @@ public final class MailStore: Sendable {
         case .smartAccount(let smart, let accountId): (id, account) = (smart, accountId)
         default: return filter(scope: scope, search: search)
         }
-        let members = counterSlot.counter?.members(listing: id)
+        // SmartCounter uses negative synthetic IDs (-1 for allMessages, -2 for everything); never match them as smart mailboxes.
+        let members = id > 0 ? counterSlot.counter?.members(listing: id) : nil
         #if DEBUG
             if ProcessInfo.processInfo.environment["MMJ_DEBUG_TIMING"] != nil {
                 NSLog("MMJ timing: smart mailbox \(id) listed \(members.map { "from the counter (\($0.count))" } ?? "by its conditions")")

@@ -66,13 +66,21 @@ REPOSITORY="${MMJ_UPDATE_REPOSITORY:-${SOURCE:+$SOURCE-releases}}"
 if [ -n "$REPOSITORY" ]; then
   /usr/libexec/PlistBuddy -c "Add :MMJUpdateRepository string $REPOSITORY" "$APP/Contents/Info.plist"
 fi
+# Extracts a string field from a JSON file without capturing plutil's stdout error text on missing keys.
+json_field() {
+  local file="$1" key="$2" out
+  if out="$(plutil -extract "$key" raw -o - "$file" 2>/dev/null)"; then
+    printf '%s' "$out"
+  fi
+}
+
 # The Google OAuth client for Gmail accounts: the JSON file Google Cloud downloads for a "Desktop app"
 # client, at google-oauth-client.json (not in git) or MMJ_GOOGLE_OAUTH_JSON. Without it, adding a Gmail
 # account says so.
 GOOGLE_JSON="${MMJ_GOOGLE_OAUTH_JSON:-google-oauth-client.json}"
 if [ -f "$GOOGLE_JSON" ]; then
-  GOOGLE_ID="$(plutil -extract installed.client_id raw -o - "$GOOGLE_JSON" 2>/dev/null || true)"
-  GOOGLE_SECRET="$(plutil -extract installed.client_secret raw -o - "$GOOGLE_JSON" 2>/dev/null || true)"
+  GOOGLE_ID="$(json_field "$GOOGLE_JSON" installed.client_id)"
+  GOOGLE_SECRET="$(json_field "$GOOGLE_JSON" installed.client_secret)"
   if [ -n "$GOOGLE_ID" ]; then
     /usr/libexec/PlistBuddy -c "Add :MMJGoogleClientID string $GOOGLE_ID" \
       -c "Add :MMJGoogleClientSecret string $GOOGLE_SECRET" "$APP/Contents/Info.plist"
@@ -80,13 +88,16 @@ if [ -f "$GOOGLE_JSON" ]; then
     echo "warning: $GOOGLE_JSON has no installed.client_id (is it a Desktop app client?)" >&2
   fi
 fi
-# The Yahoo OAuth client for Yahoo Mail (Public Client with PKCE, redirect URI mailmatej://oauth/yahoo):
+# The Yahoo OAuth client for Yahoo & AOL Mail (Public Client with PKCE, redirect URI mailmatej://oauth/yahoo):
 # yahoo-oauth-client.json (not in git) or MMJ_YAHOO_OAUTH_JSON: {"client_id": "...", "redirect_uri": "..."}.
 YAHOO_JSON="${MMJ_YAHOO_OAUTH_JSON:-yahoo-oauth-client.json}"
 if [ -f "$YAHOO_JSON" ]; then
-  YAHOO_ID="$(plutil -extract client_id raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.client_id raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
-  YAHOO_SECRET="$(plutil -extract client_secret raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.client_secret raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
-  YAHOO_REDIRECT="$(plutil -extract redirect_uri raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.redirect_uri raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
+  YAHOO_ID="$(json_field "$YAHOO_JSON" client_id)"
+  [ -n "$YAHOO_ID" ] || YAHOO_ID="$(json_field "$YAHOO_JSON" installed.client_id)"
+  YAHOO_SECRET="$(json_field "$YAHOO_JSON" client_secret)"
+  [ -n "$YAHOO_SECRET" ] || YAHOO_SECRET="$(json_field "$YAHOO_JSON" installed.client_secret)"
+  YAHOO_REDIRECT="$(json_field "$YAHOO_JSON" redirect_uri)"
+  [ -n "$YAHOO_REDIRECT" ] || YAHOO_REDIRECT="$(json_field "$YAHOO_JSON" installed.redirect_uri)"
   if [ -n "$YAHOO_ID" ]; then
     /usr/libexec/PlistBuddy -c "Add :MMJYahooClientID string $YAHOO_ID" "$APP/Contents/Info.plist"
     if [ -n "$YAHOO_SECRET" ]; then
@@ -97,6 +108,28 @@ if [ -f "$YAHOO_JSON" ]; then
     fi
   else
     echo "warning: $YAHOO_JSON has no client_id" >&2
+  fi
+fi
+# The Microsoft OAuth client for Outlook / Microsoft 365 (Public Client with PKCE, redirect URI mailmatej://oauth/outlook):
+# outlook-oauth-client.json (not in git) or MMJ_OUTLOOK_OAUTH_JSON: {"client_id": "...", "tenant": "common", "redirect_uri": "..."}.
+OUTLOOK_JSON="${MMJ_OUTLOOK_OAUTH_JSON:-outlook-oauth-client.json}"
+if [ -f "$OUTLOOK_JSON" ]; then
+  OUTLOOK_ID="$(json_field "$OUTLOOK_JSON" client_id)"
+  [ -n "$OUTLOOK_ID" ] || OUTLOOK_ID="$(json_field "$OUTLOOK_JSON" installed.client_id)"
+  OUTLOOK_TENANT="$(json_field "$OUTLOOK_JSON" tenant)"
+  [ -n "$OUTLOOK_TENANT" ] || OUTLOOK_TENANT="$(json_field "$OUTLOOK_JSON" installed.tenant)"
+  OUTLOOK_REDIRECT="$(json_field "$OUTLOOK_JSON" redirect_uri)"
+  [ -n "$OUTLOOK_REDIRECT" ] || OUTLOOK_REDIRECT="$(json_field "$OUTLOOK_JSON" installed.redirect_uri)"
+  if [ -n "$OUTLOOK_ID" ]; then
+    /usr/libexec/PlistBuddy -c "Add :MMJOutlookClientID string $OUTLOOK_ID" "$APP/Contents/Info.plist"
+    if [ -n "$OUTLOOK_TENANT" ]; then
+      /usr/libexec/PlistBuddy -c "Add :MMJOutlookTenant string $OUTLOOK_TENANT" "$APP/Contents/Info.plist"
+    fi
+    if [ -n "$OUTLOOK_REDIRECT" ]; then
+      /usr/libexec/PlistBuddy -c "Add :MMJOutlookRedirectURI string $OUTLOOK_REDIRECT" "$APP/Contents/Info.plist"
+    fi
+  else
+    echo "warning: $OUTLOOK_JSON has no client_id" >&2
   fi
 fi
 cp "Resources/$ICON.icns" "$APP/Contents/Resources/AppIcon.icns"

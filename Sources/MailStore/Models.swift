@@ -17,12 +17,18 @@ public struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendab
     public var isGmail: Bool { kind == Self.gmailKind }
     public var isIMAP: Bool { kind == Self.imapKind }
     public var isYahoo: Bool { isIMAP && imapConfig?.isYahoo == true }
+    public var isAOL: Bool { isIMAP && imapConfig?.isAOL == true }
+    public var isOutlook: Bool { isIMAP && imapConfig?.isOutlook == true }
     public var isICloud: Bool { isIMAP && imapConfig?.isICloud == true }
+    public var usesYahooOAuth: Bool { (isYahoo || isAOL) && authKind == .bearer }
+    public var usesOutlookOAuth: Bool { isOutlook && authKind == .bearer }
 
-    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "iCloud", "IMAP").
+    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "AOL", "Outlook", "iCloud", "IMAP").
     public var displayKind: String {
         if isGmail { return "Gmail" }
         if isYahoo { return "Yahoo" }
+        if isAOL { return "AOL" }
+        if isOutlook { return "Outlook" }
         if isICloud { return "iCloud" }
         if isIMAP { return "IMAP" }
         return "JMAP"
@@ -167,6 +173,14 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         imapHost: "imap.mail.yahoo.com", imapPort: 993, imapSecurity: .tls,
         smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpSecurity: .tls)
 
+    public static let aol = IMAPAccountConfig(
+        imapHost: "imap.aol.com", imapPort: 993, imapSecurity: .tls,
+        smtpHost: "smtp.aol.com", smtpPort: 465, smtpSecurity: .tls)
+
+    public static let outlook = IMAPAccountConfig(
+        imapHost: "outlook.office365.com", imapPort: 993, imapSecurity: .tls,
+        smtpHost: "smtp.office365.com", smtpPort: 587, smtpSecurity: .startTLS)
+
     public static let iCloud = IMAPAccountConfig(
         imapHost: "imap.mail.me.com", imapPort: 993, imapSecurity: .tls,
         smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: .startTLS)
@@ -176,21 +190,45 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         return host == "yahoo.com" || host.hasSuffix(".yahoo.com")
     }
 
+    public var isAOL: Bool {
+        let host = imapHost.lowercased()
+        return host == "aol.com" || host.hasSuffix(".aol.com")
+    }
+
+    public var isOutlook: Bool {
+        let host = imapHost.lowercased()
+        return host == "outlook.office365.com" || host == "imap-mail.outlook.com" || host.hasSuffix(".office365.com")
+    }
+
     public var isICloud: Bool {
         let host = imapHost.lowercased()
         return host == "imap.mail.me.com" || host.hasSuffix(".mail.me.com") || host.hasSuffix(".icloud.com")
     }
 
-    /// Yahoo's SMTP server (`smtp.mail.yahoo.com`) automatically saves a copy of every sent message
-    /// into the Sent folder; appending another copy over IMAP would create duplicates. iCloud and
+    /// Yahoo and AOL SMTP servers automatically save a copy of every sent message into the Sent
+    /// folder; appending another copy over IMAP would create duplicates. Outlook, iCloud, and
     /// standard SMTP servers do not auto-save sent mail.
-    public var autoSavesSent: Bool { isYahoo }
+    public var autoSavesSent: Bool { isYahoo || isAOL }
 
     /// Domains hosted on Yahoo Mail (including Yahoo regional domains and legacy brands).
     public static func isYahooDomain(_ domain: String) -> Bool {
         let d = domain.lowercased()
         if ["ymail.com", "rocketmail.com", "myyahoo.com"].contains(d) { return true }
         return d.hasPrefix("yahoo.")
+    }
+
+    /// Domains hosted on AOL Mail (including AIM and legacy Verizon Mail).
+    public static func isAOLDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        if ["aol.com", "aim.com", "verizon.net"].contains(d) { return true }
+        return d.hasPrefix("aol.")
+    }
+
+    /// Consumer domains hosted on Microsoft Outlook / Hotmail / Live / MSN.
+    public static func isOutlookDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        if d == "msn.com" { return true }
+        return d.hasPrefix("outlook.") || d.hasPrefix("hotmail.") || d.hasPrefix("live.")
     }
 
     /// Domains hosted on Apple iCloud Mail.
@@ -243,6 +281,13 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         } else if host.lowercased() == "imap.mail.yahoo.com" {
             smtpHost = "smtp.mail.yahoo.com"
             smtpPort = 465
+        } else if host.lowercased() == "imap.aol.com" {
+            smtpHost = "smtp.aol.com"
+            smtpPort = 465
+        } else if host.lowercased() == "outlook.office365.com" {
+            smtpHost = "smtp.office365.com"
+            smtpPort = 587
+            smtpPortExplicit = true
         } else if host.lowercased() == "imap.mail.me.com" {
             smtpHost = "smtp.mail.me.com"
             smtpPort = 587

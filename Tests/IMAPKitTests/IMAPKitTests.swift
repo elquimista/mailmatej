@@ -238,6 +238,111 @@ import Testing
         #expect(imapFail.handleLine("* OK ready") == .send("s0 STARTTLS\r\n"))
         #expect(imapFail.handleLine("s0 NO STARTTLS unavailable") == .fail)
     }
+
+    @Test func vanishedUIDsParsingAndQResyncOverTCP() async throws {
+        // Unit check for RFC 7162 VANISHED parsing.
+        let r1 = IMAPResponseParser.parse([.text(Array("VANISHED (EARLIER) 1:3,7,10:12".utf8))])
+        let r2 = IMAPResponseParser.parse([.text(Array("VANISHED 42".utf8))])
+        #expect(IMAPCodec.vanishedUIDs(in: [r1, r2]) == [1, 2, 3, 7, 10, 11, 12, 42])
+
+        let commands = LockedBox<[String]>([])
+        let server = try await ScriptedTCPServer { line, send in
+            commands.withLock { $0.append(line) }
+            let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+            guard parts.count >= 2 else { return }
+            let tag = parts[0]
+            let verb = parts[1].uppercased()
+            switch verb {
+            case "LOGIN":
+                send("\(tag) OK [CAPABILITY IMAP4rev1 ENABLE CONDSTORE QRESYNC UIDPLUS] logged in\r\n")
+            case "ENABLE":
+                send("* ENABLED QRESYNC\r\n\(tag) OK enabled\r\n")
+            case "EXAMINE":
+                send("* 2 EXISTS\r\n")
+                send("* OK [UIDVALIDITY 100] ok\r\n")
+                send("* OK [UIDNEXT 15] ok\r\n")
+                send("* OK [HIGHESTMODSEQ 80] ok\r\n")
+                send("* VANISHED (EARLIER) 4:5,9\r\n")
+                send("* 1 FETCH (UID 11 FLAGS (\\Seen \\Flagged) MODSEQ (79))\r\n")
+                send("\(tag) OK [READ-ONLY] examine completed\r\n")
+            case "LOGOUT":
+                send("* BYE\r\n\(tag) OK bye\r\n")
+            default:
+                send("\(tag) OK\r\n")
+            }
+        } greeting: {
+            "* OK [CAPABILITY IMAP4rev1] ready\r\n"
+        }
+
+        let client = IMAPClient(host: "127.0.0.1", port: server.port, useTLS: false, auth: .password(username: "u", password: "p"))
+        try await client.connect()
+        #expect(await client.supportsQResync)
+        let opened = try await client.open("INBOX", readOnly: true, qresync: (uidValidity: 100, highestModSeq: 50))
+        #expect(opened.exists == 2)
+        #expect(opened.uidValidity == 100)
+        #expect(opened.uidNext == 15)
+        #expect(opened.highestModSeq == 80)
+        #expect(opened.vanished == [4, 5, 9])
+        #expect(opened.changedMessages.count == 1)
+        #expect(opened.changedMessages[0].uid == 11)
+        #expect(opened.changedMessages[0].flags == ["\\Seen", "\\Flagged"])
+        await client.close()
+
+        let sent = commands.withLock { $0 }
+        #expect(sent.contains { $0.hasSuffix("ENABLE QRESYNC") })
+        #expect(sent.contains { $0.contains(#"EXAMINE "INBOX" (QRESYNC (100 50))"#) })
+    }
+
+    @Test func outlookOAuthURLCallbackAndIDTokenParsing() throws {
+        let json = Data(#"{"client_id":"ms-client-id","tenant":"consumers","redirect_uri":"mailmatej://oauth/outlook"}"#.utf8)
+        let client = try #require(OutlookClient(json: json))
+        #expect(client.id == "ms-client-id")
+        #expect(client.tenant == "consumers")
+        #expect(client.redirectURI == "mailmatej://oauth/outlook")
+
+        let defaultJSON = Data(#"{"client_id":"ms-public"}"#.utf8)
+        let defaultClient = try #require(OutlookClient(json: defaultJSON))
+        #expect(defaultClient.tenant == "common")
+        #expect(defaultClient.redirectURI == OutlookClient.defaultRedirectURI)
+
+        let url = OutlookOAuth.buildAuthorizationURL(
+            client: defaultClient, state: "st99", codeChallenge: "ch99", loginHint: "alice@outlook.com")
+        let comps = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        #expect(comps.host == "login.microsoftonline.com")
+        // Personal Outlook domains route through /consumers so Entra-owning MSAs don't land in an empty org tenant.
+        #expect(comps.path == "/consumers/oauth2/v2.0/authorize")
+        let orgURL = OutlookOAuth.buildAuthorizationURL(
+            client: defaultClient, state: "st99", codeChallenge: "ch99", loginHint: "alice@contoso.com")
+        #expect(URLComponents(url: orgURL, resolvingAgainstBaseURL: false)?.path == "/common/oauth2/v2.0/authorize")
+        let query = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(query["client_id"] == "ms-public")
+        #expect(query["redirect_uri"] == "mailmatej://oauth/outlook")
+        #expect(query["code_challenge"] == "ch99")
+        #expect(query["code_challenge_method"] == "S256")
+        #expect(query["login_hint"] == "alice@outlook.com")
+        #expect(query["scope"]?.contains("https://outlook.office.com/IMAP.AccessAsUser.All") == true)
+        #expect(query["scope"]?.contains("https://outlook.office.com/SMTP.Send") == true)
+
+        let okCallback = URL(string: "mailmatej://oauth/outlook?code=ms_code&state=st99")!
+        #expect(try OutlookOAuth.parseCallback(okCallback, expectedState: "st99") == "ms_code")
+
+        let denied = URL(string: "mailmatej://oauth/outlook?error=access_denied&state=st99")!
+        #expect(throws: OutlookOAuthError.cancelled) { _ = try OutlookOAuth.parseCallback(denied, expectedState: "st99") }
+
+        let badState = URL(string: "mailmatej://oauth/outlook?code=ms_code&state=wrong")!
+        #expect(throws: OutlookOAuthError.self) { _ = try OutlookOAuth.parseCallback(badState, expectedState: "st99") }
+
+        func encodeJWT(_ body: String) -> String {
+            let p = Data(body.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            return "hdr.\(p).sig"
+        }
+        #expect(OutlookOAuth.decodeEmail(fromIDToken: encodeJWT(#"{"preferred_username":"Alice@Outlook.com"}"#)) == "alice@outlook.com")
+        #expect(OutlookOAuth.decodeEmail(fromIDToken: encodeJWT(#"{"email":"Bob@Contoso.com"}"#)) == "bob@contoso.com")
+        #expect(OutlookOAuth.decodeEmail(fromIDToken: encodeJWT(#"{"upn":"Carol@Contoso.com"}"#)) == "carol@contoso.com")
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

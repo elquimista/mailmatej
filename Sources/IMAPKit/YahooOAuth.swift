@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+import os
+
+private let yahooOAuthLog = Logger(subsystem: "app.mailmatej", category: "oauth")
 
 /// The app's Yahoo Developer Network OAuth 2.0 client (Public Client with PKCE, or optional Confidential Client).
 public struct YahooClient: Sendable, Equatable {
@@ -194,6 +197,7 @@ public enum YahooOAuth {
         } catch YahooOAuthError.denied(let reason)
             where reason.lowercased().contains("invalid_grant") || reason.lowercased().contains("invalid_refresh_token")
         {
+            yahooOAuthLog.error("Yahoo token refresh expired: \(reason, privacy: .public)")
             throw YahooOAuthError.signInExpired
         }
         guard let access = answer["access_token"] as? String, !access.isEmpty else {
@@ -264,10 +268,14 @@ public enum YahooOAuth {
 }
 
 /// Access tokens for one Yahoo account, refreshed automatically when expired.
+/// Coalesces concurrent refreshes so parallel callers (e.g. IDLE watch + sync) never race with a
+/// rotating refresh token.
 public actor YahooTokenSource {
     private let client: YahooClient
     private var refreshToken: String
     private var current: (token: String, expiry: Date)?
+    private var inFlightRefresh: Task<(token: String, expiry: Date, rotatedRefreshToken: String?), Error>?
+    private var refreshGeneration: UInt64 = 0
     private let onRefreshTokenRotated: (@Sendable (String) -> Void)?
 
     public init(
@@ -282,13 +290,32 @@ public actor YahooTokenSource {
 
     public func accessToken() async throws -> String {
         if let current, current.expiry > Date() { return current.token }
-        let fresh = try await YahooOAuth.refresh(client: client, refreshToken: refreshToken)
-        current = (fresh.token, fresh.expiry)
-        if let rotated = fresh.rotatedRefreshToken {
-            refreshToken = rotated
-            onRefreshTokenRotated?(rotated)
+        if let existing = inFlightRefresh {
+            return try await existing.value.token
         }
-        return fresh.token
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        let client = self.client
+        let token = self.refreshToken
+        let task = Task {
+            try await YahooOAuth.refresh(client: client, refreshToken: token)
+        }
+        inFlightRefresh = task
+        do {
+            let fresh = try await task.value
+            if refreshGeneration == gen {
+                inFlightRefresh = nil
+                current = (fresh.token, fresh.expiry)
+                if let rotated = fresh.rotatedRefreshToken {
+                    refreshToken = rotated
+                    onRefreshTokenRotated?(rotated)
+                }
+            }
+            return fresh.token
+        } catch {
+            if refreshGeneration == gen { inFlightRefresh = nil }
+            throw error
+        }
     }
 
     /// Forgets the cached access token (the server refused it), so the next call refreshes it.

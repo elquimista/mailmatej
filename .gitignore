@@ -6,6 +6,7 @@ dev/stalwart/data/
 *.sqlite*
 .DS_Store
 .build-opt/
-# The Google and Yahoo OAuth clients (see README), kept out of the repository.
+# The Google, Yahoo, and Microsoft OAuth clients (see README), kept out of the repository.
 google-oauth-client.json
 yahoo-oauth-client.json
+outlook-oauth-client.json

@@ -51,6 +51,36 @@ import Testing
             imapHost: "mail.corp.example", imapPort: 143, imapSecurity: .startTLS,
             smtpHost: "smtp.corp.example", smtpPort: 587, smtpSecurity: .startTLS)
         #expect(IMAPAccountConfig(sessionURL: startTLS.sessionURL.absoluteString) == startTLS)
+
+        // AOL Mail preset (shares Yahoo's auto-save Sent behavior and OAuth).
+        let aol = IMAPAccountConfig.aol
+        #expect(aol.isAOL)
+        #expect(aol.autoSavesSent)
+        #expect(aol.imapHost == "imap.aol.com" && aol.imapPort == 993 && aol.imapSecurity == .tls)
+        #expect(aol.smtpHost == "smtp.aol.com" && aol.smtpPort == 465 && aol.smtpSecurity == .tls)
+        #expect(IMAPAccountConfig(sessionURL: aol.sessionURL.absoluteString) == aol)
+        #expect(IMAPAccountConfig.isAOLDomain("aol.com"))
+        #expect(IMAPAccountConfig.isAOLDomain("aim.com"))
+        #expect(IMAPAccountConfig.isAOLDomain("verizon.net"))
+        #expect(!IMAPAccountConfig.isAOLDomain("yahoo.com"))
+
+        // Outlook / Microsoft 365 preset (IMAPS 993 + SMTP STARTTLS 587, appends Sent copies).
+        let outlook = IMAPAccountConfig.outlook
+        #expect(outlook.isOutlook)
+        #expect(!outlook.autoSavesSent)
+        #expect(outlook.imapHost == "outlook.office365.com" && outlook.imapPort == 993 && outlook.imapSecurity == .tls)
+        #expect(outlook.smtpHost == "smtp.office365.com" && outlook.smtpPort == 587 && outlook.smtpSecurity == .startTLS)
+        #expect(IMAPAccountConfig(sessionURL: outlook.sessionURL.absoluteString) == outlook)
+        #expect(IMAPAccountConfig.isOutlookDomain("outlook.com"))
+        #expect(IMAPAccountConfig.isOutlookDomain("hotmail.co.uk"))
+        #expect(IMAPAccountConfig.isOutlookDomain("live.com"))
+        #expect(IMAPAccountConfig.isOutlookDomain("msn.com"))
+        #expect(!IMAPAccountConfig.isOutlookDomain("gmail.com"))
+
+        let aolRec = AccountRecord(name: "AOL", kind: AccountRecord.imapKind, sessionURL: aol.sessionURL.absoluteString, username: "a@aol.com", authKind: .bearer)
+        #expect(aolRec.isAOL && aolRec.displayKind == "AOL" && aolRec.usesYahooOAuth && !aolRec.usesOutlookOAuth)
+        let msRec = AccountRecord(name: "Outlook", kind: AccountRecord.imapKind, sessionURL: outlook.sessionURL.absoluteString, username: "a@outlook.com", authKind: .bearer)
+        #expect(msRec.isOutlook && msRec.displayKind == "Outlook" && msRec.usesOutlookOAuth && !msRec.usesYahooOAuth)
     }
 
     @Test func initialSyncDownloadIncrementalAndExternalMoveWithEmailID() async throws {
@@ -242,6 +272,113 @@ import Testing
         #expect(ErrorText.isUnreachable(SMTPError.closed))
         #expect(!ErrorText.isUnreachable(IMAPError.signInRefused("invalid credentials")))
         #expect(ErrorText.friendly(IMAPError.signInRefused("AUTH")).contains("App-Specific Password"))
+        #expect(ErrorText.friendly(IMAPError.signInRefused("User is authenticated but not connected.")).contains("Forwarding and IMAP"))
+    }
+
+    @Test func qresyncIncrementalSyncSkipsSearchAllAndFetchFlags() async throws {
+        let store = try makeStore()
+        let config = IMAPAccountConfig(imapHost: "imap.example.org", smtpHost: "smtp.example.org")
+        let account = AccountRecord(
+            name: "QRESYNC IMAP", kind: AccountRecord.imapKind,
+            sessionURL: config.sessionURL.absoluteString,
+            username: "alice@example.org", authKind: .basic, fullName: "Alice", emailAddresses: "alice@example.org")
+        try store.save(account)
+
+        let mockIMAP = MockIMAPServer(qresync: true)
+        await mockIMAP.setupYahooFolders()
+        let raw1 = Data("From: a@example.com\r\nTo: alice@example.org\r\nSubject: One\r\nMessage-ID: <1@example.com>\r\n\r\n1\r\n".utf8)
+        let raw2 = Data("From: b@example.com\r\nTo: alice@example.org\r\nSubject: Two\r\nMessage-ID: <2@example.com>\r\n\r\n2\r\n".utf8)
+        let raw3 = Data("From: c@example.com\r\nTo: alice@example.org\r\nSubject: Three\r\nMessage-ID: <3@example.com>\r\n\r\n3\r\n".utf8)
+        await mockIMAP.addMessage(folder: "INBOX", uid: 10, emailId: "Q1", flags: [], raw: raw1)
+        await mockIMAP.addMessage(folder: "INBOX", uid: 11, emailId: "Q2", flags: [], raw: raw2)
+
+        let engine = IMAPAccountSync(
+            account: account, config: config, store: store,
+            makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+        _ = try await engine.sync()
+        await mockIMAP.resetCounters()
+
+        // Server expunges UID 10, flags UID 11, and delivers new UID 12.
+        await mockIMAP.externalExpunge(folder: "INBOX", uid: 10)
+        await mockIMAP.externalSetFlags(folder: "INBOX", uid: 11, flags: ["\\Seen", "\\Flagged"])
+        await mockIMAP.addMessage(folder: "INBOX", uid: 12, emailId: "Q3", flags: [], raw: raw3)
+
+        let r2 = try await engine.sync()
+        #expect(r2.destroyed == 1)
+        #expect(r2.updated == 1)
+        #expect(r2.arrived == ["e_Q3"])
+        // QRESYNC avoided both UID SEARCH ALL and UID FETCH CHANGEDSINCE!
+        let searches = await mockIMAP.searchCalls
+        #expect(!searches.contains("ALL"))
+        #expect(searches.contains("UID 12:*"))
+        #expect(await mockIMAP.fetchFlagsCalls == 0)
+
+        let q2 = try store.keywordsAndMailboxes(accountId: account.id, remoteIds: ["e_Q2"])["e_Q2"]
+        #expect(q2?.keywords.contains("$flagged") == true)
+        #expect(q2?.keywords.contains("$seen") == true)
+
+        // Flag-only change with no new UIDs requires ZERO search calls and ZERO fetchFlags calls!
+        await mockIMAP.resetCounters()
+        await mockIMAP.externalSetFlags(folder: "INBOX", uid: 11, flags: ["\\Seen"])
+        let r3 = try await engine.sync()
+        #expect(r3.updated == 1 && r3.created == 0 && r3.destroyed == 0)
+        #expect(await mockIMAP.searchCalls.isEmpty)
+        #expect(await mockIMAP.fetchFlagsCalls == 0)
+    }
+
+    @Test func manualMailboxRoleOverridesOnGenericIMAP() async throws {
+        let store = try makeStore()
+        let config = IMAPAccountConfig(imapHost: "imap.legacy.org", smtpHost: "smtp.legacy.org")
+        let account = AccountRecord(
+            name: "Legacy IMAP", kind: AccountRecord.imapKind,
+            sessionURL: config.sessionURL.absoluteString,
+            username: "alice@legacy.org", authKind: .basic, fullName: "Alice", emailAddresses: "alice@legacy.org")
+        try store.save(account)
+
+        let mockIMAP = MockIMAPServer()
+        await mockIMAP.setupLegacyFolders(["INBOX", "Old Mail", "Saved", "Outbox"])
+        let engine = IMAPAccountSync(
+            account: account, config: config, store: store,
+            makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+        _ = try await engine.sync()
+
+        // Initially none of the custom-named folders have a role.
+        #expect((try store.mailbox(accountId: account.id, role: "archive")) == nil)
+
+        // Manually map "Old Mail" -> archive, and verify it persists across another sync.
+        try await engine.setMailboxRole(remoteId: "Old Mail", role: "archive")
+        #expect((try store.mailbox(accountId: account.id, role: "archive"))?.remoteId == "Old Mail")
+        _ = try await engine.sync()
+        #expect((try store.mailbox(accountId: account.id, role: "archive"))?.remoteId == "Old Mail")
+
+        // Reassigning archive to "Saved" clears "Old Mail".
+        try await engine.setMailboxRole(remoteId: "Saved", role: "archive")
+        let boxes = try store.mailboxes().filter { $0.accountId == account.id }
+        #expect(boxes.first(where: { $0.remoteId == "Saved" })?.role == "archive")
+        #expect(boxes.first(where: { $0.remoteId == "Old Mail" })?.role == nil)
+
+        // Clearing "Saved" sets role back to nil.
+        try await engine.setMailboxRole(remoteId: "Saved", role: nil)
+        #expect((try store.mailbox(accountId: account.id, role: "archive")) == nil)
+
+        // Inbox cannot change its role.
+        await #expect(throws: JMAPAccountSync.MailboxRefused.self) {
+            try await engine.setMailboxRole(remoteId: "INBOX", role: "archive")
+        }
+
+        // Fixed providers (Yahoo, AOL, iCloud, Outlook) refuse manual role overrides.
+        for preset in [IMAPAccountConfig.yahoo, .aol, .iCloud, .outlook] {
+            let fixedAccount = AccountRecord(
+                name: "Fixed", kind: AccountRecord.imapKind,
+                sessionURL: preset.sessionURL.absoluteString, username: "u@x.com", authKind: .basic)
+            try store.save(fixedAccount)
+            let fixedEngine = IMAPAccountSync(
+                account: fixedAccount, config: preset, store: store,
+                makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+            await #expect(throws: JMAPAccountSync.MailboxRefused.self) {
+                try await fixedEngine.setMailboxRole(remoteId: "Saved", role: "archive")
+            }
+        }
     }
 }
 
@@ -271,17 +408,53 @@ private actor MockIMAPServer: IMAPSession {
         var nextUID: UInt32 = 1
         var highestModSeq: UInt64 = 1
         var messages: [UInt32: Stored] = [:]
+        var vanished: [(modSeq: UInt64, uid: UInt32)] = []
     }
 
     var folders: [String: Folder] = [:]
     var currentFolder: String?
     var appendedFolders: [String] = []
+    var searchCalls: [String] = []
+    var fetchFlagsCalls = 0
+
+    let supportsQResyncFlag: Bool
+    init(qresync: Bool = false) { self.supportsQResyncFlag = qresync }
 
     var supportsCondstore: Bool { true }
+    var supportsQResync: Bool { supportsQResyncFlag }
     var supportsMove: Bool { true }
     var supportsUIDPlus: Bool { true }
     var supportsObjectID: Bool { true }
     var supportsIdle: Bool { false }
+
+    func resetCounters() {
+        searchCalls = []
+        fetchFlagsCalls = 0
+    }
+
+    func setupLegacyFolders(_ names: [String]) {
+        for (i, name) in names.enumerated() {
+            let role: String? = name.caseInsensitiveCompare("INBOX") == .orderedSame ? "inbox" : nil
+            let box = IMAPClient.Mailbox(rawName: name, name: name, delimiter: "/", attributes: [], role: role, isSelectable: true)
+            folders[name] = Folder(mailbox: box, uidValidity: UInt32(200 + i))
+        }
+    }
+
+    func externalExpunge(folder: String, uid: UInt32) {
+        guard var f = folders[folder], f.messages.removeValue(forKey: uid) != nil else { return }
+        f.highestModSeq += 1
+        f.vanished.append((f.highestModSeq, uid))
+        folders[folder] = f
+    }
+
+    func externalSetFlags(folder: String, uid: UInt32, flags: Set<String>) {
+        guard var f = folders[folder], var m = f.messages[uid] else { return }
+        f.highestModSeq += 1
+        m.flags = flags
+        m.modSeq = f.highestModSeq
+        f.messages[uid] = m
+        folders[folder] = f
+    }
 
     func setupYahooFolders() {
         let defs: [(String, String?)] = [
@@ -339,15 +512,38 @@ private actor MockIMAPServer: IMAPSession {
     }
 
     func open(_ rawName: String, readOnly: Bool) async throws -> IMAPClient.OpenedMailbox {
+        try await open(rawName, readOnly: readOnly, qresync: nil)
+    }
+
+    func open(
+        _ rawName: String, readOnly: Bool, qresync: (uidValidity: UInt32, highestModSeq: UInt64)?
+    ) async throws -> IMAPClient.OpenedMailbox {
         guard let f = folders[rawName] else { throw IMAPError.refused("no folder") }
         currentFolder = rawName
-        return IMAPClient.OpenedMailbox(
+        var opened = IMAPClient.OpenedMailbox(
             rawName: rawName, exists: f.messages.count, uidValidity: f.uidValidity,
             uidNext: f.nextUID, highestModSeq: f.highestModSeq, readOnly: readOnly)
+        if supportsQResyncFlag, let qresync, qresync.uidValidity == f.uidValidity {
+            opened.vanished = f.vanished.filter { $0.modSeq > qresync.highestModSeq }.map(\.uid).sorted()
+            opened.changedMessages = f.messages.values
+                .filter { $0.modSeq > qresync.highestModSeq }
+                .sorted { $0.uid < $1.uid }
+                .map { IMAPClient.FetchedMessage(uid: $0.uid, flags: $0.flags, emailId: $0.emailId) }
+        }
+        return opened
     }
 
     func search(_ criteria: String) async throws -> [UInt32] {
+        searchCalls.append(criteria)
         guard let name = currentFolder, let f = folders[name] else { return [] }
+        if criteria.hasPrefix("UID "), let colon = criteria.firstIndex(of: ":"),
+            let start = UInt32(criteria[criteria.index(criteria.startIndex, offsetBy: 4)..<colon])
+        {
+            let matching = f.messages.keys.filter { $0 >= start }.sorted()
+            if !matching.isEmpty { return matching }
+            // RFC 3501: `n:*` always includes the highest UID even if < n.
+            return f.messages.keys.max().map { [$0] } ?? []
+        }
         return f.messages.keys.sorted()
     }
 
@@ -373,6 +569,7 @@ private actor MockIMAPServer: IMAPSession {
     }
 
     func fetchFlags(uidSet: String, changedSince: UInt64?) async throws -> [IMAPClient.FetchedMessage] {
+        fetchFlagsCalls += 1
         guard let name = currentFolder, let f = folders[name] else { return [] }
         return f.messages.values.filter { changedSince == nil || $0.modSeq > changedSince! }.map {
             IMAPClient.FetchedMessage(uid: $0.uid, flags: $0.flags, emailId: $0.emailId)

@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let imapLog = Logger(subsystem: "app.mailmatej", category: "imap")
 
 /// Authentication mechanism for an IMAP session.
 public enum IMAPAuth: Sendable {
@@ -35,17 +38,22 @@ public actor IMAPClient {
         }
     }
 
-    public struct OpenedMailbox: Sendable, Equatable {
+    public struct OpenedMailbox: Sendable {
         public var rawName: String
         public var exists: Int
         public var uidValidity: UInt32?
         public var uidNext: UInt32?
         public var highestModSeq: UInt64?
         public var readOnly: Bool
+        /// UIDs reported as expunged since `highestModSeq` when opened with RFC 7162 `QRESYNC`.
+        public var vanished: [UInt32]
+        /// Messages whose flags changed since `highestModSeq`, returned inline during `QRESYNC` open.
+        public var changedMessages: [FetchedMessage]
 
         public init(
             rawName: String, exists: Int = 0, uidValidity: UInt32? = nil, uidNext: UInt32? = nil,
-            highestModSeq: UInt64? = nil, readOnly: Bool = true
+            highestModSeq: UInt64? = nil, readOnly: Bool = true, vanished: [UInt32] = [],
+            changedMessages: [FetchedMessage] = []
         ) {
             self.rawName = rawName
             self.exists = exists
@@ -53,6 +61,8 @@ public actor IMAPClient {
             self.uidNext = uidNext
             self.highestModSeq = highestModSeq
             self.readOnly = readOnly
+            self.vanished = vanished
+            self.changedMessages = changedMessages
         }
     }
 
@@ -131,6 +141,7 @@ public actor IMAPClient {
     private let authProvider: @Sendable () async throws -> IMAPAuth
     private var connection: IMAPConnection?
     private var tag = 0
+    private var qresyncEnabled = false
     public private(set) var capabilities: Set<String> = []
 
     public init(host: String, port: Int = 993, useTLS: Bool = true, auth: IMAPAuth) {
@@ -156,6 +167,7 @@ public actor IMAPClient {
     }
 
     public var supportsCondstore: Bool { capabilities.contains("CONDSTORE") }
+    public var supportsQResync: Bool { qresyncEnabled }
     public var supportsMove: Bool { capabilities.contains("MOVE") }
     public var supportsUIDPlus: Bool { capabilities.contains("UIDPLUS") }
     public var supportsObjectID: Bool { capabilities.contains("OBJECTID") }
@@ -177,11 +189,13 @@ public actor IMAPClient {
             let greeting = try await conn.readResponse()
             capabilities = IMAPCodec.capabilities(in: [greeting])
         }
+        var stage = "pre-capability"
         do {
             if capabilities.isEmpty {
                 let cap = try await command("CAPABILITY")
                 capabilities.formUnion(IMAPCodec.capabilities(in: cap.all))
             }
+            stage = "authenticate"
             let auth = try await authProvider()
             let authResult: CommandResult
             switch auth {
@@ -200,6 +214,7 @@ public actor IMAPClient {
                     .base64EncodedString()
                 authResult = try await command("AUTHENTICATE OAUTHBEARER \(sasl)", onContinuation: Data("\r\n".utf8))
             }
+            stage = "post-capability"
             let postCaps = IMAPCodec.capabilities(in: authResult.all)
             if !postCaps.isEmpty {
                 capabilities = postCaps
@@ -210,7 +225,13 @@ public actor IMAPClient {
             if capabilities.contains("ID") {
                 _ = try? await command(#"ID ("name" "MailMateJ" "version" "1.0")"#)
             }
+            if capabilities.contains("QRESYNC") && capabilities.contains("ENABLE") {
+                if (try? await command("ENABLE QRESYNC")) != nil {
+                    qresyncEnabled = true
+                }
+            }
         } catch IMAPError.refused(let why) {
+            imapLog.error("IMAP connect refused at \(stage, privacy: .public) on \(self.host, privacy: .public): \(why, privacy: .public)")
             await close()
             throw IMAPError.signInRefused(why)
         } catch {
@@ -226,6 +247,7 @@ public actor IMAPClient {
         }
         connection = nil
         capabilities = []
+        qresyncEnabled = false
     }
 
     public func noop() async throws {
@@ -319,12 +341,32 @@ public actor IMAPClient {
         return status
     }
 
-    /// Opens a mailbox read-only (`EXAMINE`) or read-write (`SELECT`), with `CONDSTORE` if supported.
+    /// Opens a mailbox read-only (`EXAMINE`) or read-write (`SELECT`), with `QRESYNC` or `CONDSTORE` if supported.
     public func open(_ rawName: String, readOnly: Bool) async throws -> OpenedMailbox {
+        try await open(rawName, readOnly: readOnly, qresync: nil)
+    }
+
+    /// Opens a mailbox with optional RFC 7162 `QRESYNC (uidValidity highestModSeq)` to receive `VANISHED`
+    /// and changed-flag `FETCH` responses inline without scanning all UIDs.
+    public func open(
+        _ rawName: String, readOnly: Bool, qresync: (uidValidity: UInt32, highestModSeq: UInt64)?
+    ) async throws -> OpenedMailbox {
         let verb = readOnly ? "EXAMINE" : "SELECT"
-        let suffix = supportsCondstore ? " (CONDSTORE)" : ""
+        let suffix: String
+        if qresyncEnabled, let qresync {
+            suffix = " (QRESYNC (\(qresync.uidValidity) \(qresync.highestModSeq)))"
+        } else if supportsCondstore {
+            suffix = " (CONDSTORE)"
+        } else {
+            suffix = ""
+        }
         let res = try await command("\(verb) \(IMAPCodec.quoted(rawName))\(suffix)")
-        return Self.parseOpened(rawName: rawName, readOnly: readOnly, responses: res.all)
+        var opened = Self.parseOpened(rawName: rawName, readOnly: readOnly, responses: res.all)
+        if qresyncEnabled && qresync != nil {
+            opened.vanished = IMAPCodec.vanishedUIDs(in: res.untagged)
+            opened.changedMessages = Self.parseFetched(res.untagged)
+        }
+        return opened
     }
 
     public static func parseOpened(rawName: String, readOnly: Bool, responses: [[IMAPValue]]) -> OpenedMailbox {

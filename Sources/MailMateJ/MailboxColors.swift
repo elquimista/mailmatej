@@ -304,23 +304,29 @@ enum MailboxSymbols {
     ]
 
     /// Sources' symbols, drawn here (`image`), as MailMate picks one by provider: Gmail's G, Fastmail's
-    /// mark, Yahoo's Y!, iCloud's cloud, and SF's network globe for the rest.
+    /// mark, Yahoo's Y!, AOL's A., Outlook's O, iCloud's cloud, and SF's network globe for the rest.
     static let gmail = "mailmatej.gmail"
     static let fastmail = "mailmatej.fastmail"
     static let yahoo = "mailmatej.yahoo"
+    static let aol = "mailmatej.aol"
+    static let outlook = "mailmatej.outlook"
     static let icloud = "mailmatej.icloud"
     static let network = "mailmatej.network"
     /// Each one's size in the sidebar, in points square (see `sourceImage`), and how it's drawn.
     private static let drawings: [String: (size: CGFloat, draw: @Sendable (CGFloat) -> Void)] = [
-        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo), icloud: (13, drawICloud), network: (13, drawNetwork),
+        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo),
+        aol: (12, drawAOL), outlook: (13, drawOutlook), icloud: (13, drawICloud), network: (13, drawNetwork),
     ]
     static var drawn: Set<String> { Set(drawings.keys) }
 
-    /// A source's symbol: Gmail's G, Yahoo's Y!, iCloud's cloud, Fastmail's mark for an account on its
-    /// servers (fastmail.com or messagingengine.com, as MailMate tells them), else the network globe.
+    /// A source's symbol: Gmail's G, Yahoo's Y!, AOL's A., Outlook's O, iCloud's cloud, Fastmail's mark
+    /// for an account on its servers (fastmail.com or messagingengine.com, as MailMate tells them),
+    /// else the network globe.
     static func symbol(for account: AccountRecord) -> String {
         if account.isGmail { return gmail }
         if account.isYahoo { return yahoo }
+        if account.isAOL { return aol }
+        if account.isOutlook { return outlook }
         if account.isICloud { return icloud }
         let host = URL(string: account.sessionURL)?.host?.lowercased() ?? ""
         let onFastmail = ["fastmail.com", "messagingengine.com"].contains { host == $0 || host.hasSuffix("." + $0) }
@@ -419,6 +425,58 @@ enum MailboxSymbols {
         bang.stroke()
         let dotR = stroke * 0.52
         NSBezierPath(ovalIn: NSRect(x: size * 0.75 - dotR, y: size * 0.18 - dotR, width: dotR * 2, height: dotR * 2)).fill()
+    }
+
+    /// AOL's A. mark simplified for a 12 pt template sidebar icon: a bold A with a trailing period.
+    private static func drawAOL(_ size: CGFloat) {
+        let stroke = size / 5.8
+        let path = NSBezierPath()
+        path.lineWidth = stroke
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.move(to: NSPoint(x: size * 0.12, y: size * 0.15))
+        path.line(to: NSPoint(x: size * 0.41, y: size * 0.85))
+        path.line(to: NSPoint(x: size * 0.70, y: size * 0.15))
+        path.move(to: NSPoint(x: size * 0.23, y: size * 0.38))
+        path.line(to: NSPoint(x: size * 0.59, y: size * 0.38))
+        NSColor.black.set()
+        path.stroke()
+        let dotR = stroke * 0.52
+        NSBezierPath(ovalIn: NSRect(x: size * 0.86 - dotR, y: size * 0.18 - dotR, width: dotR * 2, height: dotR * 2)).fill()
+    }
+
+    /// Outlook's mark: a monochrome envelope with the overlapping rounded-square 'O' badge on the left.
+    private static func drawOutlook(_ size: CGFloat) {
+        NSColor.black.set()
+        // Back envelope on the right side (stroke only so it stays light beside the solid O badge).
+        let envRect = NSRect(x: size * 0.30, y: size * 0.14, width: size * 0.66, height: size * 0.72)
+        let env = NSBezierPath(roundedRect: envRect, xRadius: size * 0.08, yRadius: size * 0.08)
+        env.lineWidth = max(1, size * 0.085)
+        env.stroke()
+        let flap = NSBezierPath()
+        flap.lineWidth = max(1, size * 0.08)
+        flap.lineJoinStyle = .round
+        flap.move(to: NSPoint(x: envRect.minX + size * 0.04, y: envRect.maxY - size * 0.05))
+        flap.line(to: NSPoint(x: envRect.midX + size * 0.06, y: envRect.midY - size * 0.02))
+        flap.line(to: NSPoint(x: envRect.maxX - size * 0.04, y: envRect.maxY - size * 0.05))
+        flap.stroke()
+
+        // Solid rounded-square badge on the left with a crisp 'O' punched out via even-odd fill.
+        let badgeRect = NSRect(x: size * 0.02, y: size * 0.22, width: size * 0.56, height: size * 0.56)
+        let badge = NSBezierPath(roundedRect: badgeRect, xRadius: size * 0.10, yRadius: size * 0.10)
+        let outerO = badgeRect.insetBy(dx: size * 0.11, dy: size * 0.10)
+        let innerO = outerO.insetBy(dx: size * 0.095, dy: size * 0.095)
+        badge.appendOval(in: outerO)
+        badge.appendOval(in: innerO)
+        badge.windingRule = .evenOdd
+        // Clear behind the badge so the envelope stroke doesn't bleed through the 'O' cutout.
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            NSBezierPath(roundedRect: badgeRect.insetBy(dx: -size * 0.04, dy: -size * 0.04), xRadius: size * 0.12, yRadius: size * 0.12).fill()
+            ctx.restoreGState()
+        }
+        badge.fill()
     }
 
     /// SF's icloud symbol, centred in the symbol's image.

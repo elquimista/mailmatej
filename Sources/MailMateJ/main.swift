@@ -74,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where YahooOAuth.handleCallback(url) {
+        for url in urls where YahooOAuth.handleCallback(url) || OutlookOAuth.handleCallback(url) {
             NSApp.activate(ignoringOtherApps: true)
         }
     }

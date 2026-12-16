@@ -7,6 +7,7 @@ import MailStore
 /// Minimal IMAP session interface so `IMAPAccountSync` can be tested with a mock server.
 public protocol IMAPSession: Sendable {
     var supportsCondstore: Bool { get async }
+    var supportsQResync: Bool { get async }
     var supportsMove: Bool { get async }
     var supportsUIDPlus: Bool { get async }
     var supportsObjectID: Bool { get async }
@@ -16,6 +17,9 @@ public protocol IMAPSession: Sendable {
     func listMailboxes() async throws -> [IMAPClient.Mailbox]
     func status(_ rawName: String) async throws -> IMAPClient.FolderStatus
     func open(_ rawName: String, readOnly: Bool) async throws -> IMAPClient.OpenedMailbox
+    func open(
+        _ rawName: String, readOnly: Bool, qresync: (uidValidity: UInt32, highestModSeq: UInt64)?
+    ) async throws -> IMAPClient.OpenedMailbox
     func search(_ criteria: String) async throws -> [UInt32]
     func fetchHeaders(_ uids: [UInt32], headerFields: [String]) async throws -> [IMAPClient.FetchedMessage]
     func fetchRaw(_ uids: [UInt32]) async throws -> [IMAPClient.FetchedMessage]
@@ -49,13 +53,17 @@ public actor IMAPAccountSync {
     private let store: MailStore
     private let makeIMAP: @Sendable () -> any IMAPSession
     private let makeSMTP: @Sendable () -> any SMTPSession
-    /// Present for Yahoo OAuth accounts so stale access tokens can be invalidated and retried once.
+    /// Present for Yahoo / AOL OAuth accounts so stale access tokens can be invalidated and retried once.
     private let yahooTokens: YahooTokenSource?
+    /// Present for Outlook / Microsoft 365 OAuth accounts so stale access tokens can be invalidated and retried once.
+    private let outlookTokens: OutlookTokenSource?
 
     /// Persistent connection reused for sync/mutations (reconnected on drop).
     private var session: (any IMAPSession)?
     /// Download connection pool kept open while full downloads run.
     private var downloadPool: [any IMAPSession] = []
+    /// Raw folder list from the last LIST command (before manual role overrides).
+    private var rawListedMailboxes: [IMAPClient.Mailbox] = []
     /// Cached folder list and hierarchy delimiter from the last mailbox sync.
     private var knownMailboxes: [IMAPClient.Mailbox] = []
     private var delimiter: String = "/"
@@ -65,6 +73,7 @@ public actor IMAPAccountSync {
 
     static let initialDoneState = "IMAPInitialDone"
     static let folderStatePrefix = "IMAPFolder:"
+    static let roleOverridesState = "IMAPRoleOverrides"
     static let mailboxSyncInterval: TimeInterval = 300
     static let headerNames = [
         "From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "Date",
@@ -88,18 +97,23 @@ public actor IMAPAccountSync {
             imapAuth = .password(username: user, password: password)
             smtpAuth = .password(username: user, password: password)
         case .bearer(let token):
-            imapAuth = .oauthBearer(email: account.username, token: token, host: config.imapHost, port: config.imapPort)
-            smtpAuth = .oauthBearer(email: account.username, token: token, host: config.smtpHost, port: config.smtpPort)
+            if config.isOutlook {
+                imapAuth = .xoauth2(email: account.username, token: token)
+                smtpAuth = .xoauth2(email: account.username, token: token)
+            } else {
+                imapAuth = .oauthBearer(email: account.username, token: token, host: config.imapHost, port: config.imapPort)
+                smtpAuth = .oauthBearer(email: account.username, token: token, host: config.smtpHost, port: config.smtpPort)
+            }
         }
         let imapSec = Self.transport(config.imapSecurity)
         let smtpSec = Self.transport(config.smtpSecurity)
         self.init(
-            account: account, config: config, store: store, yahooTokens: nil,
+            account: account, config: config, store: store, yahooTokens: nil, outlookTokens: nil,
             makeIMAP: { IMAPClient(host: config.imapHost, port: config.imapPort, security: imapSec, auth: imapAuth) },
             makeSMTP: { SMTPClient(host: config.smtpHost, port: config.smtpPort, security: smtpSec, auth: smtpAuth) })
     }
 
-    /// Initializes a Yahoo Mail account authenticated with Yahoo OAuth 2.0 (`OAUTHBEARER`).
+    /// Initializes a Yahoo or AOL Mail account authenticated with Yahoo OAuth 2.0 (`OAUTHBEARER`).
     public init(account: AccountRecord, yahooTokens: YahooTokenSource, store: MailStore) throws {
         guard let config = account.imapConfig else {
             throw IMAPError.malformed("invalid IMAP account configuration")
@@ -108,7 +122,7 @@ public actor IMAPAccountSync {
         let imapSec = Self.transport(config.imapSecurity)
         let smtpSec = Self.transport(config.smtpSecurity)
         self.init(
-            account: account, config: config, store: store, yahooTokens: yahooTokens,
+            account: account, config: config, store: store, yahooTokens: yahooTokens, outlookTokens: nil,
             makeIMAP: {
                 IMAPClient(host: config.imapHost, port: config.imapPort, security: imapSec) {
                     .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.imapHost, port: config.imapPort)
@@ -117,6 +131,28 @@ public actor IMAPAccountSync {
             makeSMTP: {
                 SMTPClient(host: config.smtpHost, port: config.smtpPort, security: smtpSec) {
                     .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.smtpHost, port: config.smtpPort)
+                }
+            })
+    }
+
+    /// Initializes an Outlook / Microsoft 365 account authenticated with Microsoft OAuth 2.0 (`XOAUTH2`).
+    public init(account: AccountRecord, outlookTokens: OutlookTokenSource, store: MailStore) throws {
+        guard let config = account.imapConfig else {
+            throw IMAPError.malformed("invalid IMAP account configuration")
+        }
+        let email = account.username
+        let imapSec = Self.transport(config.imapSecurity)
+        let smtpSec = Self.transport(config.smtpSecurity)
+        self.init(
+            account: account, config: config, store: store, yahooTokens: nil, outlookTokens: outlookTokens,
+            makeIMAP: {
+                IMAPClient(host: config.imapHost, port: config.imapPort, security: imapSec) {
+                    .xoauth2(email: email, token: try await outlookTokens.accessToken())
+                }
+            },
+            makeSMTP: {
+                SMTPClient(host: config.smtpHost, port: config.smtpPort, security: smtpSec) {
+                    .xoauth2(email: email, token: try await outlookTokens.accessToken())
                 }
             })
     }
@@ -132,6 +168,7 @@ public actor IMAPAccountSync {
     public init(
         account: AccountRecord, config: IMAPAccountConfig, store: MailStore,
         yahooTokens: YahooTokenSource? = nil,
+        outlookTokens: OutlookTokenSource? = nil,
         makeIMAP: @escaping @Sendable () -> any IMAPSession,
         makeSMTP: @escaping @Sendable () -> any SMTPSession
     ) {
@@ -139,6 +176,7 @@ public actor IMAPAccountSync {
         self.config = config
         self.store = store
         self.yahooTokens = yahooTokens
+        self.outlookTokens = outlookTokens
         self.makeIMAP = makeIMAP
         self.makeSMTP = makeSMTP
     }
@@ -272,9 +310,18 @@ public actor IMAPAccountSync {
             }
         }
 
-        let opened = try await imap.open(box.rawName, readOnly: true)
+        let supportsQResync = await imap.supportsQResync
+        let qresyncParam: (uidValidity: UInt32, highestModSeq: UInt64)?
+        if !isInitial, supportsQResync, let saved, let modSeq = saved.highestModSeq {
+            qresyncParam = (saved.uidValidity, modSeq)
+        } else {
+            qresyncParam = nil
+        }
+
+        let opened = try await imap.open(box.rawName, readOnly: true, qresync: qresyncParam)
         let validity = opened.uidValidity ?? saved?.uidValidity ?? 1
         let validityChanged = saved != nil && saved?.uidValidity != validity
+        let usedQResync = qresyncParam != nil && !validityChanged && opened.highestModSeq != nil
 
         var localLocations = try store.imapLocations(accountId: account.id, mailboxRemoteId: box.rawName)
         if validityChanged {
@@ -284,11 +331,36 @@ public actor IMAPAccountSync {
         }
 
         let localByUID = Dictionary(localLocations.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
-        let serverUIDs: [UInt32] = opened.exists == 0 ? [] : try await imap.search("ALL")
-        let serverUIDSet = Set(serverUIDs)
+        let vanishedUIDs: [UInt32]
+        let newUIDs: [UInt32]
+        let fullServerUIDs: [UInt32]?
 
-        // 1. Detect vanished UIDs in this folder.
-        let vanishedUIDs = localLocations.map(\.uid).filter { !serverUIDSet.contains($0) }
+        if opened.exists == 0 {
+            vanishedUIDs = localLocations.map(\.uid)
+            newUIDs = []
+            fullServerUIDs = []
+        } else if usedQResync, let saved {
+            // QRESYNC fast path: vanished UIDs come from VANISHED (EARLIER), and we only search for
+            // UIDs >= saved.uidNext instead of scanning every UID in the folder.
+            vanishedUIDs = opened.vanished.filter { localByUID[$0] != nil }
+            let prevNext = saved.uidNext ?? ((localByUID.keys.max() ?? 0) + 1)
+            if opened.uidNext == nil || opened.uidNext! > prevNext {
+                let candidates = try await imap.search("UID \(prevNext):*")
+                // RFC 3501: `n:*` always returns the highest UID even if it is < n.
+                newUIDs = candidates.filter { $0 >= prevNext && localByUID[$0] == nil }.sorted(by: >)
+            } else {
+                newUIDs = []
+            }
+            fullServerUIDs = nil
+        } else {
+            let serverUIDs = try await imap.search("ALL")
+            let serverUIDSet = Set(serverUIDs)
+            vanishedUIDs = localLocations.map(\.uid).filter { !serverUIDSet.contains($0) }
+            newUIDs = serverUIDs.filter { localByUID[$0] == nil }.sorted(by: >)
+            fullServerUIDs = serverUIDs
+        }
+
+        // 1. Delete vanished UIDs from this folder.
         if !vanishedUIDs.isEmpty {
             try store.deleteIMAPLocations(accountId: account.id, mailboxRemoteId: box.rawName, uids: vanishedUIDs)
             for uid in vanishedUIDs {
@@ -297,7 +369,6 @@ public actor IMAPAccountSync {
         }
 
         // 2. Fetch new UIDs (newest first so the top of the message list fills immediately).
-        let newUIDs = serverUIDs.filter { localByUID[$0] == nil }.sorted(by: >)
         for chunk in newUIDs.chunked(Self.fetchHeaderBatch).map(Array.init) {
             try Task.checkCancellation()
             let fetched = try await imap.fetchHeaders(chunk, headerFields: Self.headerNames)
@@ -337,33 +408,40 @@ public actor IMAPAccountSync {
             await onHeaderBatch(chunk.count)
         }
 
-        // 3. Flag updates for existing UIDs (CONDSTORE CHANGEDSINCE when available, else full flag scan).
-        if !localByUID.isEmpty && !validityChanged && !serverUIDs.isEmpty {
-            let changedSince = supportsCondstore ? saved?.highestModSeq : nil
-            let shouldCheckFlags = changedSince == nil || opened.highestModSeq == nil || opened.highestModSeq != changedSince
-            if shouldCheckFlags {
-                let flagMessages: [IMAPClient.FetchedMessage]
-                if let changedSince {
+        // 3. Flag updates for existing UIDs (QRESYNC inline FETCH, CONDSTORE CHANGEDSINCE, or full scan).
+        let vanishedSet = Set(vanishedUIDs)
+        if !localByUID.isEmpty && !validityChanged && opened.exists > 0 {
+            let flagMessages: [IMAPClient.FetchedMessage]
+            if usedQResync {
+                flagMessages = opened.changedMessages.filter { !vanishedSet.contains($0.uid) }
+            } else {
+                let changedSince = supportsCondstore ? saved?.highestModSeq : nil
+                let shouldCheckFlags = changedSince == nil || opened.highestModSeq == nil || opened.highestModSeq != changedSince
+                if !shouldCheckFlags {
+                    flagMessages = []
+                } else if let changedSince {
                     flagMessages = try await imap.fetchFlags(uidSet: "1:*", changedSince: changedSince)
-                } else {
-                    let existingUIDs = serverUIDs.filter { localByUID[$0] != nil }
+                } else if let fullServerUIDs {
+                    let existingUIDs = fullServerUIDs.filter { localByUID[$0] != nil }
                     flagMessages = existingUIDs.isEmpty ? [] : try await imap.fetchFlags(uidSet: IMAPCodec.uidSet(existingUIDs), changedSince: nil)
+                } else {
+                    flagMessages = []
                 }
-                if !flagMessages.isEmpty {
-                    let matchedRemoteIds = flagMessages.compactMap { localByUID[$0.uid]?.remoteId }
-                    let current = try store.keywordsAndMailboxes(accountId: account.id, remoteIds: matchedRemoteIds)
-                    var updates: [String: (keywords: Set<String>, mailboxes: Set<String>)] = [:]
-                    for msg in flagMessages {
-                        guard let loc = localByUID[msg.uid], let have = current[loc.remoteId] else { continue }
-                        let want = Set(Self.keywords(from: msg.flags))
-                        if want != have.keywords {
-                            updates[loc.remoteId] = (want, have.mailboxes)
-                        }
+            }
+            if !flagMessages.isEmpty {
+                let matchedRemoteIds = flagMessages.compactMap { localByUID[$0.uid]?.remoteId }
+                let current = try store.keywordsAndMailboxes(accountId: account.id, remoteIds: matchedRemoteIds)
+                var updates: [String: (keywords: Set<String>, mailboxes: Set<String>)] = [:]
+                for msg in flagMessages {
+                    guard let loc = localByUID[msg.uid], let have = current[loc.remoteId] else { continue }
+                    let want = Set(Self.keywords(from: msg.flags))
+                    if want != have.keywords {
+                        updates[loc.remoteId] = (want, have.mailboxes)
                     }
-                    if !updates.isEmpty {
-                        try store.setKeywordsAndMailboxes(accountId: account.id, updates)
-                        out.updated += updates.count
-                    }
+                }
+                if !updates.isEmpty {
+                    try store.setKeywordsAndMailboxes(accountId: account.id, updates)
+                    out.updated += updates.count
                 }
             }
         }
@@ -372,18 +450,45 @@ public actor IMAPAccountSync {
             box.rawName,
             SavedFolderState(
                 uidValidity: validity, uidNext: opened.uidNext, highestModSeq: opened.highestModSeq,
-                messages: serverUIDs.count))
+                messages: fullServerUIDs?.count ?? opened.exists))
         return out
     }
 
     // MARK: Mailboxes & Identities
 
+    private func loadRoleOverrides() -> [String: String] {
+        guard let raw = try? store.syncState(accountId: account.id, type: Self.roleOverridesState),
+            let data = raw.data(using: .utf8),
+            let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
+    private func saveRoleOverrides(_ overrides: [String: String]) throws {
+        if overrides.isEmpty {
+            try store.setSyncState(nil, accountId: account.id, type: Self.roleOverridesState)
+        } else {
+            let json = String(decoding: try JSONEncoder().encode(overrides), as: UTF8.self)
+            try store.setSyncState(json, accountId: account.id, type: Self.roleOverridesState)
+        }
+    }
+
     private func syncMailboxes(on imap: any IMAPSession) async throws -> ([IMAPClient.Mailbox], Int) {
         let listed = try await imap.listMailboxes()
+        rawListedMailboxes = listed
+        return try applyMailboxList(listed)
+    }
+
+    private func applyMailboxList(_ listed: [IMAPClient.Mailbox]) throws -> ([IMAPClient.Mailbox], Int) {
         if let delim = listed.compactMap(\.delimiter).first(where: { !$0.isEmpty }) { delimiter = delim }
+        let overrides = loadRoleOverrides()
         let normalized = listed.map { box -> IMAPClient.Mailbox in
             var copy = box
-            if copy.role == nil { copy.role = Self.fallbackRole(for: box) }
+            if let override = overrides[box.rawName] {
+                copy.role = override.isEmpty ? nil : override
+            } else if copy.role == nil {
+                copy.role = Self.fallbackRole(for: box)
+            }
             return copy
         }
         knownMailboxes = normalized
@@ -417,6 +522,38 @@ public actor IMAPAccountSync {
         try store.applyMailboxes(accountId: account.id, upserts: incoming, destroyed: [], replaceAll: true)
         storedMailboxSignature = signature
         return (normalized, incoming.count)
+    }
+
+    /// Manually assigns (or clears, with `nil`) a special-use role for a generic IMAP mailbox,
+    /// persisted locally so legacy servers without `SPECIAL-USE` still map Drafts, Sent, Archive,
+    /// Junk, and Trash accurately.
+    public func setMailboxRole(remoteId: String, role: String?) async throws {
+        if config.isYahoo || config.isAOL || config.isICloud || config.isOutlook {
+            throw JMAPAccountSync.MailboxRefused(reason: "\(account.displayKind)’s mailboxes keep the type their server gives them.")
+        }
+        if remoteId.caseInsensitiveCompare("INBOX") == .orderedSame {
+            throw JMAPAccountSync.MailboxRefused(reason: "Inbox can’t change its type.")
+        }
+        var overrides = loadRoleOverrides()
+        if let role {
+            for existing in try store.mailboxes() where existing.accountId == account.id && existing.role == role && existing.remoteId != remoteId {
+                overrides[existing.remoteId] = ""
+            }
+            for (key, value) in overrides where value == role && key != remoteId {
+                overrides[key] = ""
+            }
+            overrides[remoteId] = role
+        } else {
+            overrides[remoteId] = ""
+        }
+        try saveRoleOverrides(overrides)
+        storedMailboxSignature = nil
+        if !rawListedMailboxes.isEmpty {
+            _ = try applyMailboxList(rawListedMailboxes)
+        } else {
+            _ = try await withSession { imap in try await self.syncMailboxes(on: imap) }
+        }
+        try store.recountMailboxes(accountId: account.id)
     }
 
     @discardableResult
@@ -464,13 +601,20 @@ public actor IMAPAccountSync {
                 while !Task.isCancelled {
                     try await imap.idle(for: 240, timeout: 20, onChange: onChange)
                 }
-            } catch IMAPError.signInRefused {
-                if let yahooTokens {
+            } catch IMAPError.signInRefused(let why) {
+                if why.localizedCaseInsensitiveContains("authenticated but not connected") {
+                    // The OAuth token itself succeeded; Exchange refused the IMAP session (e.g. IMAP disabled).
+                    // Back off without invalidating the access token or churning refresh tokens.
+                } else if let yahooTokens {
                     await yahooTokens.invalidate()
+                } else if let outlookTokens {
+                    await outlookTokens.invalidate()
                 } else {
                     authFailed = true
                 }
             } catch let error as YahooOAuthError where error == .signInExpired {
+                authFailed = true
+            } catch let error as OutlookOAuthError where error == .signInExpired {
                 authFailed = true
             } catch {
                 syncLog.notice("IMAP watch for \(self.account.name, privacy: .public) stopped: \(ErrorText.technical(error), privacy: .public)")
@@ -856,8 +1000,8 @@ public actor IMAPAccountSync {
     public func createMailbox(
         name: String, role: String?, parentRemoteId: String? = nil, replacing pending: String? = nil
     ) async throws {
-        if config.isYahoo, let parentRemoteId, isProtectedYahooFolder(parentRemoteId) {
-            throw JMAPAccountSync.MailboxRefused(reason: "Yahoo’s system folders can’t have mailboxes inside them.")
+        if (config.isYahoo || config.isAOL), let parentRemoteId, isProtectedYahooFolder(parentRemoteId) {
+            throw JMAPAccountSync.MailboxRefused(reason: "\(account.displayKind)’s system folders can’t have mailboxes inside them.")
         }
         let encodedName = IMAPCodec.encodeModifiedUTF7(name)
         let rawName = parentRemoteId.map { "\($0)\(delimiter)\(encodedName)" } ?? encodedName
@@ -886,12 +1030,19 @@ public actor IMAPAccountSync {
             try await imap.renameMailbox(remoteId, to: newRaw)
         }
         try store.renameIMAPLocations(accountId: account.id, from: remoteId, to: newRaw)
+        var overrides = loadRoleOverrides()
+        if let existing = overrides.removeValue(forKey: remoteId) {
+            overrides[newRaw] = existing
+            try saveRoleOverrides(overrides)
+        }
         storedMailboxSignature = nil
         _ = try await withSession { imap in try await self.syncMailboxes(on: imap) }
     }
 
     public func deleteMailboxes(remoteIds: [String]) async throws {
         var refused: Error?
+        var overrides = loadRoleOverrides()
+        var overridesChanged = false
         for remoteId in remoteIds where refused == nil {
             do {
                 if isProtectedSystemFolder(remoteId) {
@@ -900,10 +1051,12 @@ public actor IMAPAccountSync {
                 try await withSession { imap in try await imap.deleteMailbox(remoteId) }
                 try store.clearIMAPLocations(accountId: account.id, mailboxRemoteId: remoteId)
                 try store.setSyncState(nil, accountId: account.id, type: folderStateKey(remoteId))
+                if overrides.removeValue(forKey: remoteId) != nil { overridesChanged = true }
             } catch {
                 refused = error
             }
         }
+        if overridesChanged { try? saveRoleOverrides(overrides) }
         storedMailboxSignature = nil
         _ = try await withSession { imap in try await self.syncMailboxes(on: imap) }
         if let refused { throw refused }
@@ -1063,8 +1216,9 @@ public actor IMAPAccountSync {
     private func sendOverSMTP(_ raw: Data, from mailFrom: String, to recipients: [String]) async throws {
         do {
             try await makeSMTP().send(raw, from: mailFrom, to: recipients)
-        } catch SMTPError.signInRefused where yahooTokens != nil {
+        } catch SMTPError.signInRefused where yahooTokens != nil || outlookTokens != nil {
             await yahooTokens?.invalidate()
+            await outlookTokens?.invalidate()
             try await makeSMTP().send(raw, from: mailFrom, to: recipients)
         }
     }
@@ -1120,9 +1274,13 @@ public actor IMAPAccountSync {
             let result = try await work(fresh)
             session = fresh
             return result
-        } catch IMAPError.signInRefused where yahooTokens != nil {
+        } catch IMAPError.signInRefused(let why)
+            where (yahooTokens != nil || outlookTokens != nil)
+                && !why.localizedCaseInsensitiveContains("authenticated but not connected")
+        {
             await fresh.close()
             await yahooTokens?.invalidate()
+            await outlookTokens?.invalidate()
             let retried = makeIMAP()
             do {
                 try await retried.connect()
@@ -1176,8 +1334,8 @@ public actor IMAPAccountSync {
 
     private func isProtectedSystemFolder(_ rawName: String) -> Bool {
         if rawName.caseInsensitiveCompare("INBOX") == .orderedSame { return true }
-        if config.isYahoo { return isProtectedYahooFolder(rawName) }
-        if config.isICloud {
+        if config.isYahoo || config.isAOL { return isProtectedYahooFolder(rawName) }
+        if config.isICloud || config.isOutlook {
             if let box = knownMailboxes.first(where: { $0.rawName == rawName }), box.role != nil { return true }
         }
         return false

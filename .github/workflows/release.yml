@@ -9,8 +9,12 @@
 # Gmail: with the GOOGLE_OAUTH_CLIENT_JSON secret (the Google Cloud client file's contents) the app
 # can sign in to Gmail accounts.
 #
-# Yahoo: with the YAHOO_OAUTH_CLIENT_JSON secret ({"client_id": "...", "redirect_uri": "mailmatej://oauth/yahoo"})
-# the app can sign in to Yahoo Mail accounts with OAuth 2.0 (otherwise Yahoo Mail uses App Passwords).
+# Yahoo / AOL: with the YAHOO_OAUTH_CLIENT_JSON secret ({"client_id": "...", "redirect_uri": "mailmatej://oauth/yahoo"})
+# the app can sign in to Yahoo and AOL Mail accounts with OAuth 2.0 (otherwise they use App Passwords).
+#
+# Outlook / Microsoft 365: with the OUTLOOK_OAUTH_CLIENT_JSON secret
+# ({"client_id": "...", "tenant": "common", "redirect_uri": "mailmatej://oauth/outlook"})
+# the app can sign in to Outlook and Microsoft 365 accounts with OAuth 2.0.
 #
 # Releases & Check for Update: this repository is private, so each release is published only to a
 # public repository that holds releases (the RELEASES_REPOSITORY variable, else this one's name with
@@ -83,10 +87,20 @@ jobs:
           YAHOO_OAUTH_CLIENT_JSON: ${{ secrets.YAHOO_OAUTH_CLIENT_JSON }}
         run: |
           if [ -z "$YAHOO_OAUTH_CLIENT_JSON" ]; then
-            echo "::warning::No YAHOO_OAUTH_CLIENT_JSON secret: Yahoo Mail will use App Passwords only."
+            echo "::warning::No YAHOO_OAUTH_CLIENT_JSON secret: Yahoo and AOL Mail will use App Passwords only."
             exit 0
           fi
           printf '%s' "$YAHOO_OAUTH_CLIENT_JSON" > yahoo-oauth-client.json
+
+      - name: Add the Outlook sign-in client
+        env:
+          OUTLOOK_OAUTH_CLIENT_JSON: ${{ secrets.OUTLOOK_OAUTH_CLIENT_JSON }}
+        run: |
+          if [ -z "$OUTLOOK_OAUTH_CLIENT_JSON" ]; then
+            echo "::warning::No OUTLOOK_OAUTH_CLIENT_JSON secret: the app can't add Outlook accounts."
+            exit 0
+          fi
+          printf '%s' "$OUTLOOK_OAUTH_CLIENT_JSON" > outlook-oauth-client.json
 
       - name: Build
         env:

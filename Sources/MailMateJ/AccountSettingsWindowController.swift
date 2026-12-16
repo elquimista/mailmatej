@@ -48,7 +48,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private var serverFilledIn = false
     private var detectTask: Task<Void, Never>?
 
-    enum AccountType: Int { case jmap, gmail, yahoo, icloud, imap }
+    enum AccountType: Int { case jmap, gmail, yahoo, aol, outlook, icloud, imap }
 
     init(model: AppModel, editing: AccountRecord? = nil, onClose: @escaping () -> Void) {
         self.model = model
@@ -127,7 +127,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
         // Account Type: what the address says (see `detectType`), or the user's choice.
         let typeLabel = label("Account Type:", row: 125, inset: 2)
-        typePopup.addItems(withTitles: ["JMAP", "Gmail", "Yahoo Mail", "iCloud Mail", "IMAP"])
+        typePopup.addItems(withTitles: ["JMAP", "Gmail", "Yahoo Mail", "AOL Mail", "Outlook", "iCloud Mail", "IMAP"])
         typePopup.sizeToFit()
         let baseline = typeLabel.frame.minY + typeLabel.firstBaselineOffsetFromTop
         typePopup.frame = NSRect(
@@ -283,20 +283,22 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         let kind: AccountType =
             if account.isGmail { .gmail }
             else if account.isYahoo { .yahoo }
+            else if account.isAOL { .aol }
+            else if account.isOutlook { .outlook }
             else if account.isICloud { .icloud }
             else if account.isIMAP { .imap }
             else { .jmap }
         typePopup.selectItem(at: kind.rawValue)
         typePopup.isEnabled = false  // an account keeps its type
         typeChosen = true
-        if account.isGmail {
+        if account.isGmail || account.isOutlook {
             addButton.title = "Save"
             applyType()
             updateAddButton()
             return
         }
         if account.isIMAP, let config = account.imapConfig {
-            if account.isYahoo {
+            if account.isYahoo || account.isAOL {
                 yahooAppPasswordCheckbox.state = account.authKind == .basic ? .on : .off
             } else if !account.isICloud {
                 serverField.stringValue = config.imapHost
@@ -393,18 +395,23 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    /// An address's account type: Gmail for gmail.com / Google Workspace; Yahoo Mail for yahoo.*/ymail.com/
-    /// rocketmail.com/myyahoo.com or Yahoo MX; iCloud Mail for icloud.com/me.com/mac.com or iCloud+ MX;
-    /// otherwise JMAP (Fastmail or `_jmap._tcp` SRV).
+    /// An address's account type: Gmail for gmail.com / Google Workspace; AOL Mail for aol.*/aim.com/
+    /// verizon.net; Yahoo Mail for yahoo.*/ymail.com/rocketmail.com/myyahoo.com or Yahoo MX; Outlook for
+    /// outlook.*/hotmail.*/live.*/msn.com or Microsoft 365 MX; iCloud Mail for icloud.com/me.com/mac.com
+    /// or iCloud+ MX; otherwise JMAP (Fastmail or `_jmap._tcp` SRV).
     static func detectType(_ address: String) async -> (type: AccountType, server: String?) {
         guard let at = address.lastIndex(of: "@") else { return (.jmap, nil) }
         let domain = address[address.index(after: at)...].lowercased()
         if domain == "gmail.com" || domain == "googlemail.com" { return (.gmail, nil) }
+        if IMAPAccountConfig.isAOLDomain(domain) { return (.aol, nil) }
         if IMAPAccountConfig.isYahooDomain(domain) { return (.yahoo, nil) }
+        if IMAPAccountConfig.isOutlookDomain(domain) { return (.outlook, nil) }
         if IMAPAccountConfig.isICloudDomain(domain) { return (.icloud, nil) }
         let mx = await DNSLookup.mailServers(domain)
         if mx.contains(where: { $0.hasSuffix("google.com") || $0.hasSuffix("googlemail.com") }) { return (.gmail, nil) }
+        if mx.contains(where: { $0.hasSuffix("aol.com") }) { return (.aol, nil) }
         if mx.contains(where: { $0.hasSuffix("yahoodns.net") }) { return (.yahoo, nil) }
+        if mx.contains(where: { $0.hasSuffix("mail.protection.outlook.com") }) { return (.outlook, nil) }
         if mx.contains(where: { $0.hasSuffix("mail.icloud.com") }) { return (.icloud, nil) }
         if domain.hasPrefix("fastmail.") || mx.contains(where: { $0.hasSuffix("messagingengine.com") }) { return (.jmap, "fastmail.com") }
         if let jmap = await DNSLookup.jmapServer(domain) {
@@ -427,7 +434,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     private var isYahooOAuth: Bool {
-        accountType == .yahoo && yahooAppPasswordCheckbox.state == .off
+        (accountType == .yahoo || accountType == .aol) && yahooAppPasswordCheckbox.state == .off
     }
 
     /// Shows the window for its account type, laying out the rows cleanly and resizing height to fit.
@@ -438,37 +445,48 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .jmap: "JMAP Account Settings"
         case .gmail: "Gmail Account Settings"
         case .yahoo: "Yahoo Mail Account Settings"
+        case .aol: "AOL Mail Account Settings"
+        case .outlook: "Outlook Account Settings"
         case .icloud: "iCloud Mail Account Settings"
         case .imap: "IMAP Account Settings"
         }
 
         let showServer = type == .jmap || type == .imap
         let showSMTP = type == .imap
-        let showCreds = type != .gmail && !yahooOAuth
+        let showCreds = type != .gmail && type != .outlook && !yahooOAuth
         let showSSL = type == .jmap || type == .imap
 
         serverLabel.stringValue = type == .imap ? "IMAP Server:" : "JMAP Server:"
         serverField.placeholderString = type == .imap ? "imap.example.com" : "mail.example.com"
         passwordLabel.stringValue = switch type {
-        case .yahoo: "App Password:"
-        case .icloud: "App Password:"
+        case .yahoo, .aol, .icloud: "App Password:"
         default: "Password:"
         }
 
-        yahooAppPasswordCheckbox.isHidden = type != .yahoo || editing != nil
+        yahooAppPasswordCheckbox.isHidden = (type != .yahoo && type != .aol) || editing != nil
         for view in [serverLabel, serverField, portCheckbox, portField] as [NSView] { view.isHidden = !showServer }
         for view in [smtpLabel, smtpServerField, smtpPortCheckbox, smtpPortField] as [NSView] { view.isHidden = !showSMTP }
         for view in [userLabel, userField, passwordLabel, passwordField] as [NSView] { view.isHidden = !showCreds }
         sslCheckbox.isHidden = !showSSL
-        gmailNote.isHidden = type != .gmail || editing != nil
-        yahooNote.isHidden = (type != .yahoo && type != .icloud) || (yahooOAuth && editing != nil)
+        gmailNote.isHidden = (type != .gmail && type != .outlook) || editing != nil
+        yahooNote.isHidden = (type != .yahoo && type != .aol && type != .icloud) || (yahooOAuth && editing != nil)
+
+        if type == .outlook {
+            gmailNote.stringValue = "Sign In opens Microsoft’s sign-in in your browser. Choose your Outlook or Microsoft 365 account and allow MailMateJ access to its mail."
+        } else {
+            gmailNote.stringValue = "Sign In opens Google’s sign-in in your browser. Choose the account there and allow MailMateJ access to its mail."
+        }
 
         if type == .icloud {
             yahooNote.stringValue = "iCloud Mail requires an App-Specific Password: at account.apple.com → Sign-In and Security → App-Specific Passwords."
             yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         } else if yahooOAuth {
-            yahooNote.stringValue = "Sign In opens Yahoo’s sign-in in your browser. Choose your Yahoo account there and allow MailMateJ access to its mail."
+            let brand = type == .aol ? "AOL" : "Yahoo"
+            yahooNote.stringValue = "Sign In opens \(brand)’s sign-in in your browser. Choose your \(brand) account there and allow MailMateJ access to its mail."
             yahooNote.font = .systemFont(ofSize: NSFont.systemFontSize)
+        } else if type == .aol {
+            yahooNote.stringValue = "AOL Mail App Passwords are generated in AOL Account Info → Account Security → Generate app password."
+            yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         } else {
             yahooNote.stringValue = "Yahoo Mail App Passwords are generated in Yahoo Account Info → Account Security → Generate app password."
             yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -476,10 +494,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
         // Position rows according to the active account type.
         let userY: CGFloat = switch type {
-        case .jmap: 182
-        case .yahoo, .icloud: 153
+        case .jmap, .gmail, .outlook: 182
+        case .yahoo, .aol, .icloud: 153
         case .imap: 211
-        case .gmail: 182
         }
         let passwordY = userY + 29
 
@@ -490,7 +507,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         passwordField.frame.origin.y = passwordY
         yahooNote.frame.origin.y = yahooOAuth ? 155 : passwordY + 29
 
-        if editing == nil { addButton.title = (type == .gmail || yahooOAuth) ? "Sign In…" : "Add" }
+        if editing == nil { addButton.title = (type == .gmail || type == .outlook || yahooOAuth) ? "Sign In…" : "Add" }
         fitHeight()
         window?.recalculateKeyViewLoop()
     }
@@ -502,14 +519,14 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         switch accountType {
         case .jmap, .imap:
             last = passwordField.frame.maxY
-        case .yahoo, .icloud:
+        case .yahoo, .aol, .icloud:
             if !yahooNote.isHidden {
                 let noteHeight = yahooNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
                 last = yahooNote.frame.minY + noteHeight
             } else {
-                last = 125 + 21  // Account Type's row (editing Yahoo OAuth account)
+                last = 125 + 21  // Account Type's row (editing Yahoo/AOL OAuth account)
             }
-        case .gmail:
+        case .gmail, .outlook:
             if !gmailNote.isHidden {
                 last = gmailNote.frame.minY + gmailNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: gmailNote.frame.width, height: 1000)).height
             } else {
@@ -538,9 +555,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
     private func updateAddButton() {
         switch accountType {
-        case .gmail:
+        case .gmail, .outlook:
             addButton.isEnabled = !isAdding
-        case .yahoo:
+        case .yahoo, .aol:
             if isYahooOAuth {
                 addButton.isEnabled = !isAdding
             } else {
@@ -600,9 +617,11 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         return url
     }
 
-    /// Builds an `IMAPAccountConfig` for Yahoo Mail, iCloud Mail, or generic IMAP.
+    /// Builds an `IMAPAccountConfig` for Yahoo Mail, AOL Mail, Outlook, iCloud Mail, or generic IMAP.
     private var imapConfig: IMAPAccountConfig? {
         if accountType == .yahoo { return .yahoo }
+        if accountType == .aol { return .aol }
+        if accountType == .outlook { return .outlook }
         if accountType == .icloud { return .iCloud }
         let rawHost = Self.cleanHost(serverField.stringValue)
         guard !rawHost.isEmpty else { return nil }
@@ -626,8 +645,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     @objc private func add(_ sender: Any?) {
         switch accountType {
         case .gmail: return addGmail()
-        case .yahoo where isYahooOAuth: return addYahooOAuth()
-        case .yahoo, .icloud, .imap: return addIMAP()
+        case .outlook: return addOutlookOAuth()
+        case .yahoo where isYahooOAuth, .aol where isYahooOAuth: return addYahooOAuth()
+        case .yahoo, .aol, .icloud, .imap: return addIMAP()
         case .jmap: break
         }
         guard let url = sessionURL else {
@@ -669,10 +689,10 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         guard let config = imapConfig else {
             return showError("That doesn’t look like a server address.")
         }
-        // Yahoo App Passwords are often copied with spaces; iCloud App-Specific Passwords keep hyphens.
+        // Yahoo / AOL App Passwords are often copied with spaces; iCloud App-Specific Passwords keep hyphens.
         let rawSecret = passwordField.stringValue
         let secret =
-            if config.isYahoo { rawSecret.filter { !$0.isWhitespace } }
+            if config.isYahoo || config.isAOL { rawSecret.filter { !$0.isWhitespace } }
             else if config.isICloud { rawSecret.trimmingCharacters(in: .whitespacesAndNewlines) }
             else { rawSecret }
         let draft = AccountDraft(
@@ -703,11 +723,12 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    /// Adds (or saves) a Yahoo Mail OAuth account: opens Yahoo sign-in in the browser (`mailmatej://oauth/yahoo`).
+    /// Adds (or saves) a Yahoo or AOL Mail OAuth account: opens sign-in in the browser (`mailmatej://oauth/yahoo`).
     private func addYahooOAuth() {
+        let config: IMAPAccountConfig = accountType == .aol ? .aol : .yahoo
         let draft = AccountDraft(
             name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
-            sessionURL: IMAPAccountConfig.yahoo.sessionURL, username: "", authKind: .bearer,
+            sessionURL: config.sessionURL, username: "", authKind: .bearer,
             secret: "", fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
             emailAddresses: formattedEmailAddresses)
         isAdding = true
@@ -723,11 +744,44 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                 if let editing {
                     try await model.updateAccount(editing, with: draft)
                 } else {
-                    try await model.addYahooOAuthAccount(draft, loginHint: emailAddresses.first)
+                    try await model.addYahooOAuthAccount(draft, config: config, loginHint: emailAddresses.first)
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 close()
             } catch YahooOAuthError.cancelled {
+                NSApp.activate(ignoringOtherApps: true)
+            } catch {
+                NSApp.activate(ignoringOtherApps: true)
+                showError(AppModel.describe(error))
+            }
+        }
+    }
+
+    /// Adds (or saves) an Outlook / Microsoft 365 OAuth account: opens Microsoft sign-in in the browser (`mailmatej://oauth/outlook`).
+    private func addOutlookOAuth() {
+        let draft = AccountDraft(
+            name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
+            sessionURL: IMAPAccountConfig.outlook.sessionURL, username: "", authKind: .bearer,
+            secret: "", fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
+            emailAddresses: formattedEmailAddresses)
+        isAdding = true
+        progress.startAnimation(nil)
+        updateAddButton()
+        Task {
+            defer {
+                isAdding = false
+                progress.stopAnimation(nil)
+                updateAddButton()
+            }
+            do {
+                if let editing {
+                    try await model.updateAccount(editing, with: draft)
+                } else {
+                    try await model.addOutlookOAuthAccount(draft, loginHint: emailAddresses.first)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                close()
+            } catch OutlookOAuthError.cancelled {
                 NSApp.activate(ignoringOtherApps: true)
             } catch {
                 NSApp.activate(ignoringOtherApps: true)
@@ -787,16 +841,18 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             the user name if you leave User Name empty.
 
             Account Type follows the first email address: Gmail for gmail.com and Google Workspace, \
-            Yahoo Mail for yahoo.com, ymail.com, rocketmail.com and myyahoo.com, iCloud Mail for \
-            icloud.com, me.com, mac.com and iCloud+ domains, and JMAP for Fastmail and domains with a \
-            JMAP record. You can also choose it, including generic IMAP (ports 587 and 143 use STARTTLS \
-            when Require SSL is checked).
+            Yahoo Mail for yahoo.com, ymail.com, rocketmail.com and myyahoo.com, AOL Mail for aol.com, \
+            aim.com and verizon.net, Outlook for outlook.com, hotmail.com, live.com, msn.com and Microsoft 365, \
+            iCloud Mail for icloud.com, me.com, mac.com and iCloud+ domains, and JMAP for Fastmail and \
+            domains with a JMAP record. You can also choose it, including generic IMAP (ports 587 and 143 \
+            use STARTTLS when Require SSL is checked).
 
             JMAP Server is the server’s host name, e.g. mail.example.com. For Fastmail, enter fastmail.com \
             and an API token (Settings → Privacy & Security → API tokens) as the password.
 
             For iCloud Mail, generate an App-Specific Password at account.apple.com → Sign-In and Security. \
-            For Yahoo Mail, use Sign In or an App Password from Yahoo Account Info → Account Security.
+            For Yahoo or AOL Mail, use Sign In or an App Password from Account Info → Account Security. \
+            For Outlook / Microsoft 365, use Sign In in your browser.
             """)
         text.preferredMaxLayoutWidth = 320
         let controller = NSViewController()

@@ -2343,14 +2343,14 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         if select(key: key) { beginRename(key: key, thenEdit: false) }
     }
 
-    /// An account, and its mailboxes, except system mailboxes of Gmail or Yahoo (neither nests folders inside
-    /// system mailboxes) and one a Submailboxes tab makes.
+    /// An account, and its mailboxes, except system mailboxes of Gmail, Yahoo, or AOL (none of them
+    /// nests folders inside system mailboxes) and one a Submailboxes tab makes.
     private func canHoldMailboxes(_ node: SidebarNode) -> Bool {
         if node.kind == .account { return true }
         guard isServerMailbox(node), let accountId = node.accountId else { return false }
         if node.role == nil { return true }
         let account = try? model.store.account(id: accountId)
-        return account?.isGmail != true && account?.isYahoo != true
+        return account?.isGmail != true && account?.isYahoo != true && account?.isAOL != true
     }
 
     /// A mailbox of an account's server (not one a Submailboxes tab makes).
@@ -2359,13 +2359,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         return !node.isGenerated && node.accountId != nil
     }
 
-    /// MailMate's Mailbox Type ▸ None, Drafts, Sent Messages, ..., for a JMAP account's mailbox (Gmail's
-    /// and IMAP servers' are fixed), with the one it is checked; Archive gets a dash for one that's the
-    /// archive only by its name here, not on its server. None for Inbox; greyed out while the account is
-    /// offline, and while its server makes it.
+    /// MailMate's Mailbox Type ▸ None, Drafts, Sent Messages, ..., for JMAP and generic IMAP accounts
+    /// (Gmail, Yahoo, AOL, Outlook, and iCloud have fixed provider-assigned special folders), with the
+    /// active role checked. None for Inbox; greyed out while the account is offline, and while its server makes it.
     private func mailboxTypeItem(_ node: SidebarNode) -> NSMenuItem? {
         guard isServerMailbox(node), node.role != "inbox", let accountId = node.accountId,
-            (try? model.store.account(id: accountId))?.isJMAP == true
+            let account = try? model.store.account(id: accountId),
+            account.isJMAP || (account.isIMAP && !account.isYahoo && !account.isAOL && !account.isICloud && !account.isOutlook)
         else { return nil }
         let item = NSMenuItem(title: "Mailbox Type", action: nil, keyEquivalent: "")
         guard !node.key.contains(MailStore.pendingMailboxPrefix), !model.isOffline(accountId: accountId) else { return item }
@@ -2482,12 +2482,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         return !node.key.contains(MailStore.pendingMailboxPrefix) && !model.isOffline(accountId: accountId)
     }
 
-    /// A server mailbox that can't be renamed: Inbox, and Gmail's, Yahoo's, or iCloud's system mailboxes.
+    /// A server mailbox that can't be renamed: Inbox, and Gmail's, Yahoo's, AOL's, Outlook's, or iCloud's system mailboxes.
     private func hasFixedName(_ node: SidebarNode) -> Bool {
         guard let role = node.role else { return false }
         if role == "inbox" { return true }
         let account = node.accountId.flatMap { try? model.store.account(id: $0) }
-        return account?.isGmail == true || account?.isYahoo == true || account?.isICloud == true
+        return account?.isGmail == true || account?.isYahoo == true || account?.isAOL == true
+            || account?.isICloud == true || account?.isOutlook == true
     }
 
     /// Edits a smart mailbox's, account's or folder's name in its row; false if the row isn't shown.

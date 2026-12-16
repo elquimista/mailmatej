@@ -77,6 +77,7 @@ final class AppModel {
             credentials: Self.credentials(for:),
             googleTokens: Self.googleTokens(for:),
             yahooTokens: Self.yahooTokens(for:),
+            outlookTokens: Self.outlookTokens(for:),
             onStatus: { status in
                 Task { @MainActor in AppModel.shared?.statusChanged(status) }
             },
@@ -264,34 +265,40 @@ final class AppModel {
         return (tokens, email)
     }
 
-    /// Adds a Yahoo Mail account using Yahoo OAuth 2.0 (`OAUTHBEARER` over IMAP/SMTP).
+    /// Adds a Yahoo or AOL Mail account using Yahoo OAuth 2.0 (`OAUTHBEARER` over IMAP/SMTP).
     @discardableResult
-    func addYahooOAuthAccount(_ draft: AccountDraft, loginHint: String?) async throws -> AccountRecord {
+    func addYahooOAuthAccount(
+        _ draft: AccountDraft, config: IMAPAccountConfig = .yahoo, loginHint: String?
+    ) async throws -> AccountRecord {
         let (tokens, email) = try await signInWithYahoo(loginHint: loginHint)
-        if try store.accounts().contains(where: { $0.isYahoo && $0.username.lowercased() == email }) {
+        if try store.accounts().contains(where: {
+            ($0.isYahoo || $0.isAOL) && $0.username.lowercased() == email
+                && $0.imapConfig?.imapHost.lowercased() == config.imapHost.lowercased()
+        }) {
             throw YahooError.alreadyAdded(email)
         }
-        let config = IMAPAccountConfig.yahoo
         let record = AccountRecord(
             name: draft.name.isEmpty ? email : draft.name, kind: AccountRecord.imapKind,
             sessionURL: config.sessionURL.absoluteString, username: email, authKind: .bearer,
             remoteAccountId: email, fullName: draft.fullName,
             emailAddresses: draft.emailAddresses.isEmpty ? email : draft.emailAddresses)
         try Keychain.set(tokens.refreshToken, account: record.id)
+        Self.cacheInitialAccessToken(tokens.accessToken, expiry: tokens.expiry, for: record.id)
         try store.save(record)
         refreshNow()
         await coordinator.addAccount(record)
         return record
     }
 
-    /// Re-authorizes an existing Yahoo OAuth account (Take Online after expired/revoked refresh token).
+    /// Re-authorizes an existing Yahoo or AOL OAuth account (Take Online after expired/revoked refresh token).
     func signInToYahooAgain(accountId: String) async throws {
-        guard let account = try store.account(id: accountId), account.isYahoo, account.authKind == .bearer else { return }
+        guard let account = try store.account(id: accountId), account.usesYahooOAuth else { return }
         let (tokens, email) = try await signInWithYahoo(loginHint: account.username)
         guard email == account.username.lowercased() else {
             throw YahooError.otherAccount(signedIn: email, expected: account.username)
         }
         try Keychain.set(tokens.refreshToken, account: account.id)
+        Self.cacheInitialAccessToken(tokens.accessToken, expiry: tokens.expiry, for: account.id)
         await coordinator.takeOnline(account)
     }
 
@@ -300,6 +307,107 @@ final class AppModel {
             _ = try await yahooTokens(for: account).accessToken()
             return true
         } catch YahooOAuthError.signInExpired {
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    // MARK: Outlook / Microsoft 365 OAuth
+
+    /// The Microsoft OAuth client baked into the app at build time (see scripts/bundle.sh); in debug builds
+    /// `MMJ_OUTLOOK_OAUTH_JSON` can point at `outlook-oauth-client.json` instead.
+    nonisolated static var outlookClient: OutlookClient? {
+        #if DEBUG
+            if let path = ProcessInfo.processInfo.environment["MMJ_OUTLOOK_OAUTH_JSON"],
+                let data = FileManager.default.contents(atPath: path)
+            {
+                return OutlookClient(json: data)
+            }
+        #endif
+        guard let id = Bundle.main.object(forInfoDictionaryKey: "MMJOutlookClientID") as? String, !id.isEmpty else { return nil }
+        let tenant = (Bundle.main.object(forInfoDictionaryKey: "MMJOutlookTenant") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? OutlookClient.defaultTenant
+        let redirect = (Bundle.main.object(forInfoDictionaryKey: "MMJOutlookRedirectURI") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? OutlookClient.defaultRedirectURI
+        return OutlookClient(id: id, tenant: tenant, redirectURI: redirect)
+    }
+
+    enum OutlookError: LocalizedError {
+        case noClient
+        case noEmail
+        case alreadyAdded(String)
+        case otherAccount(signedIn: String, expected: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .noClient:
+                "This build has no Microsoft sign-in set up. Put your Microsoft OAuth client JSON at "
+                    + "outlook-oauth-client.json in the project and build again (see the README)."
+            case .noEmail:
+                "Microsoft didn’t return an email address for this sign-in. Enter your Outlook address in Email Address(es) and try again."
+            case .alreadyAdded(let email): "\(email) is already added."
+            case .otherAccount(let signedIn, let expected):
+                "You signed in to \(signedIn), not \(expected). Sign in again and choose \(expected)."
+            }
+        }
+    }
+
+    private func signInWithOutlook(loginHint: String?) async throws -> (tokens: OutlookOAuth.Tokens, email: String) {
+        guard let client = Self.outlookClient else { throw OutlookError.noClient }
+        #if DEBUG
+            if ProcessInfo.processInfo.environment["MMJ_DEBUG_NO_BROWSER"] != nil {
+                NSLog("MMJ outlook sign-in: would open Microsoft's sign-in for \(loginHint ?? "-")")
+                throw OutlookOAuthError.cancelled
+            }
+        #endif
+        let tokens = try await OutlookOAuth.authorize(client: client, loginHint: loginHint) { url in
+            Task { @MainActor in NSWorkspace.shared.open(url) }
+        }
+        guard let email = (tokens.email ?? loginHint?.lowercased()), !email.isEmpty else {
+            throw OutlookError.noEmail
+        }
+        return (tokens, email)
+    }
+
+    /// Adds an Outlook / Microsoft 365 account using Microsoft OAuth 2.0 (`XOAUTH2` over IMAP/SMTP).
+    @discardableResult
+    func addOutlookOAuthAccount(_ draft: AccountDraft, loginHint: String?) async throws -> AccountRecord {
+        let (tokens, email) = try await signInWithOutlook(loginHint: loginHint)
+        if try store.accounts().contains(where: { $0.isOutlook && $0.username.lowercased() == email }) {
+            throw OutlookError.alreadyAdded(email)
+        }
+        let config = IMAPAccountConfig.outlook
+        let record = AccountRecord(
+            name: draft.name.isEmpty ? email : draft.name, kind: AccountRecord.imapKind,
+            sessionURL: config.sessionURL.absoluteString, username: email, authKind: .bearer,
+            remoteAccountId: email, fullName: draft.fullName,
+            emailAddresses: draft.emailAddresses.isEmpty ? email : draft.emailAddresses)
+        try Keychain.set(tokens.refreshToken, account: record.id)
+        Self.cacheInitialAccessToken(tokens.accessToken, expiry: tokens.expiry, for: record.id)
+        try store.save(record)
+        refreshNow()
+        await coordinator.addAccount(record)
+        return record
+    }
+
+    /// Re-authorizes an existing Outlook OAuth account (Take Online after expired/revoked refresh token).
+    func signInToOutlookAgain(accountId: String) async throws {
+        guard let account = try store.account(id: accountId), account.usesOutlookOAuth else { return }
+        let (tokens, email) = try await signInWithOutlook(loginHint: account.username)
+        guard email == account.username.lowercased() else {
+            throw OutlookError.otherAccount(signedIn: email, expected: account.username)
+        }
+        try Keychain.set(tokens.refreshToken, account: account.id)
+        Self.cacheInitialAccessToken(tokens.accessToken, expiry: tokens.expiry, for: account.id)
+        await coordinator.takeOnline(account)
+    }
+
+    nonisolated private static func outlookSignInWorks(_ account: AccountRecord) async -> Bool {
+        do {
+            _ = try await outlookTokens(for: account).accessToken()
+            return true
+        } catch OutlookOAuthError.signInExpired {
             return false
         } catch {
             return true
@@ -429,9 +537,13 @@ final class AppModel {
         guard let account = try store.account(id: accountId) else { return }
         if needsSignIn(accountId: accountId), account.isGmail { return try await signInToGmailAgain(accountId: accountId) }
         if account.isGmail, await !Self.googleSignInWorks(account) { return try await signInToGmailAgain(accountId: accountId) }
-        if account.isYahoo && account.authKind == .bearer {
+        if account.usesYahooOAuth {
             if needsSignIn(accountId: accountId) { return try await signInToYahooAgain(accountId: accountId) }
             if await !Self.yahooSignInWorks(account) { return try await signInToYahooAgain(accountId: accountId) }
+        }
+        if account.usesOutlookOAuth {
+            if needsSignIn(accountId: accountId) { return try await signInToOutlookAgain(accountId: accountId) }
+            if await !Self.outlookSignInWorks(account) { return try await signInToOutlookAgain(accountId: accountId) }
         }
         await coordinator.takeOnline(account)
     }
@@ -459,7 +571,7 @@ final class AppModel {
             return refreshNow()
         }
         if old.isIMAP {
-            if old.isYahoo && old.authKind == .bearer {
+            if old.usesYahooOAuth || old.usesOutlookOAuth {
                 var record = old
                 record.name = draft.name.isEmpty ? old.name : draft.name
                 record.fullName = draft.fullName
@@ -1983,12 +2095,37 @@ final class AppModel {
         return GoogleTokenSource(client: client, refreshToken: try Keychain.get(account: account.id))
     }
 
-    /// A Yahoo OAuth account's sign-in: the app's Yahoo client and the account's refresh token.
+    /// Freshly exchanged OAuth access tokens handed from interactive sign-in straight to the new
+    /// token source so we don't immediately re-exchange the brand-new refresh token.
+    nonisolated private static let initialAccessTokens = Locked<[String: (token: String, expiry: Date)]>([:])
+
+    nonisolated private static func cacheInitialAccessToken(_ token: String, expiry: Date, for accountId: String) {
+        initialAccessTokens.withLock { $0[accountId] = (token, expiry) }
+    }
+
+    nonisolated private static func takeInitialAccessToken(for accountId: String) -> (token: String, expiry: Date)? {
+        initialAccessTokens.withLock { $0.removeValue(forKey: accountId) }
+    }
+
+    /// A Yahoo or AOL OAuth account's sign-in: the app's Yahoo client and the account's refresh token.
     nonisolated private static func yahooTokens(for account: AccountRecord) throws -> YahooTokenSource {
         guard let client = yahooClient else { throw YahooError.noClient }
         let accountId = account.id
+        let seeded = takeInitialAccessToken(for: accountId)
         return YahooTokenSource(
             client: client, refreshToken: try Keychain.get(account: accountId),
+            accessToken: seeded?.token, expiry: seeded?.expiry,
+            onRefreshTokenRotated: { rotated in try? Keychain.set(rotated, account: accountId) })
+    }
+
+    /// An Outlook / Microsoft 365 OAuth account's sign-in: the app's Microsoft client and the account's refresh token.
+    nonisolated private static func outlookTokens(for account: AccountRecord) throws -> OutlookTokenSource {
+        guard let client = outlookClient else { throw OutlookError.noClient }
+        let accountId = account.id
+        let seeded = takeInitialAccessToken(for: accountId)
+        return OutlookTokenSource(
+            client: client.resolved(forEmail: account.username), refreshToken: try Keychain.get(account: accountId),
+            accessToken: seeded?.token, expiry: seeded?.expiry,
             onRefreshTokenRotated: { rotated in try? Keychain.set(rotated, account: accountId) })
     }
 

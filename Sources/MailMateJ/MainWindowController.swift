@@ -485,7 +485,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSToolb
 
     /// What the list shows: the mailbox (or a thread or correspondence result), narrowed by any search;
     /// no mailbox, nothing.
-    private var shownScope: MessageScope { hasMailbox ? scope : .smart(-1) }  // .smart(-1) matches nothing
+    private var shownScope: MessageScope { hasMailbox ? scope : .messages([]) }  // empty list when no mailbox is selected
 
     /// List loads under way, and whether a sync's change came in meanwhile (see `reloadList`).
     private var listLoads = 0

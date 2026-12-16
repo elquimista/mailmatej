@@ -237,6 +237,21 @@ public enum IMAPCodec {
         return nil
     }
 
+    /// Parses RFC 7162 `VANISHED (EARLIER) <uid-set>` and `VANISHED <uid-set>` untagged responses.
+    public static func vanishedUIDs(in responses: [[IMAPValue]]) -> [UInt32] {
+        var result: [UInt32] = []
+        for response in responses {
+            guard response.first?.atom?.uppercased() == "VANISHED" else { continue }
+            let rest = response.dropFirst()
+            for item in rest {
+                if case .atom(let set) = item, !set.isEmpty {
+                    result.append(contentsOf: expandUIDSet(set))
+                }
+            }
+        }
+        return result
+    }
+
     /// "17-Jul-1996 02:44:25 -0700" (RFC 3501 INTERNALDATE). Thread-safe, allocation-free ASCII parser.
     public static func internalDate(_ text: String) -> Date? {
         var s = Substring(text)
