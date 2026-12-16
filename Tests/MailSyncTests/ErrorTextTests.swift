@@ -67,6 +67,14 @@ import Testing
         // A server without Blob/get: each raw message on its own.
         #expect(shape(JMAPAccountSync.parts(pending, needRaw: needRaw, blobGet: false)) == ["bodies [1, 2, 4]", "raw 1", "raw 2", "raw 3"])
         #expect(JMAPAccountSync.parts([item(5, 10, body: true)], needRaw: [], blobGet: true).isEmpty)
+
+        // Large batches (100 messages) split bodies and blobs into 50-message chunks so requests overlap.
+        let many = (1...100).map { item(Int64($0), 5_000) }
+        let manyParts = JMAPAccountSync.parts(many, needRaw: many, blobGet: true)
+        let bodyChunks = manyParts.filter { if case .bodies = $0 { true } else { false } }
+        let blobChunks = manyParts.filter { if case .blobs = $0 { true } else { false } }
+        #expect(bodyChunks.count == 2)
+        #expect(blobChunks.count == 2)
     }
 }
 

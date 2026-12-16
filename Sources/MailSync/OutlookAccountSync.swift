@@ -59,7 +59,7 @@ public actor OutlookAccountSync {
 
         let ordered = Self.orderedForSync(knownFolders)
         let totalEstimated = initial ? ordered.reduce(0) { $0 + max(0, $1.totalItemCount) } : 0
-        var totalFetched = 0
+        let fetchedCounter = ProgressCounter()
         if initial { await progress(0, totalEstimated) }
 
         // Track additions/moves vs removals across ALL folders before deleting so a move
@@ -67,19 +67,32 @@ public actor OutlookAccountSync {
         var seenInFolder: [String: String] = [:]
         var removedFromFolders: [String: Set<String>] = [:]
 
-        for folder in ordered {
-            try Task.checkCancellation()
-            let folderOutcome = try await syncFolder(
-                folder, isInitial: initial,
-                onPage: { count in
-                    totalFetched += count
-                    if initial { await progress(totalFetched, max(totalEstimated, totalFetched)) }
-                })
-            result.created += folderOutcome.created
-            result.updated += folderOutcome.updated
-            result.arrived += folderOutcome.arrived
-            for id in folderOutcome.seenIds { seenInFolder[id] = folder.id }
-            for id in folderOutcome.removedIds { removedFromFolders[id, default: []].insert(folder.id) }
+        // Sync up to 4 folders concurrently (Graph's per-mailbox concurrency limit) while keeping Inbox first.
+        try await withThrowingTaskGroup(of: (folderId: String, outcome: FolderDeltaOutcome).self) { group in
+            var nextIndex = 0
+            func launchNext() {
+                guard nextIndex < ordered.count else { return }
+                let folder = ordered[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let outcome = try await self.syncFolder(
+                        folder, isInitial: initial,
+                        onPage: { count in
+                            let soFar = await fetchedCounter.add(count)
+                            if initial { await progress(soFar, max(totalEstimated, soFar)) }
+                        })
+                    return (folder.id, outcome)
+                }
+            }
+            for _ in 0..<min(Self.downloadConcurrency, ordered.count) { launchNext() }
+            while let (folderId, folderOutcome) = try await group.next() {
+                result.created += folderOutcome.created
+                result.updated += folderOutcome.updated
+                result.arrived += folderOutcome.arrived
+                for id in folderOutcome.seenIds { seenInFolder[id] = folderId }
+                for id in folderOutcome.removedIds { removedFromFolders[id, default: []].insert(folderId) }
+                launchNext()
+            }
         }
 
         // Reconcile removed IDs that were NOT re-seen in another folder during this round.
@@ -117,7 +130,7 @@ public actor OutlookAccountSync {
         return result
     }
 
-    private struct FolderDeltaOutcome {
+    private struct FolderDeltaOutcome: Sendable {
         var created = 0
         var updated = 0
         var arrived: [String] = []
@@ -129,7 +142,7 @@ public actor OutlookAccountSync {
 
     private func syncFolder(
         _ folder: OutlookGraphClient.MailFolder, isInitial: Bool,
-        onPage: (Int) async -> Void
+        onPage: @escaping @Sendable (Int) async -> Void
     ) async throws -> FolderDeltaOutcome {
         let savedDelta = try store.syncState(accountId: account.id, type: deltaKey(folder.id))
         do {
@@ -142,7 +155,7 @@ public actor OutlookAccountSync {
 
     private func runFolderDelta(
         _ folder: OutlookGraphClient.MailFolder, deltaLink: String?, isInitial: Bool,
-        onPage: (Int) async -> Void
+        onPage: @escaping @Sendable (Int) async -> Void
     ) async throws -> FolderDeltaOutcome {
         var out = FolderDeltaOutcome()
         let hadDelta = deltaLink != nil
@@ -295,42 +308,46 @@ public actor OutlookAccountSync {
         let client = self.client
         let store = self.store
         let accountId = self.account.id
+        let chunks = stride(from: 0, to: remoteIds.count, by: OutlookGraphClient.rawBatchSize).map {
+            Array(remoteIds[$0..<min($0 + OutlookGraphClient.rawBatchSize, remoteIds.count)])
+        }
 
-        let queue = WorkQueue(remoteIds)
-        var bodies: [MailStore.PendingBody] = []
-        var doneIds: [Int64] = []
+        try await withThrowingTaskGroup(of: [String: Result<Data, OutlookGraphError>].self) { group in
+            var nextChunk = 0
+            func launch() {
+                let ids = chunks[nextChunk]
+                nextChunk += 1
+                group.addTask { try await client.batchRawMessages(ids: ids) }
+            }
+            for _ in 0..<min(Self.downloadConcurrency, chunks.count) { launch() }
 
-        try await withThrowingTaskGroup(of: (bodies: [MailStore.PendingBody], done: [Int64]).self) { group in
-            for _ in 0..<min(Self.downloadConcurrency, remoteIds.count) {
-                group.addTask {
+            while let batchResults = try await group.next() {
+                if nextChunk < chunks.count { launch() }
+                let (bodies, doneIds) = try await Task.detached(priority: .utility) {
                     var workerBodies: [MailStore.PendingBody] = []
                     var workerDone: [Int64] = []
-                    while let remoteId = await queue.next() {
-                        guard let localId = idsByRemote[remoteId] else { continue }
+                    for (remoteId, outcome) in batchResults {
+                        guard case .success(let raw) = outcome, let localId = idsByRemote[remoteId] else { continue }
                         let blobId = blobsByRemote[remoteId] ?? remoteId
-                        do {
-                            let raw = try await client.rawMessage(id: remoteId)
-                            try store.blobs.write(raw, accountId: accountId, blobId: blobId)
-                            let (body, parts) = BodyStructure.render(raw: raw, blobId: blobId)
-                            workerBodies.append(MailStore.PendingBody(messageId: localId, body: body, parts: parts))
-                            workerDone.append(localId)
-                        } catch OutlookGraphError.notFound {
-                            continue
-                        }
+                        try store.blobs.write(raw, accountId: accountId, blobId: blobId)
+                        let (body, parts) = BodyStructure.render(raw: raw, blobId: blobId)
+                        workerBodies.append(MailStore.PendingBody(messageId: localId, body: body, parts: parts))
+                        workerDone.append(localId)
                     }
                     return (workerBodies, workerDone)
-                }
-            }
-            for try await outcome in group {
-                bodies += outcome.bodies
-                doneIds += outcome.done
+                }.value
+                if !bodies.isEmpty { try await store.saveBodiesAsync(bodies, markDownloaded: true) }
+                let marked = Set(bodies.map(\.messageId))
+                let extraDone = doneIds.filter { !marked.contains($0) }
+                if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
             }
         }
-        if !bodies.isEmpty { try await store.saveBodiesAsync(bodies, markDownloaded: true) }
-        if !doneIds.isEmpty { try store.setDownloadState(1, messageIds: doneIds) }
     }
 
-    public func downloadNextBatch(limit: Int = 50) async throws -> JMAPAccountSync.DownloadBatchResult {
+    public func downloadNextBatch(
+        limit: Int = 200,
+        onBatch: @escaping @Sendable () async -> Void = {}
+    ) async throws -> JMAPAccountSync.DownloadBatchResult {
         let pending = try store.pendingDownloads(accountId: account.id, limit: limit)
         guard !pending.isEmpty else { return .init(processed: 0, failed: 0) }
 
@@ -344,7 +361,6 @@ public actor OutlookAccountSync {
             }
         }
 
-        var done: [Int64] = []
         var failed: [Int64] = []
         let store = self.store
         let accountId = self.account.id
@@ -357,47 +373,64 @@ public actor OutlookAccountSync {
                     return MailStore.PendingBody(messageId: item.id, body: body, parts: parts)
                 }
             }.value
-            if !bodies.isEmpty { try await store.saveBodiesAsync(bodies) }
-            done += alreadyOnDisk.map(\.id)
+            if !bodies.isEmpty { try await store.saveBodiesAsync(bodies, markDownloaded: true) }
+            let marked = Set(bodies.map(\.messageId))
+            let extraDone = alreadyOnDisk.map(\.id).filter { !marked.contains($0) }
+            if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
         }
 
         if !toFetch.isEmpty {
             let client = self.client
-            let queue = WorkQueue(toFetch)
-            try await withThrowingTaskGroup(of: (done: [Int64], failed: [Int64], bodies: [MailStore.PendingBody]).self) { group in
-                for _ in 0..<min(Self.downloadConcurrency, toFetch.count) {
-                    group.addTask {
-                        var workerDone: [Int64] = []
-                        var workerFailed: [Int64] = []
-                        var workerBodies: [MailStore.PendingBody] = []
-                        while let item = await queue.next() {
-                            try Task.checkCancellation()
-                            do {
-                                let raw = try await client.rawMessage(id: item.remoteId)
+            let chunks = stride(from: 0, to: toFetch.count, by: OutlookGraphClient.rawBatchSize).map {
+                Array(toFetch[$0..<min($0 + OutlookGraphClient.rawBatchSize, toFetch.count)])
+            }
+            // Pipeline up to 4 concurrent $batch requests (each up to 10 raw messages), immediately
+            // launching the next $batch before local gzip/MIME/SQLite work on the completed chunk.
+            try await withThrowingTaskGroup(of: ([MailStore.PendingDownload], [String: Result<Data, OutlookGraphError>]).self) { group in
+                var nextChunk = 0
+                func launch() {
+                    let items = chunks[nextChunk]
+                    nextChunk += 1
+                    group.addTask { (items, try await client.batchRawMessages(ids: items.map(\.remoteId))) }
+                }
+                for _ in 0..<min(Self.downloadConcurrency, chunks.count) { launch() }
+
+                while let (items, batchResults) = try await group.next() {
+                    if nextChunk < chunks.count { launch() }
+                    let (storedIds, chunkFailed, pendingBodies) = try await Task.detached(priority: .utility) {
+                        var stored: [Int64] = []
+                        var missing: [Int64] = []
+                        var bodies: [MailStore.PendingBody] = []
+                        stored.reserveCapacity(items.count)
+                        for item in items {
+                            switch batchResults[item.remoteId] {
+                            case .success(let raw):
                                 try store.blobs.write(raw, accountId: accountId, blobId: item.blobId)
                                 if !item.hasBody {
                                     let (body, parts) = BodyStructure.render(raw: raw, blobId: item.blobId)
-                                    workerBodies.append(MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
+                                    bodies.append(MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
                                 }
-                                workerDone.append(item.id)
-                            } catch OutlookGraphError.notFound {
-                                workerFailed.append(item.id)
+                                stored.append(item.id)
+                            case .failure(.notFound), nil:
+                                missing.append(item.id)
+                            case .failure(let error):
+                                throw error
                             }
                         }
-                        return (workerDone, workerFailed, workerBodies)
+                        return (stored, missing, bodies)
+                    }.value
+                    if !pendingBodies.isEmpty {
+                        try await store.saveBodiesAsync(pendingBodies, markDownloaded: true)
                     }
+                    let marked = Set(pendingBodies.map(\.messageId))
+                    let extraDone = storedIds.filter { !marked.contains($0) }
+                    if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
+                    failed += chunkFailed
+                    await onBatch()
                 }
-                var allBodies: [MailStore.PendingBody] = []
-                for try await outcome in group {
-                    done += outcome.done
-                    failed += outcome.failed
-                    allBodies += outcome.bodies
-                }
-                if !allBodies.isEmpty { try await store.saveBodiesAsync(allBodies) }
             }
         }
 
-        if !done.isEmpty { try store.setDownloadState(1, messageIds: done) }
         if !failed.isEmpty { try store.setDownloadState(2, messageIds: failed) }
         return .init(processed: pending.count, failed: failed.count)
     }
@@ -467,30 +500,23 @@ public actor OutlookAccountSync {
             }
         }
 
-        for id in remoteIds {
-            if isRead != nil || isFlagged != nil {
-                try await client.updateMessage(id: id, isRead: isRead, isFlagged: isFlagged)
-            }
-            for target in copyTargets {
-                _ = try await client.copyMessage(id: id, toFolder: target)
-            }
-            if let moveTarget {
-                _ = try await client.moveMessage(id: id, toFolder: moveTarget)
-            } else if !removeFolders.isEmpty {
-                // Outlook messages live in a single folder: removing from their folder deletes them.
-                try await client.deleteMessage(id: id)
-            }
+        if isRead != nil || isFlagged != nil {
+            try await client.batchUpdateMessages(ids: remoteIds, isRead: isRead, isFlagged: isFlagged)
+        }
+        for target in copyTargets {
+            try await client.batchCopyMessages(ids: remoteIds, toFolder: target)
+        }
+        if let moveTarget {
+            try await client.batchMoveMessages(ids: remoteIds, toFolder: moveTarget)
+        } else if !removeFolders.isEmpty {
+            // Outlook messages live in a single folder: removing from their folder deletes them.
+            try await client.batchDeleteMessages(ids: remoteIds)
         }
     }
 
     public func destroy(remoteIds: [String]) async throws {
-        for id in remoteIds {
-            do {
-                try await client.deleteMessage(id: id)
-            } catch OutlookGraphError.notFound {
-                continue
-            }
-        }
+        guard !remoteIds.isEmpty else { return }
+        try await client.batchDeleteMessages(ids: remoteIds)
     }
 
     public func restore(remoteIds: [String]) async throws {
@@ -736,14 +762,10 @@ public actor OutlookAccountSync {
     }
 }
 
-private actor WorkQueue<T: Sendable> {
-    private let items: [T]
-    private var index = 0
-    init(_ items: [T]) { self.items = items }
-    func next() -> T? {
-        guard index < items.count else { return nil }
-        let item = items[index]
-        index += 1
-        return item
+private actor ProgressCounter {
+    private var total = 0
+    func add(_ delta: Int) -> Int {
+        total += delta
+        return total
     }
 }

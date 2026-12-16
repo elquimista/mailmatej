@@ -115,7 +115,7 @@ public actor JMAPAccountSync {
     /// Blob/get requests where the server supports them; larger ones are downloaded one by one. The
     /// bodies and the raw messages come side by side (`requestsAtOnce`), so a batch takes about as long
     /// as its slowest part.
-    public func downloadNextBatch(limit: Int = 25) async throws -> DownloadBatchResult {
+    public func downloadNextBatch(limit: Int = 100) async throws -> DownloadBatchResult {
         let (client, store, localAccount) = (self.client, self.store, self.account.id)  // for the requests at once
         let pending = try store.pendingDownloads(accountId: localAccount, limit: limit)
         guard !pending.isEmpty else { return DownloadBatchResult(processed: 0, failed: 0) }
@@ -129,8 +129,9 @@ public actor JMAPAccountSync {
             try await Self.download(part, accountId: accountId, client: client, store: store, account: localAccount)
         }
         let failed = gone.reduce(into: Set<Int64>()) { $0.formUnion($1) }
-        try store.setDownloadState(1, messageIds: pending.map(\.id).filter { !failed.contains($0) })
-        try store.setDownloadState(2, messageIds: Array(failed))
+        let succeeded = pending.map(\.id).filter { !failed.contains($0) }
+        if !succeeded.isEmpty { try store.setDownloadState(1, messageIds: succeeded) }
+        if !failed.isEmpty { try store.setDownloadState(2, messageIds: Array(failed)) }
         return DownloadBatchResult(processed: pending.count, failed: failed.count)
     }
 
@@ -144,10 +145,10 @@ public actor JMAPAccountSync {
         _ = try await Self.download(.bodies(pending), accountId: accountId, client: client, store: store, account: account.id)
     }
 
-    /// Requests one account's batch makes at once: the server's own limit, if lower, counts too. Most of
-    /// an account's mail is usually on a server with others (8 connections to a host for them all, with 3
-    /// accounts downloading at once), whose syncs mustn't wait on downloads.
-    static let requestsAtOnce = 2
+    /// Requests one account's batch makes at once (capped by the server's `maxConcurrentRequests`).
+    static let requestsAtOnce = 4
+    /// Maximum messages per `Email/get` body batch or `Blob/get` raw batch so concurrent chunks overlap.
+    static let bodyAndBlobBatchCount = 50
 
     /// A batch's requests: its messages' bodies, a Blob/get of raw messages, or one raw message.
     enum DownloadPart: Sendable {
@@ -156,15 +157,19 @@ public actor JMAPAccountSync {
         case raw(MailStore.PendingDownload)
     }
 
-    /// A batch's requests: the bodies of those without one (all in one request), and the raw messages
-    /// `needRaw`: up to 512 KB in Blob/get groups of about 4 MB where the server has Blob/get, the rest
+    /// A batch's requests: the bodies of those without one (chunked at `bodyAndBlobBatchCount`), and the raw
+    /// messages `needRaw`: up to 512 KB in Blob/get groups of about 4 MB where the server has Blob/get, the rest
     /// one by one.
     static func parts(_ pending: [MailStore.PendingDownload], needRaw: [MailStore.PendingDownload], blobGet: Bool) -> [DownloadPart] {
         var parts: [DownloadPart] = []
         let needBody = pending.filter { !$0.hasBody }
-        if !needBody.isEmpty { parts.append(.bodies(needBody)) }
+        if !needBody.isEmpty {
+            for start in stride(from: 0, to: needBody.count, by: bodyAndBlobBatchCount) {
+                parts.append(.bodies(Array(needBody[start..<min(start + bodyAndBlobBatchCount, needBody.count)])))
+            }
+        }
         guard blobGet else { return parts + needRaw.map(DownloadPart.raw) }
-        parts += groups(needRaw.filter { $0.size <= 512_000 }, maxBytes: 4_000_000).map(DownloadPart.blobs)
+        parts += groups(needRaw.filter { $0.size <= 512_000 }, maxBytes: 4_000_000, maxCount: bodyAndBlobBatchCount).map(DownloadPart.blobs)
         return parts + needRaw.filter { $0.size > 512_000 }.map(DownloadPart.raw)
     }
 
@@ -198,17 +203,25 @@ public actor JMAPAccountSync {
                 "accountId": .string(accountId), "ids": .strings(Array(Set(group.map(\.blobId)))), "properties": ["data:asBase64"],
             ])
             let result = try await client.send(request).decode(BlobGetResponse.self, get)
-            var written = Set<String>()
-            for blob in result.list {
-                guard let data = blob.data, blob.isTruncated != true else { continue }
-                try store.blobs.write(data, accountId: account, blobId: blob.id)
-                written.insert(blob.id)
+            let blobsToWrite = result.list.compactMap { blob -> (id: String, data: Data)? in
+                guard let data = blob.data, blob.isTruncated != true else { return nil }
+                return (blob.id, data)
             }
+            let written = try await Task.detached(priority: .utility) {
+                var ids = Set<String>()
+                for (id, data) in blobsToWrite {
+                    try store.blobs.write(data, accountId: account, blobId: id)
+                    ids.insert(id)
+                }
+                return ids
+            }.value
             for item in group where !written.contains(item.blobId) { gone.insert(item.id) }
         case .raw(let item):
             do {
                 let data = try await client.download(accountId: accountId, blobId: item.blobId, type: "message/rfc822", name: "message.eml")
-                try store.blobs.write(data, accountId: account, blobId: item.blobId)
+                try await Task.detached(priority: .utility) {
+                    try store.blobs.write(data, accountId: account, blobId: item.blobId)
+                }.value
             } catch JMAPError.http(status: 404, _, _) {
                 gone.insert(item.id)
             }
@@ -216,13 +229,13 @@ public actor JMAPAccountSync {
         return gone
     }
 
-    /// Splits downloads into groups whose sizes add up to at most `maxBytes` (at least one per group).
-    static func groups(_ items: [MailStore.PendingDownload], maxBytes: Int) -> [[MailStore.PendingDownload]] {
+    /// Splits downloads into groups whose sizes add up to at most `maxBytes` and count up to `maxCount` (at least one per group).
+    static func groups(_ items: [MailStore.PendingDownload], maxBytes: Int, maxCount: Int = .max) -> [[MailStore.PendingDownload]] {
         var groups: [[MailStore.PendingDownload]] = []
         var current: [MailStore.PendingDownload] = []
         var bytes = 0
         for item in items {
-            if !current.isEmpty && bytes + item.size > maxBytes {
+            if !current.isEmpty && (current.count >= maxCount || bytes + item.size > maxBytes) {
                 groups.append(current)
                 current = []
                 bytes = 0

@@ -507,6 +507,37 @@ import Testing
         let r3 = try await engine.downloadNextBatch(limit: 60)
         #expect(r3.processed == 0 && r3.failed == 0)
     }
+
+    @Test func parallelInitialHeaderSyncPreWarmsDownloadPool() async throws {
+        let store = try makeStore()
+        let account = AccountRecord(
+            name: "Yandex Large", kind: AccountRecord.imapKind,
+            sessionURL: IMAPAccountConfig.yandex.sessionURL.absoluteString,
+            username: "u@yandex.com", authKind: .basic)
+        try store.save(account)
+
+        let mockIMAP = MockIMAPServer()
+        await mockIMAP.setMailboxes([
+            IMAPClient.Mailbox(rawName: "INBOX", name: "INBOX", delimiter: "|", attributes: [], role: "inbox", isSelectable: true),
+        ])
+        // 600 messages = 3 header chunks (250 + 250 + 100) -> triggers parallel pooled header fetch.
+        for i in 1...600 {
+            let raw = Data("From: s\(i)@example.com\r\nTo: u@yandex.com\r\nSubject: Large \(i)\r\nMessage-ID: <l\(i)@example.com>\r\n\r\nBody \(i)\r\n".utf8)
+            await mockIMAP.addMessage(folder: "INBOX", uid: UInt32(i), emailId: "L\(i)", flags: [], raw: raw)
+        }
+
+        let engine = IMAPAccountSync(
+            account: account, config: .yandex, store: store,
+            makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+        let synced = try await engine.sync()
+        #expect(synced.created == 600)
+
+        // All 3 pool slots used during header sync are already examining INBOX: downloading 150 (3 batches of 50) needs 0 extra EXAMINEs!
+        await mockIMAP.resetCounters()
+        let dl = try await engine.downloadNextBatch(limit: 150)
+        #expect(dl.processed == 150 && dl.failed == 0)
+        #expect(await mockIMAP.openReadOnlyCalls == 0)
+    }
 }
 
 // MARK: - Mocks

@@ -1108,7 +1108,11 @@ public actor SyncCoordinator {
         if let gmail = gmailEngines[accountId] {
             downloadTasks[accountId] = Task {
                 // No pause between batches: Gmail's limit is per request, and the requests pace themselves.
-                await downloadLoop(accountId, name: gmail.account.name, gmail: true) { try await gmail.downloadNextBatch() }
+                await downloadLoop(accountId, name: gmail.account.name, gmail: true) {
+                    try await gmail.downloadNextBatch { [weak self] in
+                        await self?.reportDownloadProgress(accountId, active: true)
+                    }
+                }
             }
         } else if let imap = imapEngines[accountId] {
             downloadTasks[accountId] = Task {
@@ -1120,7 +1124,11 @@ public actor SyncCoordinator {
             }
         } else if let outlook = outlookEngines[accountId] {
             downloadTasks[accountId] = Task {
-                await downloadLoop(accountId, name: outlook.account.name) { try await outlook.downloadNextBatch() }
+                await downloadLoop(accountId, name: outlook.account.name) {
+                    try await outlook.downloadNextBatch { [weak self] in
+                        await self?.reportDownloadProgress(accountId, active: true)
+                    }
+                }
             }
         } else if let engine = engines[accountId] {
             downloadTasks[accountId] = Task {

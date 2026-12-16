@@ -372,43 +372,59 @@ public actor IMAPAccountSync {
         }
 
         // 2. Fetch new UIDs (newest first so the top of the message list fills immediately).
-        for chunk in newUIDs.chunked(Self.fetchHeaderBatch).map(Array.init) {
-            try Task.checkCancellation()
-            let fetched = try await imap.fetchHeaders(chunk, headerFields: Self.headerNames)
-            let remoteIds = fetched.map { Self.remoteId(for: $0, folder: box.rawName, uidValidity: validity) }
-            let existingBlobs = try store.blobIDsByRemoteID(accountId: account.id, remoteIds: remoteIds)
-            // Also check existing mailbox membership so a message copied/existing in another folder keeps both.
-            let existingState = try store.keywordsAndMailboxes(accountId: account.id, remoteIds: remoteIds)
-            var incoming: [IncomingMessage] = []
-            var locations: [IMAPLocation] = []
-            var newlyArrived: [String] = []
-            incoming.reserveCapacity(fetched.count)
-            locations.reserveCapacity(fetched.count)
-
-            for message in fetched {
-                let remoteId = Self.remoteId(for: message, folder: box.rawName, uidValidity: validity)
-                let existed = existingBlobs[remoteId] != nil
-                let blobId = existingBlobs[remoteId] ?? remoteId
-                var mailboxes = existingState[remoteId]?.mailboxes ?? []
-                mailboxes.insert(box.rawName)
-                if let converted = Self.incoming(
-                    message, remoteId: remoteId, blobId: blobId, mailboxRemoteIds: Array(mailboxes))
-                {
-                    incoming.append(converted)
-                    locations.append(IMAPLocation(
-                        remoteId: remoteId, mailboxRemoteId: box.rawName, uidValidity: validity, uid: message.uid))
-                    if !isInitial && !existed && saved != nil {
-                        newlyArrived.append(remoteId)
+        // For large initial/catch-up syncs (>1 header chunk), pipeline across `downloadPool` (up to 4
+        // connections) and keep the pool's examined folder cached for the body-download pass right after.
+        let headerChunks = newUIDs.chunked(Self.fetchHeaderBatch).map(Array.init)
+        if headerChunks.count > 1, let pool = try? await openDownloadPool(), pool.count > 1 {
+            do {
+                let activeIndices = Array(0..<min(pool.count, headerChunks.count))
+                let toOpen = activeIndices.filter { downloadPoolFolders[$0] != box.rawName }
+                if !toOpen.isEmpty {
+                    try await withThrowingTaskGroup(of: Int.self) { group in
+                        for idx in toOpen {
+                            let conn = pool[idx]
+                            group.addTask {
+                                _ = try await conn.open(box.rawName, readOnly: true)
+                                return idx
+                            }
+                        }
+                        for try await idx in group { downloadPoolFolders[idx] = box.rawName }
                     }
                 }
+                let headerNames = Self.headerNames
+                try await withThrowingTaskGroup(of: (Int, Int, [IMAPClient.FetchedMessage]).self) { group in
+                    var nextChunk = 0
+                    func launch(on idx: Int) {
+                        let conn = pool[idx]
+                        let chunk = headerChunks[nextChunk]
+                        nextChunk += 1
+                        group.addTask { (idx, chunk.count, try await conn.fetchHeaders(chunk, headerFields: headerNames)) }
+                    }
+                    for idx in activeIndices where nextChunk < headerChunks.count { launch(on: idx) }
+                    while let (idx, count, fetched) = try await group.next() {
+                        try Task.checkCancellation()
+                        if nextChunk < headerChunks.count { launch(on: idx) }
+                        let stored = try storeFetchedHeaders(
+                            fetched, folder: box.rawName, validity: validity, isInitial: isInitial, hadSavedState: saved != nil)
+                        out.created += stored.created
+                        out.arrived += stored.arrived
+                        await onHeaderBatch(count)
+                    }
+                }
+            } catch {
+                await closeDownloadPool()
+                throw error
             }
-            if !incoming.isEmpty {
-                try store.upsertMessages(accountId: account.id, incoming)
-                try store.upsertIMAPLocations(accountId: account.id, locations)
-                out.created += incoming.count
-                out.arrived += newlyArrived
+        } else {
+            for chunk in headerChunks {
+                try Task.checkCancellation()
+                let fetched = try await imap.fetchHeaders(chunk, headerFields: Self.headerNames)
+                let stored = try storeFetchedHeaders(
+                    fetched, folder: box.rawName, validity: validity, isInitial: isInitial, hadSavedState: saved != nil)
+                out.created += stored.created
+                out.arrived += stored.arrived
+                await onHeaderBatch(chunk.count)
             }
-            await onHeaderBatch(chunk.count)
         }
 
         // 3. Flag updates for existing UIDs (QRESYNC inline FETCH, CONDSTORE CHANGEDSINCE, or full scan).
@@ -455,6 +471,44 @@ public actor IMAPAccountSync {
                 uidValidity: validity, uidNext: opened.uidNext, highestModSeq: opened.highestModSeq,
                 messages: fullServerUIDs?.count ?? opened.exists))
         return out
+    }
+
+    private func storeFetchedHeaders(
+        _ fetched: [IMAPClient.FetchedMessage], folder: String, validity: UInt32, isInitial: Bool, hadSavedState: Bool
+    ) throws -> (created: Int, arrived: [String]) {
+        guard !fetched.isEmpty else { return (0, []) }
+        let remoteIds = fetched.map { Self.remoteId(for: $0, folder: folder, uidValidity: validity) }
+        let existingBlobs = try store.blobIDsByRemoteID(accountId: account.id, remoteIds: remoteIds)
+        // Also check existing mailbox membership so a message copied/existing in another folder keeps both.
+        let existingState = try store.keywordsAndMailboxes(accountId: account.id, remoteIds: remoteIds)
+        var incoming: [IncomingMessage] = []
+        var locations: [IMAPLocation] = []
+        var newlyArrived: [String] = []
+        incoming.reserveCapacity(fetched.count)
+        locations.reserveCapacity(fetched.count)
+
+        for message in fetched {
+            let remoteId = Self.remoteId(for: message, folder: folder, uidValidity: validity)
+            let existed = existingBlobs[remoteId] != nil
+            let blobId = existingBlobs[remoteId] ?? remoteId
+            var mailboxes = existingState[remoteId]?.mailboxes ?? []
+            mailboxes.insert(folder)
+            if let converted = Self.incoming(
+                message, remoteId: remoteId, blobId: blobId, mailboxRemoteIds: Array(mailboxes))
+            {
+                incoming.append(converted)
+                locations.append(IMAPLocation(
+                    remoteId: remoteId, mailboxRemoteId: folder, uidValidity: validity, uid: message.uid))
+                if !isInitial && !existed && hadSavedState {
+                    newlyArrived.append(remoteId)
+                }
+            }
+        }
+        if !incoming.isEmpty {
+            try store.upsertMessages(accountId: account.id, incoming)
+            try store.upsertIMAPLocations(accountId: account.id, locations)
+        }
+        return (incoming.count, newlyArrived)
     }
 
     // MARK: Mailboxes & Identities

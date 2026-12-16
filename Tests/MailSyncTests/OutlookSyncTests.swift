@@ -221,6 +221,74 @@ import Testing
         let localizedOutbox = OutlookGraphClient.MailFolder(id: "F_LOCAL_OUTBOX", displayName: "Postausgang")
         #expect(OutlookGraphClient.isHiddenTopLevelFolder(localizedOutbox, hiddenIds: ["F_LOCAL_OUTBOX"]))
     }
+
+    @Test func graphBatchParsingDownloadsAndBulkMutations() async throws {
+        // 1. Parse Microsoft Graph $batch JSON response (Base64-encoded /$value, 404, 429 error detail).
+        let mimeText = "From: Bob <bob@contoso.com>\r\nSubject: Batch\r\n\r\nHello batch\r\n"
+        let b64 = Data(mimeText.utf8).base64EncodedString()
+        let batchJSON = Data(#"""
+        {
+          "responses": [
+            { "id": "0", "status": 200, "body": "\#(b64)" },
+            { "id": "1", "status": 404, "body": { "error": { "code": "ErrorItemNotFound", "message": "Gone" } } },
+            { "id": "2", "status": 429, "body": { "error": { "code": "ApplicationThrottled", "message": "Slow down" } } }
+          ]
+        }
+        """#.utf8)
+        let parsed = try OutlookGraphClient.parseBatchResponses(batchJSON)
+        #expect(parsed.count == 3)
+        #expect(parsed[0].status == 200 && parsed[0].rawBody == Data(mimeText.utf8))
+        #expect(parsed[1].status == 404 && parsed[1].rawBody == nil && parsed[1].errorDetail.contains("ErrorItemNotFound"))
+        #expect(parsed[2].status == 429 && parsed[2].errorDetail.contains("ApplicationThrottled"))
+
+        // 2. Pipelined $batch downloads report per-chunk progress and bulk mutations use batch calls.
+        let store = try makeStore()
+        let account = AccountRecord(
+            name: "Outlook Batch", kind: AccountRecord.outlookKind,
+            sessionURL: "https://graph.microsoft.com/v1.0/me",
+            username: "alice@outlook.com", authKind: .bearer,
+            fullName: "Alice", emailAddresses: "alice@outlook.com")
+        try store.save(account)
+
+        let mock = MockOutlookGraph()
+        await mock.setupDefaultFolders()
+        for i in 1...25 {
+            let raw = Data("From: s\(i)@example.com\r\nTo: alice@outlook.com\r\nSubject: Msg \(i)\r\nMessage-ID: <b\(i)@example.com>\r\n\r\nBody \(i)\r\n".utf8)
+            await mock.addMessage(
+                id: "B\(i)", folderId: i <= 15 ? "F_INBOX" : "F_ARCHIVE", subject: "Msg \(i)",
+                from: .init(address: "s\(i)@example.com"), isRead: false, isFlagged: false, raw: raw)
+        }
+
+        let engine = OutlookAccountSync(account: account, client: mock, store: store)
+        let synced = try await engine.sync()
+        #expect(synced.created == 25)
+
+        actor Counter {
+            var value = 0
+            func inc() { value += 1 }
+        }
+        let callbacks = Counter()
+        let dl = try await engine.downloadNextBatch(limit: 25) { await callbacks.inc() }
+        #expect(dl.processed == 25 && dl.failed == 0)
+        // 25 messages / rawBatchSize(10) = 3 chunks -> 3 batchRawMessages calls & 3 onBatch callbacks.
+        #expect(await mock.batchRawCalls == 3)
+        #expect(await callbacks.value == 3)
+        let progress = try store.downloadProgress(accountId: account.id)
+        #expect(progress.downloaded == 25 && progress.total == 25)
+
+        let ids = (1...25).map { "B\($0)" }
+        try await engine.update(remoteIds: ids, patch: [
+            "keywords/$seen": .bool(true),
+            "mailboxIds": .object(["F_ARCHIVE": .bool(true)]),
+        ])
+        #expect(await mock.batchUpdateCalls == 1)
+        #expect(await mock.batchMoveCalls == 1)
+        #expect(await mock.movedTo.count == 25)
+
+        try await engine.destroy(remoteIds: ids)
+        #expect(await mock.batchDeleteCalls == 1)
+        #expect(await mock.deletedIds.count == 25)
+    }
 }
 
 // MARK: - Mock Graph API
@@ -237,6 +305,10 @@ private actor MockOutlookGraph: OutlookGraphAPI {
     var movedTo: [String: String] = [:]
     var deletedIds: Set<String> = []
     var sentMIME: [Data] = []
+    var batchRawCalls = 0
+    var batchUpdateCalls = 0
+    var batchMoveCalls = 0
+    var batchDeleteCalls = 0
     private var nextId = 100
 
     func setupDefaultFolders() {
@@ -382,5 +454,29 @@ private actor MockOutlookGraph: OutlookGraphAPI {
 
     func deleteFolder(id: String) async throws {
         folders.removeValue(forKey: id)
+    }
+
+    func batchRawMessages(ids: [String]) async throws -> [String: Result<Data, OutlookGraphError>] {
+        batchRawCalls += 1
+        var results: [String: Result<Data, OutlookGraphError>] = [:]
+        for id in ids {
+            if let raw = rawById[id] { results[id] = .success(raw) } else { results[id] = .failure(.notFound) }
+        }
+        return results
+    }
+
+    func batchUpdateMessages(ids: [String], isRead: Bool?, isFlagged: Bool?) async throws {
+        batchUpdateCalls += 1
+        for id in ids { updatedFlags[id] = (isRead, isFlagged) }
+    }
+
+    func batchMoveMessages(ids: [String], toFolder destinationId: String) async throws {
+        batchMoveCalls += 1
+        for id in ids { movedTo[id] = destinationId }
+    }
+
+    func batchDeleteMessages(ids: [String]) async throws {
+        batchDeleteCalls += 1
+        for id in ids { deletedIds.insert(id) }
     }
 }

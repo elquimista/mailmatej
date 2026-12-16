@@ -1097,7 +1097,10 @@ public actor GmailAccountSync {
     /// Downloads the next messages not stored locally yet, newest first: the raw message, and the body
     /// and parts taken from it. Over IMAP when it can (at the network's speed); through the API, whose
     /// quota allows about 95 a minute per account, for what IMAP can't (or when it's unavailable).
-    public func downloadNextBatch(limit: Int = 50) async throws -> JMAPAccountSync.DownloadBatchResult {
+    public func downloadNextBatch(
+        limit: Int = 50,
+        onBatch: @escaping @Sendable () async -> Void = {}
+    ) async throws -> JMAPAccountSync.DownloadBatchResult {
         var pending = try store.pendingDownloads(accountId: account.id, limit: imapUnavailable ? limit : 1000)
         guard !pending.isEmpty else {
             await closeIMAP()  // done: no connection left open
@@ -1106,13 +1109,12 @@ public actor GmailAccountSync {
         var done: [Int64] = []
         if !imapUnavailable {
             do {
-                done = try await imapDownload(pending)
+                done = try await imapDownload(pending, onBatch: onBatch)
             } catch {
                 syncLog.notice("Gmail IMAP downloads unavailable for \(self.account.name, privacy: .public), using the API: \(ErrorText.technical(error), privacy: .public)")
                 imapUnavailable = true
                 await closeIMAP()
             }
-            try store.setDownloadState(1, messageIds: done)
             // What IMAP didn't have goes through the API (a few at a time, it's slow).
             let doneSet = Set(done)
             pending = Array(pending.filter { !doneSet.contains($0.id) }.prefix(limit))
@@ -1137,17 +1139,22 @@ public actor GmailAccountSync {
             return (true, nil)
         }
         let bodies = outcomes.compactMap(\.body)
-        if !bodies.isEmpty { try await store.saveBodiesAsync(bodies) }
+        if !bodies.isEmpty { try await store.saveBodiesAsync(bodies, markDownloaded: true) }
+        let markedByBodies = Set(bodies.map(\.messageId))
+        let extraDone = zip(pending, outcomes).filter { $0.1.ok && !markedByBodies.contains($0.0.id) }.map(\.0.id)
         let failed = zip(pending, outcomes).filter { !$0.1.ok }.map(\.0.id)
-        try store.setDownloadState(1, messageIds: zip(pending, outcomes).filter { $0.1.ok }.map(\.0.id))
-        try store.setDownloadState(2, messageIds: failed)
+        if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
+        if !failed.isEmpty { try store.setDownloadState(2, messageIds: failed) }
         return .init(processed: done.count + pending.count, failed: failed.count)
     }
 
     /// Downloads messages over IMAP (the connections stay open while downloads go on): finds them by
     /// their ids, fetches them whole by folder in batches, and stores their copies, bodies and parts.
     /// Returns those downloaded (the others Gmail doesn't have over IMAP).
-    private func imapDownload(_ pending: [MailStore.PendingDownload]) async throws -> [Int64] {
+    private func imapDownload(
+        _ pending: [MailStore.PendingDownload],
+        onBatch: @escaping @Sendable () async -> Void
+    ) async throws -> [Int64] {
         let pool = try await openIMAP()
         let (_, found) = try await locate(pending.map(\.remoteId), on: pool)
         let places = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -1194,10 +1201,13 @@ public actor GmailAccountSync {
                 #else
                     _ = batchBytes
                 #endif
-                if !pendingBodies.isEmpty { try await store.saveBodiesAsync(pendingBodies) }
+                if !pendingBodies.isEmpty { try await store.saveBodiesAsync(pendingBodies, markDownloaded: true) }
                 // Marked as each batch arrives, so the progress moves along with it.
-                try store.setDownloadState(1, messageIds: stored)
+                let markedByBodies = Set(pendingBodies.map(\.messageId))
+                let extraDone = stored.filter { !markedByBodies.contains($0) }
+                if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
                 done += stored
+                await onBatch()
             }
         }
         return done

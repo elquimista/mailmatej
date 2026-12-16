@@ -39,6 +39,48 @@ public protocol OutlookGraphAPI: Sendable {
     func createFolder(name: String, parentId: String?) async throws -> OutlookGraphClient.MailFolder
     func renameFolder(id: String, to name: String) async throws
     func deleteFolder(id: String) async throws
+    func batchRawMessages(ids: [String]) async throws -> [String: Result<Data, OutlookGraphError>]
+    func batchUpdateMessages(ids: [String], isRead: Bool?, isFlagged: Bool?) async throws
+    func batchMoveMessages(ids: [String], toFolder destinationId: String) async throws
+    func batchCopyMessages(ids: [String], toFolder destinationId: String) async throws
+    func batchDeleteMessages(ids: [String]) async throws
+}
+
+public extension OutlookGraphAPI {
+    func batchRawMessages(ids: [String]) async throws -> [String: Result<Data, OutlookGraphError>] {
+        var results: [String: Result<Data, OutlookGraphError>] = [:]
+        results.reserveCapacity(ids.count)
+        for id in ids {
+            do {
+                results[id] = .success(try await rawMessage(id: id))
+            } catch let error as OutlookGraphError {
+                if case .notFound = error { results[id] = .failure(.notFound) } else { throw error }
+            }
+        }
+        return results
+    }
+
+    func batchUpdateMessages(ids: [String], isRead: Bool?, isFlagged: Bool?) async throws {
+        for id in ids { try await updateMessage(id: id, isRead: isRead, isFlagged: isFlagged) }
+    }
+
+    func batchMoveMessages(ids: [String], toFolder destinationId: String) async throws {
+        for id in ids { _ = try await moveMessage(id: id, toFolder: destinationId) }
+    }
+
+    func batchCopyMessages(ids: [String], toFolder destinationId: String) async throws {
+        for id in ids { _ = try await copyMessage(id: id, toFolder: destinationId) }
+    }
+
+    func batchDeleteMessages(ids: [String]) async throws {
+        for id in ids {
+            do {
+                try await deleteMessage(id: id)
+            } catch OutlookGraphError.notFound {
+                continue
+            }
+        }
+    }
 }
 
 /// Microsoft Graph Mail API client (`https://graph.microsoft.com/v1.0/me`) using OAuth 2.0 Bearer tokens
@@ -152,6 +194,14 @@ public final class OutlookGraphClient: OutlookGraphAPI, Sendable {
     private let tokens: OutlookTokenSource
     private let session: URLSession
     private let baseURL: String
+    /// Graph JSON batch endpoint (`https://graph.microsoft.com/v1.0/$batch`).
+    public var batchURL: String {
+        baseURL.hasSuffix("/me") ? String(baseURL.dropLast(3)) + "/$batch" : "\(baseURL)/$batch"
+    }
+    /// Microsoft Graph allows up to 20 sub-requests per `$batch` call.
+    public static let maxBatchSize = 20
+    /// Smaller batch size for `/$value` MIME downloads to stay comfortably below Graph's batch payload ceiling.
+    public static let rawBatchSize = 10
 
     /// Graph well-known folder names mapped to MailMateJ mailbox roles (works across all user locales).
     public static let wellKnownRoles: [(wellKnown: String, role: String)] = [
@@ -395,6 +445,219 @@ public final class OutlookGraphClient: OutlookGraphAPI, Sendable {
     public func deleteMessage(id: String) async throws {
         let url = "\(baseURL)/messages/\(Self.encodePathSegment(id))"
         _ = try await send(method: "DELETE", urlString: url)
+    }
+
+    // MARK: JSON Batching (`/$batch`)
+
+    public struct BatchResponseItem: Sendable {
+        public var id: String
+        public var status: Int
+        public var rawBody: Data?
+        public var errorDetail: String
+    }
+
+    /// Fetches up to `ids.count` raw RFC 5322 messages in Microsoft Graph JSON `$batch` calls
+    /// (chunked at `rawBatchSize`), falling back to individual `/$value` GETs for oversized/throttled items.
+    public func batchRawMessages(ids: [String]) async throws -> [String: Result<Data, OutlookGraphError>] {
+        guard !ids.isEmpty else { return [:] }
+        if ids.count == 1, let only = ids.first {
+            do {
+                return [only: .success(try await rawMessage(id: only))]
+            } catch OutlookGraphError.notFound {
+                return [only: .failure(.notFound)]
+            }
+        }
+        var results: [String: Result<Data, OutlookGraphError>] = [:]
+        results.reserveCapacity(ids.count)
+        for start in stride(from: 0, to: ids.count, by: Self.rawBatchSize) {
+            let slice = Array(ids[start..<min(start + Self.rawBatchSize, ids.count)])
+            let subRequests: [[String: Any]] = slice.enumerated().map { idx, id in
+                [
+                    "id": String(idx),
+                    "method": "GET",
+                    "url": "/me/messages/\(Self.encodePathSegment(id))/$value",
+                    "headers": ["Prefer": #"IdType="ImmutableId""#],
+                ]
+            }
+            var fallbackIds: [String] = []
+            do {
+                let responses = try await sendBatch(subRequests)
+                let bySlot = Dictionary(responses.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                for (idx, id) in slice.enumerated() {
+                    guard let resp = bySlot[String(idx)] else {
+                        fallbackIds.append(id)
+                        continue
+                    }
+                    if (200..<300).contains(resp.status), let data = resp.rawBody {
+                        results[id] = .success(data)
+                    } else if resp.status == 404 {
+                        results[id] = .failure(.notFound)
+                    } else {
+                        // Oversized (413), throttled (429/503), or transient sub-request failure -> fetch directly.
+                        fallbackIds.append(id)
+                    }
+                }
+            } catch OutlookGraphError.rateLimited(let retryAfter) {
+                throw OutlookGraphError.rateLimited(retryAfter: retryAfter)
+            } catch {
+                // If the whole $batch fails (e.g. 413 payload too large), fall back to direct /$value per item.
+                fallbackIds = slice
+            }
+            for id in fallbackIds {
+                do {
+                    results[id] = .success(try await rawMessage(id: id))
+                } catch OutlookGraphError.notFound {
+                    results[id] = .failure(.notFound)
+                }
+            }
+        }
+        return results
+    }
+
+    public func batchUpdateMessages(ids: [String], isRead: Bool?, isFlagged: Bool?) async throws {
+        var patch: [String: Any] = [:]
+        if let isRead { patch["isRead"] = isRead }
+        if let isFlagged { patch["flag"] = ["flagStatus": isFlagged ? "flagged" : "notFlagged"] }
+        guard !ids.isEmpty, !patch.isEmpty else { return }
+        try await executeBatchMutation(
+            ids: ids,
+            makeSubRequest: { idx, id in
+                [
+                    "id": String(idx),
+                    "method": "PATCH",
+                    "url": "/me/messages/\(Self.encodePathSegment(id))",
+                    "headers": ["Content-Type": "application/json", "Prefer": #"IdType="ImmutableId""#],
+                    "body": patch,
+                ]
+            },
+            ignoreNotFound: false,
+            fallbackSingle: { try await self.updateMessage(id: $0, isRead: isRead, isFlagged: isFlagged) })
+    }
+
+    public func batchMoveMessages(ids: [String], toFolder destinationId: String) async throws {
+        guard !ids.isEmpty else { return }
+        try await executeBatchMutation(
+            ids: ids,
+            makeSubRequest: { idx, id in
+                [
+                    "id": String(idx),
+                    "method": "POST",
+                    "url": "/me/messages/\(Self.encodePathSegment(id))/move",
+                    "headers": ["Content-Type": "application/json", "Prefer": #"IdType="ImmutableId""#],
+                    "body": ["destinationId": destinationId],
+                ]
+            },
+            ignoreNotFound: false,
+            fallbackSingle: { _ = try await self.moveMessage(id: $0, toFolder: destinationId) })
+    }
+
+    public func batchCopyMessages(ids: [String], toFolder destinationId: String) async throws {
+        guard !ids.isEmpty else { return }
+        try await executeBatchMutation(
+            ids: ids,
+            makeSubRequest: { idx, id in
+                [
+                    "id": String(idx),
+                    "method": "POST",
+                    "url": "/me/messages/\(Self.encodePathSegment(id))/copy",
+                    "headers": ["Content-Type": "application/json", "Prefer": #"IdType="ImmutableId""#],
+                    "body": ["destinationId": destinationId],
+                ]
+            },
+            ignoreNotFound: false,
+            fallbackSingle: { _ = try await self.copyMessage(id: $0, toFolder: destinationId) })
+    }
+
+    public func batchDeleteMessages(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        try await executeBatchMutation(
+            ids: ids,
+            makeSubRequest: { idx, id in
+                [
+                    "id": String(idx),
+                    "method": "DELETE",
+                    "url": "/me/messages/\(Self.encodePathSegment(id))",
+                    "headers": ["Prefer": #"IdType="ImmutableId""#],
+                ]
+            },
+            ignoreNotFound: true,
+            fallbackSingle: {
+                do {
+                    try await self.deleteMessage(id: $0)
+                } catch OutlookGraphError.notFound {
+                    return
+                }
+            })
+    }
+
+    private func executeBatchMutation(
+        ids: [String],
+        makeSubRequest: (Int, String) -> [String: Any],
+        ignoreNotFound: Bool,
+        fallbackSingle: (String) async throws -> Void
+    ) async throws {
+        for start in stride(from: 0, to: ids.count, by: Self.maxBatchSize) {
+            let slice = Array(ids[start..<min(start + Self.maxBatchSize, ids.count)])
+            if slice.count == 1, let only = slice.first {
+                try await fallbackSingle(only)
+                continue
+            }
+            let subRequests = slice.enumerated().map { makeSubRequest($0.offset, $0.element) }
+            let responses = try await sendBatch(subRequests)
+            let bySlot = Dictionary(responses.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var retryIds: [String] = []
+            for (idx, id) in slice.enumerated() {
+                guard let resp = bySlot[String(idx)] else {
+                    retryIds.append(id)
+                    continue
+                }
+                if (200..<300).contains(resp.status) { continue }
+                if resp.status == 404 && ignoreNotFound { continue }
+                if resp.status == 429 || resp.status == 503 || resp.status == 504 {
+                    retryIds.append(id)
+                } else if resp.status == 404 {
+                    throw OutlookGraphError.notFound
+                } else {
+                    throw OutlookGraphError.http(resp.status, resp.errorDetail)
+                }
+            }
+            for id in retryIds { try await fallbackSingle(id) }
+        }
+    }
+
+    private func sendBatch(_ subRequests: [[String: Any]]) async throws -> [BatchResponseItem] {
+        let payload = try JSONSerialization.data(withJSONObject: ["requests": subRequests])
+        let data = try await send(method: "POST", urlString: batchURL, contentType: "application/json", body: payload)
+        return try Self.parseBatchResponses(data)
+    }
+
+    /// Parses a Microsoft Graph `$batch` JSON response, decoding Base64-encoded `/$value` MIME bodies.
+    public static func parseBatchResponses(_ data: Data) throws -> [BatchResponseItem] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let list = obj["responses"] as? [[String: Any]]
+        else { throw OutlookGraphError.invalidResponse("batch JSON") }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String, let status = item["status"] as? Int else { return nil }
+            let body = item["body"]
+            let rawBody = (200..<300).contains(status) ? decodeBatchRawBody(body) : nil
+            let detail: String
+            if let bodyDict = body as? [String: Any], let err = bodyDict["error"] as? [String: Any] {
+                detail = [err["code"] as? String, err["message"] as? String].compactMap { $0 }.joined(separator: ": ")
+            } else {
+                detail = ""
+            }
+            return BatchResponseItem(id: id, status: status, rawBody: rawBody, errorDetail: detail)
+        }
+    }
+
+    /// Microsoft Graph base64-encodes non-JSON responses (such as `/$value` raw MIME) inside `$batch` JSON.
+    public static func decodeBatchRawBody(_ body: Any?) -> Data? {
+        guard let str = body as? String, !str.isEmpty else { return nil }
+        // RFC 5322 headers always contain `:` whereas standard Base64 never contains `:`.
+        if !str.contains(":"), let decoded = Data(base64Encoded: str, options: .ignoreUnknownCharacters) {
+            return decoded
+        }
+        return Data(str.utf8)
     }
 
     /// Sends a complete RFC 5322 MIME message (Graph automatically saves a copy in Sent Items).
