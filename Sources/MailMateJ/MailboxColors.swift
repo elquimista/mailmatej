@@ -311,23 +311,26 @@ enum MailboxSymbols {
     static let aol = "mailmatej.aol"
     static let outlook = "mailmatej.outlook"
     static let icloud = "mailmatej.icloud"
+    static let yandex = "mailmatej.yandex"
     static let network = "mailmatej.network"
     /// Each one's size in the sidebar, in points square (see `sourceImage`), and how it's drawn.
     private static let drawings: [String: (size: CGFloat, draw: @Sendable (CGFloat) -> Void)] = [
         gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (13, drawYahoo),
-        aol: (13, drawAOL), outlook: (13, drawOutlook), icloud: (13, drawICloud), network: (13, drawNetwork),
+        aol: (13, drawAOL), outlook: (13, drawOutlook), icloud: (13, drawICloud),
+        yandex: (13, drawYandex), network: (13, drawNetwork),
     ]
     static var drawn: Set<String> { Set(drawings.keys) }
 
-    /// A source's symbol: Gmail's G, Yahoo's Y!, AOL's A., Outlook's O, iCloud's cloud, Fastmail's mark
-    /// for an account on its servers (fastmail.com or messagingengine.com, as MailMate tells them),
-    /// else the network globe.
+    /// A source's symbol: Gmail's G, Yahoo's Y!, AOL's A., Outlook's O, iCloud's Apple logo, Yandex's
+    /// Y-in-circle, Fastmail's mark for an account on its servers (fastmail.com or messagingengine.com,
+    /// as MailMate tells them), else the network globe.
     static func symbol(for account: AccountRecord) -> String {
         if account.isGmail { return gmail }
         if account.isYahoo { return yahoo }
         if account.isAOL { return aol }
         if account.isOutlook { return outlook }
         if account.isICloud { return icloud }
+        if account.isYandex { return yandex }
         let host = URL(string: account.sessionURL)?.host?.lowercased() ?? ""
         let onFastmail = ["fastmail.com", "messagingengine.com"].contains { host == $0 || host.hasSuffix("." + $0) }
         return onFastmail ? fastmail : network
@@ -571,6 +574,29 @@ enum MailboxSymbols {
     /// Gmail and Fastmail across macOS 12 Monterey (`applelogo`) through macOS 15+ (`apple.logo`).
     private static func drawICloud(_ size: CGFloat) {
         drawTightSF(["apple.logo", "applelogo"], size: size, target: size * 0.98)
+    }
+
+    /// Yandex's international brand mark: a solid circle with a crisp 'Y' cutout (13 pt, matching Fastmail).
+    private static func drawYandex(_ size: CGFloat) {
+        NSColor.black.set()
+        NSBezierPath(ovalIn: NSRect(x: 0, y: 0, width: size, height: size)).fill()
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            let yPath = NSBezierPath()
+            yPath.lineWidth = size * 0.145
+            yPath.lineCapStyle = .round
+            yPath.lineJoinStyle = .round
+            let cx = size * 0.50
+            let forkY = size * 0.47
+            yPath.move(to: NSPoint(x: size * 0.28, y: size * 0.77))
+            yPath.line(to: NSPoint(x: cx, y: forkY))
+            yPath.line(to: NSPoint(x: size * 0.72, y: size * 0.77))
+            yPath.move(to: NSPoint(x: cx, y: forkY))
+            yPath.line(to: NSPoint(x: cx, y: size * 0.20))
+            yPath.stroke()
+            ctx.restoreGState()
+        }
     }
 
     /// SF's network globe, trimmed of transparent padding to match Fastmail's 13 pt ring without clipping.

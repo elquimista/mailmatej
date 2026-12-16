@@ -23,16 +23,18 @@ public struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendab
     public var isAOL: Bool { isIMAP && imapConfig?.isAOL == true }
     public var isOutlook: Bool { isOutlookGraph || (isIMAP && imapConfig?.isOutlook == true) }
     public var isICloud: Bool { isIMAP && imapConfig?.isICloud == true }
+    public var isYandex: Bool { isIMAP && imapConfig?.isYandex == true }
     public var usesYahooOAuth: Bool { (isYahoo || isAOL) && authKind == .bearer }
     public var usesOutlookOAuth: Bool { isOutlook && authKind == .bearer }
 
-    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "AOL", "Outlook", "iCloud", "IMAP").
+    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "AOL", "Outlook", "iCloud", "Yandex", "IMAP").
     public var displayKind: String {
         if isGmail { return "Gmail" }
         if isYahoo { return "Yahoo" }
         if isAOL { return "AOL" }
         if isOutlook { return "Outlook" }
         if isICloud { return "iCloud" }
+        if isYandex { return "Yandex" }
         if isIMAP { return "IMAP" }
         return "JMAP"
     }
@@ -161,6 +163,7 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         case aol
         case outlook
         case icloud
+        case yandex
     }
 
     public var imapHost: String
@@ -221,6 +224,11 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: .startTLS,
         provider: .icloud)
 
+    public static let yandex = IMAPAccountConfig(
+        imapHost: "imap.yandex.com", imapPort: 993, imapSecurity: .tls,
+        smtpHost: "smtp.yandex.com", smtpPort: 465, smtpSecurity: .tls,
+        provider: .yandex)
+
     /// Compares host, port, and security for both IMAP and SMTP, ignoring `provider`.
     public func hasSameEndpoints(as other: IMAPAccountConfig) -> Bool {
         imapHost.lowercased() == other.imapHost.lowercased()
@@ -255,10 +263,16 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         return host == "imap.mail.me.com" || host.hasSuffix(".mail.me.com") || host.hasSuffix(".icloud.com")
     }
 
-    /// Yahoo and AOL SMTP servers automatically save a copy of every sent message into the Sent
+    public var isYandex: Bool {
+        if let provider { return provider == .yandex }
+        let host = imapHost.lowercased()
+        return host == "yandex.com" || host.hasSuffix(".yandex.com") || host == "yandex.ru" || host.hasSuffix(".yandex.ru")
+    }
+
+    /// Yahoo, AOL, and Yandex SMTP servers automatically save a copy of every sent message into the Sent
     /// folder; appending another copy over IMAP would create duplicates. Outlook, iCloud, and
     /// standard SMTP servers do not auto-save sent mail.
-    public var autoSavesSent: Bool { isYahoo || isAOL }
+    public var autoSavesSent: Bool { isYahoo || isAOL || isYandex }
 
     /// Domains hosted on Yahoo Mail (including Yahoo regional domains and legacy brands).
     public static func isYahooDomain(_ domain: String) -> Bool {
@@ -284,6 +298,13 @@ public struct IMAPAccountConfig: Sendable, Hashable {
     /// Domains hosted on Apple iCloud Mail.
     public static func isICloudDomain(_ domain: String) -> Bool {
         ["icloud.com", "me.com", "mac.com"].contains(domain.lowercased())
+    }
+
+    /// Domains hosted on Yandex Mail (including Yandex regional domains, ya.ru, and narod.ru).
+    public static func isYandexDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        if ["ya.ru", "narod.ru"].contains(d) { return true }
+        return d.hasPrefix("yandex.")
     }
 
     public var sessionURL: URL {
@@ -343,6 +364,9 @@ public struct IMAPAccountConfig: Sendable, Hashable {
             smtpHost = "smtp.mail.me.com"
             smtpPort = 587
             smtpPortExplicit = true
+        } else if host.lowercased() == "imap.yandex.com" || host.lowercased() == "imap.yandex.ru" {
+            smtpHost = "smtp.yandex.com"
+            smtpPort = 465
         }
 
         let smtpSecurity: Security

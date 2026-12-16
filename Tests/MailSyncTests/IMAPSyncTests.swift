@@ -97,6 +97,31 @@ import Testing
         let legacyYahoo = IMAPAccountConfig(sessionURL: "imaps://imap.mail.yahoo.com:993?smtp=smtp.mail.yahoo.com:465")
         #expect(legacyYahoo?.isYahoo == true)
         #expect(legacyYahoo?.hasSameEndpoints(as: .yahoo) == true)
+
+        // Yandex Mail preset (IMAPS 993 + SMTPS 465, auto-saves Sent copies, supports yandex.*, ya.ru, narod.ru).
+        let yandex = IMAPAccountConfig.yandex
+        #expect(yandex.isYandex)
+        #expect(yandex.autoSavesSent)
+        #expect(yandex.imapHost == "imap.yandex.com" && yandex.imapPort == 993 && yandex.imapSecurity == .tls)
+        #expect(yandex.smtpHost == "smtp.yandex.com" && yandex.smtpPort == 465 && yandex.smtpSecurity == .tls)
+        #expect(IMAPAccountConfig(sessionURL: yandex.sessionURL.absoluteString) == yandex)
+        #expect(IMAPAccountConfig.isYandexDomain("yandex.com"))
+        #expect(IMAPAccountConfig.isYandexDomain("yandex.ru"))
+        #expect(IMAPAccountConfig.isYandexDomain("yandex.com.tr"))
+        #expect(IMAPAccountConfig.isYandexDomain("ya.ru"))
+        #expect(IMAPAccountConfig.isYandexDomain("narod.ru"))
+        #expect(!IMAPAccountConfig.isYandexDomain("gmail.com"))
+
+        let yandexRec = AccountRecord(name: "Yandex", kind: AccountRecord.imapKind, sessionURL: yandex.sessionURL.absoluteString, username: "a@yandex.com", authKind: .basic)
+        #expect(yandexRec.isYandex && yandexRec.displayKind == "Yandex")
+
+        // Custom Yandex endpoints preserve provider identity.
+        let customYandex = IMAPAccountConfig(
+            imapHost: "imap.yandex.ru", imapPort: 993, imapSecurity: .tls,
+            smtpHost: "smtp.yandex.ru", smtpPort: 587, smtpSecurity: .startTLS,
+            provider: .yandex)
+        let customYandexRT = IMAPAccountConfig(sessionURL: customYandex.sessionURL.absoluteString)
+        #expect(customYandexRT == customYandex && customYandexRT?.isYandex == true && customYandexRT?.autoSavesSent == true)
     }
 
     @Test func initialSyncDownloadIncrementalAndExternalMoveWithEmailID() async throws {
@@ -382,8 +407,8 @@ import Testing
             try await engine.setMailboxRole(remoteId: "INBOX", role: "archive")
         }
 
-        // Fixed providers (Yahoo, AOL, iCloud, Outlook) refuse manual role overrides.
-        for preset in [IMAPAccountConfig.yahoo, .aol, .iCloud, .outlook] {
+        // Fixed providers (Yahoo, AOL, iCloud, Outlook, Yandex) refuse manual role overrides.
+        for preset in [IMAPAccountConfig.yahoo, .aol, .iCloud, .outlook, .yandex] {
             let fixedAccount = AccountRecord(
                 name: "Fixed", kind: AccountRecord.imapKind,
                 sessionURL: preset.sessionURL.absoluteString, username: "u@x.com", authKind: .basic)
@@ -395,6 +420,43 @@ import Testing
                 try await fixedEngine.setMailboxRole(remoteId: "Saved", role: "archive")
             }
         }
+    }
+
+    @Test func yandexHidesOutboxAndHandlesPipeDelimiter() async throws {
+        let store = try makeStore()
+        let account = AccountRecord(
+            name: "Yandex", kind: AccountRecord.imapKind,
+            sessionURL: IMAPAccountConfig.yandex.sessionURL.absoluteString,
+            username: "u@yandex.com", authKind: .basic)
+        try store.save(account)
+
+        let mockIMAP = MockIMAPServer()
+        await mockIMAP.setMailboxes([
+            IMAPClient.Mailbox(rawName: "INBOX", name: "INBOX", delimiter: "|", attributes: [], role: "inbox", isSelectable: true),
+            IMAPClient.Mailbox(rawName: "Sent", name: "Sent", delimiter: "|", attributes: ["\\Sent"], role: "sent", isSelectable: true),
+            IMAPClient.Mailbox(rawName: "Outbox", name: "Outbox", delimiter: "|", attributes: [], role: nil, isSelectable: true),
+            IMAPClient.Mailbox(rawName: "Drafts", name: "Drafts", delimiter: "|", attributes: ["\\Drafts"], role: "drafts", isSelectable: true),
+            IMAPClient.Mailbox(rawName: "Work", name: "Work", delimiter: "|", attributes: [], role: nil, isSelectable: true),
+            IMAPClient.Mailbox(rawName: "Work|Receipts", name: "Work|Receipts", delimiter: "|", attributes: [], role: nil, isSelectable: true),
+        ])
+        let engine = IMAPAccountSync(
+            account: account, config: .yandex, store: store,
+            makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+        _ = try await engine.sync()
+
+        let boxes = try store.mailboxes().filter { $0.accountId == account.id }
+        let remoteIds = Set(boxes.map(\.remoteId))
+        #expect(!remoteIds.contains("Outbox"))
+        #expect(remoteIds.contains("INBOX") && remoteIds.contains("Sent") && remoteIds.contains("Work|Receipts"))
+        let receipts = try #require(boxes.first { $0.remoteId == "Work|Receipts" })
+        #expect(receipts.name == "Receipts")
+        #expect(receipts.parentRemoteId == "Work")
+
+        // Protected Yandex system folder refuses rename/delete.
+        await #expect(throws: JMAPAccountSync.MailboxRefused.self) {
+            try await engine.renameMailbox(remoteId: "Sent", to: "MySent")
+        }
+        #expect(ErrorText.friendly(IMAPError.signInRefused("IMAP is disabled")).contains("Yandex"))
     }
 }
 
@@ -446,6 +508,13 @@ private actor MockIMAPServer: IMAPSession {
     func resetCounters() {
         searchCalls = []
         fetchFlagsCalls = 0
+    }
+
+    func setMailboxes(_ boxes: [IMAPClient.Mailbox]) {
+        folders = [:]
+        for (i, box) in boxes.enumerated() {
+            folders[box.rawName] = Folder(mailbox: box, uidValidity: UInt32(300 + i))
+        }
     }
 
     func setupLegacyFolders(_ names: [String]) {

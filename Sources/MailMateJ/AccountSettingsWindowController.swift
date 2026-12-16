@@ -58,7 +58,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private var lastSMTPSecurity: IMAPAccountConfig.Security = .tls
     private var detectTask: Task<Void, Never>?
 
-    enum AccountType: Int { case jmap, gmail, yahoo, aol, outlook, icloud, imap }
+    enum AccountType: Int { case jmap, gmail, yahoo, aol, outlook, icloud, yandex, imap }
 
     init(model: AppModel, editing: AccountRecord? = nil, onClose: @escaping () -> Void) {
         self.model = model
@@ -137,7 +137,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
         // Account Type: what the address says (see `detectType`), or the user's choice.
         let typeLabel = label("Account Type:", row: 125, inset: 2)
-        typePopup.addItems(withTitles: ["JMAP", "Gmail", "Yahoo Mail", "AOL Mail", "Outlook", "iCloud Mail", "IMAP"])
+        typePopup.addItems(withTitles: ["JMAP", "Gmail", "Yahoo Mail", "AOL Mail", "Outlook", "iCloud Mail", "Yandex Mail", "IMAP"])
         typePopup.sizeToFit()
         let baseline = typeLabel.frame.minY + typeLabel.firstBaselineOffsetFromTop
         typePopup.frame = NSRect(
@@ -328,6 +328,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             else if account.isAOL { .aol }
             else if account.isOutlook { .outlook }
             else if account.isICloud { .icloud }
+            else if account.isYandex { .yandex }
             else if account.isIMAP { .imap }
             else { .jmap }
         typePopup.selectItem(at: kind.rawValue)
@@ -347,6 +348,8 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                 customServerCheckbox.state = config.hasSameEndpoints(as: preset) ? .off : .on
             } else if account.isICloud {
                 customServerCheckbox.state = config.hasSameEndpoints(as: .iCloud) ? .off : .on
+            } else if account.isYandex {
+                customServerCheckbox.state = config.hasSameEndpoints(as: .yandex) ? .off : .on
             }
             userField.stringValue = account.username
             updateUserPlaceholder()
@@ -476,12 +479,14 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         if IMAPAccountConfig.isYahooDomain(domain) { return (.yahoo, nil) }
         if IMAPAccountConfig.isOutlookDomain(domain) { return (.outlook, nil) }
         if IMAPAccountConfig.isICloudDomain(domain) { return (.icloud, nil) }
+        if IMAPAccountConfig.isYandexDomain(domain) { return (.yandex, nil) }
         let mx = await DNSLookup.mailServers(domain)
         if mx.contains(where: { $0.hasSuffix("google.com") || $0.hasSuffix("googlemail.com") }) { return (.gmail, nil) }
         if mx.contains(where: { $0.hasSuffix("aol.com") }) { return (.aol, nil) }
         if mx.contains(where: { $0.hasSuffix("yahoodns.net") }) { return (.yahoo, nil) }
         if mx.contains(where: { $0.hasSuffix("mail.protection.outlook.com") }) { return (.outlook, nil) }
         if mx.contains(where: { $0.hasSuffix("mail.icloud.com") }) { return (.icloud, nil) }
+        if mx.contains(where: { $0.hasSuffix("yandex.net") || $0.hasSuffix("yandex.ru") }) { return (.yandex, nil) }
         if domain.hasPrefix("fastmail.") || mx.contains(where: { $0.hasSuffix("messagingengine.com") }) { return (.jmap, "fastmail.com") }
         if let jmap = await DNSLookup.jmapServer(domain) {
             return (.jmap, jmap.port == 443 ? jmap.host : "\(jmap.host):\(jmap.port)")
@@ -511,6 +516,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .yahoo: .yahoo
         case .aol: .aol
         case .icloud: .iCloud
+        case .yandex: .yandex
         default: nil
         }
     }
@@ -576,7 +582,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private func applyType() {
         let type = accountType
         let yahooOAuth = isYahooOAuth
-        let isPresetIMAP = type == .yahoo || type == .aol || type == .icloud
+        let isPresetIMAP = type == .yahoo || type == .aol || type == .icloud || type == .yandex
         window?.title = switch type {
         case .jmap: "JMAP Account Settings"
         case .gmail: "Gmail Account Settings"
@@ -584,6 +590,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .aol: "AOL Mail Account Settings"
         case .outlook: "Outlook Account Settings"
         case .icloud: "iCloud Mail Account Settings"
+        case .yandex: "Yandex Mail Account Settings"
         case .imap: "IMAP Account Settings"
         }
 
@@ -593,7 +600,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         let showCreds = type != .gmail && type != .outlook && !yahooOAuth
 
         passwordLabel.stringValue = switch type {
-        case .yahoo, .aol, .icloud: "App Password:"
+        case .yahoo, .aol, .icloud, .yandex: "App Password:"
         default: "Password:"
         }
 
@@ -622,6 +629,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         if type == .icloud {
             yahooNote.stringValue = "iCloud Mail requires an App-Specific Password: at account.apple.com → Sign-In and Security → App-Specific Passwords."
             yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        } else if type == .yandex {
+            yahooNote.stringValue = "Enable IMAP in Yandex Mail → Settings → Email clients, and generate an App Password at id.yandex.com → Security → App passwords."
+            yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         } else if yahooOAuth {
             let brand = type == .aol ? "AOL" : "Yahoo"
             yahooNote.stringValue = "Sign In opens \(brand)’s sign-in in your browser. Choose your \(brand) account there and allow MailMateJ access to its mail."
@@ -637,7 +647,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         // Position rows according to the active account type.
         let userY: CGFloat = switch type {
         case .jmap, .gmail, .outlook: 182
-        case .yahoo, .aol, .icloud: 153
+        case .yahoo, .aol, .icloud, .yandex: 153
         case .imap: 211
         }
         let passwordY = userY + 29
@@ -690,7 +700,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         switch accountType {
         case .jmap, .imap:
             last = passwordField.frame.maxY
-        case .yahoo, .aol, .icloud:
+        case .yahoo, .aol, .icloud, .yandex:
             if customServerCheckbox.state == .on {
                 last = smtpServerField.frame.maxY
             } else {
@@ -751,7 +761,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                 let password = editing != nil || !passwordField.stringValue.isEmpty
                 addButton.isEnabled = serversOK && user && password && !isAdding
             }
-        case .icloud:
+        case .icloud, .yandex:
             let serversOK = customServerCheckbox.state == .off || hasValidIMAPServerFields
             let user = !userName.isEmpty
             let password = editing != nil || !passwordField.stringValue.isEmpty
@@ -832,7 +842,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .gmail: return addGmail()
         case .outlook: return addOutlookOAuth()
         case .yahoo where isYahooOAuth, .aol where isYahooOAuth: return addYahooOAuth()
-        case .yahoo, .aol, .icloud, .imap: return addIMAP()
+        case .yahoo, .aol, .icloud, .yandex, .imap: return addIMAP()
         case .jmap: break
         }
         guard let url = sessionURL else {
@@ -878,7 +888,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         let rawSecret = passwordField.stringValue
         let secret =
             if config.isYahoo || config.isAOL { rawSecret.filter { !$0.isWhitespace } }
-            else if config.isICloud { rawSecret.trimmingCharacters(in: .whitespacesAndNewlines) }
+            else if config.isICloud || config.isYandex { rawSecret.trimmingCharacters(in: .whitespacesAndNewlines) }
             else { rawSecret }
         let draft = AccountDraft(
             name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
@@ -1030,7 +1040,8 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             Account Type follows the first email address: Gmail for gmail.com and Google Workspace, \
             Yahoo Mail for yahoo.com, ymail.com, rocketmail.com and myyahoo.com, AOL Mail for aol.com, \
             aim.com and verizon.net, Outlook for outlook.com, hotmail.com, live.com, msn.com and Microsoft 365, \
-            iCloud Mail for icloud.com, me.com, mac.com and iCloud+ domains, and JMAP for Fastmail and \
+            iCloud Mail for icloud.com, me.com, mac.com and iCloud+ domains, Yandex Mail for yandex.*, \
+            ya.ru, narod.ru and Yandex 360 domains, and JMAP for Fastmail and \
             domains with a JMAP record. You can also choose it, including generic IMAP with explicit \
             SSL/TLS, STARTTLS, or unencrypted security per server.
 
@@ -1038,9 +1049,11 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             and an API token (Settings → Privacy & Security → API tokens) as the password.
 
             For iCloud Mail, generate an App-Specific Password at account.apple.com → Sign-In and Security. \
-            For Yahoo or AOL Mail, use Sign In or an App Password from Account Info → Account Security. \
-            Check Custom Server Settings on Yahoo, AOL, or iCloud to override their IMAP/SMTP host, port, or \
-            security. For Outlook / Microsoft 365, use Sign In in your browser.
+            For Yandex Mail, turn on IMAP in Settings → Email clients and generate an App Password at \
+            id.yandex.com → Security → App passwords. For Yahoo or AOL Mail, use Sign In or an App Password \
+            from Account Info → Account Security. Check Custom Server Settings on Yahoo, AOL, iCloud, or \
+            Yandex to override their IMAP/SMTP host, port, or security. For Outlook / Microsoft 365, use \
+            Sign In in your browser.
             """)
         text.preferredMaxLayoutWidth = 320
         let controller = NSViewController()

@@ -482,7 +482,7 @@ public actor IMAPAccountSync {
     private func applyMailboxList(_ listed: [IMAPClient.Mailbox]) throws -> ([IMAPClient.Mailbox], Int) {
         if let delim = listed.compactMap(\.delimiter).first(where: { !$0.isEmpty }) { delimiter = delim }
         let overrides = loadRoleOverrides()
-        let normalized = listed.map { box -> IMAPClient.Mailbox in
+        let normalized = listed.filter { !isHiddenSystemFolder($0) }.map { box -> IMAPClient.Mailbox in
             var copy = box
             if let override = overrides[box.rawName] {
                 copy.role = override.isEmpty ? nil : override
@@ -528,7 +528,7 @@ public actor IMAPAccountSync {
     /// persisted locally so legacy servers without `SPECIAL-USE` still map Drafts, Sent, Archive,
     /// Junk, and Trash accurately.
     public func setMailboxRole(remoteId: String, role: String?) async throws {
-        if config.isYahoo || config.isAOL || config.isICloud || config.isOutlook {
+        if config.isYahoo || config.isAOL || config.isICloud || config.isOutlook || config.isYandex {
             throw JMAPAccountSync.MailboxRefused(reason: "\(account.displayKind)’s mailboxes keep the type their server gives them.")
         }
         if remoteId.caseInsensitiveCompare("INBOX") == .orderedSame {
@@ -1332,10 +1332,18 @@ public actor IMAPAccountSync {
 
     // MARK: Conversion & Helpers
 
+    private func isHiddenSystemFolder(_ box: IMAPClient.Mailbox) -> Bool {
+        guard config.isYandex else { return false }
+        let delim = box.delimiter ?? delimiter
+        if !delim.isEmpty, box.name.contains(delim) { return false }
+        let lower = box.name.lowercased()
+        return lower == "outbox" || lower == "исходящие"
+    }
+
     private func isProtectedSystemFolder(_ rawName: String) -> Bool {
         if rawName.caseInsensitiveCompare("INBOX") == .orderedSame { return true }
         if config.isYahoo || config.isAOL { return isProtectedYahooFolder(rawName) }
-        if config.isICloud || config.isOutlook {
+        if config.isICloud || config.isOutlook || config.isYandex {
             if let box = knownMailboxes.first(where: { $0.rawName == rawName }), box.role != nil { return true }
         }
         return false

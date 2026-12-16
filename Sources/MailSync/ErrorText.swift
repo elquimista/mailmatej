@@ -110,7 +110,10 @@ public enum ErrorText {
             if why.localizedCaseInsensitiveContains("authenticated but not connected") {
                 return "Microsoft accepted the sign-in, but IMAP access is disabled for this mailbox. In Outlook.com Settings → Mail → Forwarding and IMAP, turn on “Let devices and apps use IMAP” (or ask your Microsoft 365 admin to enable IMAP)."
             }
-            return "The mail server rejected the sign-in. Check the user name and password (for iCloud, Yahoo, or AOL Mail, use an App-Specific Password)."
+            if why.localizedCaseInsensitiveContains("imap is disabled") || why.localizedCaseInsensitiveContains("access rights") {
+                return "The mail server rejected the sign-in because IMAP access isn’t enabled or requires an App Password. For Yandex Mail, turn on IMAP in Settings → Email clients and use an App Password from id.yandex.com."
+            }
+            return "The mail server rejected the sign-in. Check the user name and password (for iCloud, Yahoo, AOL, or Yandex Mail, use an App-Specific Password)."
         case .refused(let why):
             return "The mail server refused the request (\(why))."
         case .closed:
@@ -123,7 +126,7 @@ public enum ErrorText {
     private static func friendly(_ error: SMTPError) -> String {
         switch error {
         case .signInRefused:
-            return "The outgoing mail server rejected the sign-in. Check the user name and password (for iCloud, Yahoo, or AOL Mail, use an App-Specific Password)."
+            return "The outgoing mail server rejected the sign-in. Check the user name and password (for iCloud, Yahoo, AOL, or Yandex Mail, use an App-Specific Password)."
         case .refused(let code, let why):
             return "The outgoing mail server refused the message (\(code) \(why))."
         case .closed:
