@@ -434,11 +434,11 @@ enum MailboxSymbols {
         path.lineWidth = stroke
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        path.move(to: NSPoint(x: size * 0.12, y: size * 0.15))
-        path.line(to: NSPoint(x: size * 0.41, y: size * 0.85))
-        path.line(to: NSPoint(x: size * 0.70, y: size * 0.15))
-        path.move(to: NSPoint(x: size * 0.23, y: size * 0.38))
-        path.line(to: NSPoint(x: size * 0.59, y: size * 0.38))
+        path.move(to: NSPoint(x: size * 0.10, y: size * 0.15))
+        path.line(to: NSPoint(x: size * 0.37, y: size * 0.85))
+        path.line(to: NSPoint(x: size * 0.64, y: size * 0.15))
+        path.move(to: NSPoint(x: size * 0.20, y: size * 0.38))
+        path.line(to: NSPoint(x: size * 0.54, y: size * 0.38))
         NSColor.black.set()
         path.stroke()
         let dotR = stroke * 0.52
@@ -448,23 +448,24 @@ enum MailboxSymbols {
     /// Outlook's mark: a monochrome envelope with the overlapping rounded-square 'O' badge on the left.
     private static func drawOutlook(_ size: CGFloat) {
         NSColor.black.set()
-        // Back envelope on the right side (stroke only so it stays light beside the solid O badge).
-        let envRect = NSRect(x: size * 0.30, y: size * 0.14, width: size * 0.66, height: size * 0.72)
-        let env = NSBezierPath(roundedRect: envRect, xRadius: size * 0.08, yRadius: size * 0.08)
-        env.lineWidth = max(1, size * 0.085)
+        let stroke = max(1, size * 0.085)
+        let envRect = NSRect(x: size * 0.28, y: size * 0.14, width: size * 0.68 - stroke / 2, height: size * 0.72)
+        let env = NSBezierPath(roundedRect: envRect, xRadius: size * 0.09, yRadius: size * 0.09)
+        env.lineWidth = stroke
         env.stroke()
         let flap = NSBezierPath()
-        flap.lineWidth = max(1, size * 0.08)
+        flap.lineWidth = max(1, size * 0.075)
+        flap.lineCapStyle = .round
         flap.lineJoinStyle = .round
         flap.move(to: NSPoint(x: envRect.minX + size * 0.04, y: envRect.maxY - size * 0.05))
-        flap.line(to: NSPoint(x: envRect.midX + size * 0.06, y: envRect.midY - size * 0.02))
+        flap.line(to: NSPoint(x: size * 0.60, y: envRect.midY))
         flap.line(to: NSPoint(x: envRect.maxX - size * 0.04, y: envRect.maxY - size * 0.05))
         flap.stroke()
 
         // Solid rounded-square badge on the left with a crisp 'O' punched out via even-odd fill.
-        let badgeRect = NSRect(x: size * 0.02, y: size * 0.22, width: size * 0.56, height: size * 0.56)
+        let badgeRect = NSRect(x: size * 0.03, y: size * 0.22, width: size * 0.56, height: size * 0.56)
         let badge = NSBezierPath(roundedRect: badgeRect, xRadius: size * 0.10, yRadius: size * 0.10)
-        let outerO = badgeRect.insetBy(dx: size * 0.11, dy: size * 0.10)
+        let outerO = badgeRect.insetBy(dx: size * 0.115, dy: size * 0.105)
         let innerO = outerO.insetBy(dx: size * 0.095, dy: size * 0.095)
         badge.appendOval(in: outerO)
         badge.appendOval(in: innerO)
@@ -473,29 +474,37 @@ enum MailboxSymbols {
         if let ctx = NSGraphicsContext.current?.cgContext {
             ctx.saveGState()
             ctx.setBlendMode(.clear)
-            NSBezierPath(roundedRect: badgeRect.insetBy(dx: -size * 0.04, dy: -size * 0.04), xRadius: size * 0.12, yRadius: size * 0.12).fill()
+            NSBezierPath(
+                roundedRect: badgeRect.insetBy(dx: -size * 0.045, dy: -size * 0.045),
+                xRadius: size * 0.12, yRadius: size * 0.12
+            ).fill()
             ctx.restoreGState()
         }
         badge.fill()
     }
 
-    /// SF's icloud symbol, centred in the symbol's image.
+    /// iCloud's Apple logo mark, aspect-fit strictly inside `size` so it never clips on any macOS
+    /// version (`applelogo` is available since macOS 11 / Monterey; `apple.logo` since macOS 13).
     private static func drawICloud(_ size: CGFloat) {
-        guard let symbol = NSImage(systemSymbolName: "icloud", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: size * 0.9, weight: .regular))
+        let base = NSImage(systemSymbolName: "apple.logo", accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "applelogo", accessibilityDescription: nil)
+        guard let symbol = base?.withSymbolConfiguration(.init(pointSize: size * 1.2, weight: .regular))
         else { return }
-        let origin = NSPoint(x: (size - symbol.size.width) / 2, y: (size - symbol.size.height) / 2)
-        symbol.draw(in: NSRect(origin: origin, size: symbol.size))
+        let s = symbol.size
+        let fit = min(size / max(s.width, 1), size / max(s.height, 1))
+        let w = s.width * fit, h = s.height * fit
+        symbol.draw(in: NSRect(x: (size - w) / 2, y: (size - h) / 2, width: w, height: h))
     }
 
-    /// SF's network globe: at a point size equal to the size, its outline is that wide, centred in the
-    /// symbol's image.
+    /// SF's network globe, aspect-fit strictly inside `size` so its outline never clips on any macOS version.
     private static func drawNetwork(_ size: CGFloat) {
         guard let symbol = NSImage(systemSymbolName: "network", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: size, weight: .regular))
         else { return }
-        let origin = NSPoint(x: (size - symbol.size.width) / 2, y: (size - symbol.size.height) / 2)
-        symbol.draw(in: NSRect(origin: origin, size: symbol.size))
+        let s = symbol.size
+        let fit = min(size / max(s.width, 1), size / max(s.height, 1))
+        let w = s.width * fit, h = s.height * fit
+        symbol.draw(in: NSRect(x: (size - w) / 2, y: (size - h) / 2, width: w, height: h))
     }
 
     private static let symbolsCache = Locked<[String: String]?>(nil)
