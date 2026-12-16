@@ -104,7 +104,7 @@ public enum ErrorText {
     private static func friendly(_ error: IMAPError) -> String {
         switch error {
         case .signInRefused:
-            return "The mail server rejected the sign-in. Check the user name and password (for Yahoo Mail, use an App Password)."
+            return "The mail server rejected the sign-in. Check the user name and password (for iCloud or Yahoo Mail, use an App-Specific Password)."
         case .refused(let why):
             return "The mail server refused the request (\(why))."
         case .closed:
@@ -117,7 +117,7 @@ public enum ErrorText {
     private static func friendly(_ error: SMTPError) -> String {
         switch error {
         case .signInRefused:
-            return "The outgoing mail server rejected the sign-in. Check the user name and password (for Yahoo Mail, use an App Password)."
+            return "The outgoing mail server rejected the sign-in. Check the user name and password (for iCloud or Yahoo Mail, use an App-Specific Password)."
         case .refused(let code, let why):
             return "The outgoing mail server refused the message (\(code) \(why))."
         case .closed:

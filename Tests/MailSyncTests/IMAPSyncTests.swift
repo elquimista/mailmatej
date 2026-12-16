@@ -33,6 +33,24 @@ import Testing
         #expect(IMAPAccountConfig.isYahooDomain("myyahoo.com"))
         #expect(!IMAPAccountConfig.isYahooDomain("fastmail.com"))
         #expect(!IMAPAccountConfig.isYahooDomain("gmail.com"))
+
+        // iCloud Mail preset uses implicit TLS for IMAP (993) and STARTTLS for SMTP (587), and appends Sent copies.
+        let icloud = IMAPAccountConfig.iCloud
+        #expect(icloud.isICloud)
+        #expect(!icloud.autoSavesSent)
+        #expect(icloud.imapHost == "imap.mail.me.com" && icloud.imapPort == 993 && icloud.imapSecurity == .tls)
+        #expect(icloud.smtpHost == "smtp.mail.me.com" && icloud.smtpPort == 587 && icloud.smtpSecurity == .startTLS)
+        #expect(IMAPAccountConfig(sessionURL: icloud.sessionURL.absoluteString) == icloud)
+        #expect(IMAPAccountConfig.isICloudDomain("icloud.com"))
+        #expect(IMAPAccountConfig.isICloudDomain("me.com"))
+        #expect(IMAPAccountConfig.isICloudDomain("mac.com"))
+        #expect(!IMAPAccountConfig.isICloudDomain("apple.com"))
+
+        // IMAP STARTTLS on port 143 + SMTP STARTTLS on port 587 round-trip cleanly.
+        let startTLS = IMAPAccountConfig(
+            imapHost: "mail.corp.example", imapPort: 143, imapSecurity: .startTLS,
+            smtpHost: "smtp.corp.example", smtpPort: 587, smtpSecurity: .startTLS)
+        #expect(IMAPAccountConfig(sessionURL: startTLS.sessionURL.absoluteString) == startTLS)
     }
 
     @Test func initialSyncDownloadIncrementalAndExternalMoveWithEmailID() async throws {
@@ -223,7 +241,7 @@ import Testing
         #expect(ErrorText.isUnreachable(IMAPError.closed))
         #expect(ErrorText.isUnreachable(SMTPError.closed))
         #expect(!ErrorText.isUnreachable(IMAPError.signInRefused("invalid credentials")))
-        #expect(ErrorText.friendly(IMAPError.signInRefused("AUTH")).contains("App Password"))
+        #expect(ErrorText.friendly(IMAPError.signInRefused("AUTH")).contains("App-Specific Password"))
     }
 }
 

@@ -209,6 +209,35 @@ import Testing
             .replacingOccurrences(of: "=", with: "")
         #expect(YahooOAuth.decodeEmail(fromIDToken: "hdr.\(payload).sig") == "alice@yahoo.com")
     }
+
+    @Test func startTLSStateMachinesHandleSMTPAndIMAP() {
+        // SMTP STARTTLS happy path (including multi-line 220 greeting and multi-line 250 EHLO).
+        var smtp = SMTPStartTLSStateMachine()
+        #expect(smtp.handleLine("220-smtp.mail.me.com ESMTP") == .wait)
+        #expect(smtp.handleLine("220 Ready") == .send("EHLO mailmatej.local\r\n"))
+        #expect(smtp.handleLine("250-smtp.mail.me.com") == .wait)
+        #expect(smtp.handleLine("250-PIPELINING") == .wait)
+        #expect(smtp.handleLine("250-STARTTLS") == .wait)
+        #expect(smtp.handleLine("250 8BITMIME") == .send("STARTTLS\r\n"))
+        #expect(smtp.handleLine("220 2.0.0 Ready to start TLS") == .upgrade)
+
+        // SMTP server without STARTTLS fails cleanly.
+        var noTLS = SMTPStartTLSStateMachine()
+        #expect(noTLS.handleLine("220 hi") == .send("EHLO mailmatej.local\r\n"))
+        #expect(noTLS.handleLine("250-SIZE 1000") == .wait)
+        #expect(noTLS.handleLine("250 8BITMIME") == .fail)
+
+        // IMAP STARTTLS happy path (including untagged line before tagged OK).
+        var imap = IMAPStartTLSStateMachine()
+        #expect(imap.handleLine("* OK [CAPABILITY IMAP4rev1 STARTTLS] ready") == .send("s0 STARTTLS\r\n"))
+        #expect(imap.handleLine("* CAPABILITY IMAP4rev1 STARTTLS") == .wait)
+        #expect(imap.handleLine("s0 OK Begin TLS negotiation now") == .upgrade)
+
+        // IMAP server rejecting STARTTLS fails cleanly.
+        var imapFail = IMAPStartTLSStateMachine()
+        #expect(imapFail.handleLine("* OK ready") == .send("s0 STARTTLS\r\n"))
+        #expect(imapFail.handleLine("s0 NO STARTTLS unavailable") == .fail)
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

@@ -304,22 +304,24 @@ enum MailboxSymbols {
     ]
 
     /// Sources' symbols, drawn here (`image`), as MailMate picks one by provider: Gmail's G, Fastmail's
-    /// mark, Yahoo's Y, and SF's network globe for the rest.
+    /// mark, Yahoo's Y!, iCloud's cloud, and SF's network globe for the rest.
     static let gmail = "mailmatej.gmail"
     static let fastmail = "mailmatej.fastmail"
     static let yahoo = "mailmatej.yahoo"
+    static let icloud = "mailmatej.icloud"
     static let network = "mailmatej.network"
     /// Each one's size in the sidebar, in points square (see `sourceImage`), and how it's drawn.
     private static let drawings: [String: (size: CGFloat, draw: @Sendable (CGFloat) -> Void)] = [
-        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo), network: (13, drawNetwork),
+        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo), icloud: (13, drawICloud), network: (13, drawNetwork),
     ]
     static var drawn: Set<String> { Set(drawings.keys) }
 
-    /// A source's symbol: Gmail's G, Yahoo's Y, Fastmail's mark for an account on its servers
-    /// (fastmail.com or messagingengine.com, as MailMate tells them), else the network globe.
+    /// A source's symbol: Gmail's G, Yahoo's Y!, iCloud's cloud, Fastmail's mark for an account on its
+    /// servers (fastmail.com or messagingengine.com, as MailMate tells them), else the network globe.
     static func symbol(for account: AccountRecord) -> String {
         if account.isGmail { return gmail }
         if account.isYahoo { return yahoo }
+        if account.isICloud { return icloud }
         let host = URL(string: account.sessionURL)?.host?.lowercased() ?? ""
         let onFastmail = ["fastmail.com", "messagingengine.com"].contains { host == $0 || host.hasSuffix("." + $0) }
         return onFastmail ? fastmail : network
@@ -417,6 +419,15 @@ enum MailboxSymbols {
         bang.stroke()
         let dotR = stroke * 0.52
         NSBezierPath(ovalIn: NSRect(x: size * 0.75 - dotR, y: size * 0.18 - dotR, width: dotR * 2, height: dotR * 2)).fill()
+    }
+
+    /// SF's icloud symbol, centred in the symbol's image.
+    private static func drawICloud(_ size: CGFloat) {
+        guard let symbol = NSImage(systemSymbolName: "icloud", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: size * 0.9, weight: .regular))
+        else { return }
+        let origin = NSPoint(x: (size - symbol.size.width) / 2, y: (size - symbol.size.height) / 2)
+        symbol.draw(in: NSRect(origin: origin, size: symbol.size))
     }
 
     /// SF's network globe: at a point size equal to the size, its outline is that wide, centred in the

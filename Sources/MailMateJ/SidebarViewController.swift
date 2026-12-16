@@ -2482,12 +2482,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         return !node.key.contains(MailStore.pendingMailboxPrefix) && !model.isOffline(accountId: accountId)
     }
 
-    /// A server mailbox that can't be renamed: Inbox, and Gmail's or Yahoo's system mailboxes.
+    /// A server mailbox that can't be renamed: Inbox, and Gmail's, Yahoo's, or iCloud's system mailboxes.
     private func hasFixedName(_ node: SidebarNode) -> Bool {
         guard let role = node.role else { return false }
         if role == "inbox" { return true }
         let account = node.accountId.flatMap { try? model.store.account(id: $0) }
-        return account?.isGmail == true || account?.isYahoo == true
+        return account?.isGmail == true || account?.isYahoo == true || account?.isICloud == true
     }
 
     /// Edits a smart mailbox's, account's or folder's name in its row; false if the row isn't shown.

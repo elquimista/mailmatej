@@ -22,33 +22,41 @@ public enum SMTPAuth: Sendable {
     case oauthBearer(email: String, token: String, host: String, port: Int)
 }
 
-/// Standard SMTP client over TLS (port 465), supporting AUTH PLAIN, AUTH LOGIN, XOAUTH2, and OAUTHBEARER.
+/// Standard SMTP client over TLS (465) or STARTTLS (587), supporting AUTH PLAIN, AUTH LOGIN, XOAUTH2, and OAUTHBEARER.
 public actor SMTPClient {
     private let host: String
     private let port: Int
-    private let useTLS: Bool
+    private let security: TransportSecurity
     private let authProvider: @Sendable () async throws -> SMTPAuth
 
     public init(host: String, port: Int = 465, useTLS: Bool = true, auth: SMTPAuth) {
+        self.init(host: host, port: port, security: useTLS ? .tls : .none, auth: auth)
+    }
+
+    public init(host: String, port: Int = 465, security: TransportSecurity, auth: SMTPAuth) {
         self.host = host
         self.port = port
-        self.useTLS = useTLS
+        self.security = security
         self.authProvider = { auth }
     }
 
     public init(host: String, port: Int = 465, useTLS: Bool = true, authProvider: @escaping @Sendable () async throws -> SMTPAuth) {
+        self.init(host: host, port: port, security: useTLS ? .tls : .none, authProvider: authProvider)
+    }
+
+    public init(host: String, port: Int = 465, security: TransportSecurity, authProvider: @escaping @Sendable () async throws -> SMTPAuth) {
         self.host = host
         self.port = port
-        self.useTLS = useTLS
+        self.security = security
         self.authProvider = authProvider
     }
 
     /// Connects and authenticates, then disconnects cleanly (for verifying credentials).
     public func verify() async throws {
-        let connection = SMTPConnection(host: host, port: port, useTLS: useTLS)
+        let connection = SMTPConnection(host: host, port: port, security: security)
         connection.open()
         defer { connection.close() }
-        try expect(220, try await connection.reply())
+        if security != .startTLS { try expect(220, try await connection.reply()) }
         try await connection.send("EHLO mailmatej.local")
         let ehlo = try await connection.reply()
         try expect(250, ehlo)
@@ -58,10 +66,10 @@ public actor SMTPClient {
 
     /// Delivers `message` (a whole RFC 5322 message) to `recipients` with envelope sender `mailFrom`.
     public func send(_ message: Data, from mailFrom: String, to recipients: [String]) async throws {
-        let connection = SMTPConnection(host: host, port: port, useTLS: useTLS)
+        let connection = SMTPConnection(host: host, port: port, security: security)
         connection.open()
         defer { connection.close() }
-        try expect(220, try await connection.reply())
+        if security != .startTLS { try expect(220, try await connection.reply()) }
         try await connection.send("EHLO mailmatej.local")
         let ehlo = try await connection.reply()
         try expect(250, ehlo)
@@ -176,8 +184,13 @@ public final class SMTPConnection: @unchecked Sendable {
     private var buffer: [UInt8] = []
     private let timeout: Double
 
-    public init(host: String, port: Int, useTLS: Bool = true, timeout: Double = 120) {
-        stream = TLSStream(host: host, port: port, parameters: useTLS ? .tls : .tcp)
+    public convenience init(host: String, port: Int, useTLS: Bool = true, timeout: Double = 120) {
+        self.init(host: host, port: port, security: useTLS ? .tls : .none, timeout: timeout)
+    }
+
+    public init(host: String, port: Int, security: TransportSecurity, timeout: Double = 120) {
+        let params = NWParameters.mailParameters(host: host, security: security, startTLSFramer: SMTPStartTLSFramer.definition)
+        stream = TLSStream(host: host, port: port, parameters: params)
         self.timeout = timeout
     }
 

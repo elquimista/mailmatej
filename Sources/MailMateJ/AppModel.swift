@@ -184,7 +184,7 @@ final class AppModel {
         }
         let username = draft.username.trimmingCharacters(in: .whitespaces)
         let client = IMAPClient(
-            host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS,
+            host: config.imapHost, port: config.imapPort, security: IMAPAccountSync.transport(config.imapSecurity),
             auth: .password(username: username, password: draft.secret))
         try await client.connect()
         await client.close()
@@ -484,7 +484,7 @@ final class AppModel {
                     }
                 }
                 let client = IMAPClient(
-                    host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS,
+                    host: config.imapHost, port: config.imapPort, security: IMAPAccountSync.transport(config.imapSecurity),
                     auth: .password(username: record.username, password: secret))
                 try await client.connect()
                 await client.close()

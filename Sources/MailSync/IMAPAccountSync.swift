@@ -91,10 +91,12 @@ public actor IMAPAccountSync {
             imapAuth = .oauthBearer(email: account.username, token: token, host: config.imapHost, port: config.imapPort)
             smtpAuth = .oauthBearer(email: account.username, token: token, host: config.smtpHost, port: config.smtpPort)
         }
+        let imapSec = Self.transport(config.imapSecurity)
+        let smtpSec = Self.transport(config.smtpSecurity)
         self.init(
             account: account, config: config, store: store, yahooTokens: nil,
-            makeIMAP: { IMAPClient(host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS, auth: imapAuth) },
-            makeSMTP: { SMTPClient(host: config.smtpHost, port: config.smtpPort, useTLS: config.smtpTLS, auth: smtpAuth) })
+            makeIMAP: { IMAPClient(host: config.imapHost, port: config.imapPort, security: imapSec, auth: imapAuth) },
+            makeSMTP: { SMTPClient(host: config.smtpHost, port: config.smtpPort, security: smtpSec, auth: smtpAuth) })
     }
 
     /// Initializes a Yahoo Mail account authenticated with Yahoo OAuth 2.0 (`OAUTHBEARER`).
@@ -103,18 +105,28 @@ public actor IMAPAccountSync {
             throw IMAPError.malformed("invalid IMAP account configuration")
         }
         let email = account.username
+        let imapSec = Self.transport(config.imapSecurity)
+        let smtpSec = Self.transport(config.smtpSecurity)
         self.init(
             account: account, config: config, store: store, yahooTokens: yahooTokens,
             makeIMAP: {
-                IMAPClient(host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS) {
+                IMAPClient(host: config.imapHost, port: config.imapPort, security: imapSec) {
                     .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.imapHost, port: config.imapPort)
                 }
             },
             makeSMTP: {
-                SMTPClient(host: config.smtpHost, port: config.smtpPort, useTLS: config.smtpTLS) {
+                SMTPClient(host: config.smtpHost, port: config.smtpPort, security: smtpSec) {
                     .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.smtpHost, port: config.smtpPort)
                 }
             })
+    }
+
+    public static func transport(_ security: IMAPAccountConfig.Security) -> TransportSecurity {
+        switch security {
+        case .tls: .tls
+        case .startTLS: .startTLS
+        case .none: .none
+        }
     }
 
     public init(
@@ -1165,6 +1177,9 @@ public actor IMAPAccountSync {
     private func isProtectedSystemFolder(_ rawName: String) -> Bool {
         if rawName.caseInsensitiveCompare("INBOX") == .orderedSame { return true }
         if config.isYahoo { return isProtectedYahooFolder(rawName) }
+        if config.isICloud {
+            if let box = knownMailboxes.first(where: { $0.rawName == rawName }), box.role != nil { return true }
+        }
         return false
     }
 

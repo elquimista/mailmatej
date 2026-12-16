@@ -17,11 +17,13 @@ public struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendab
     public var isGmail: Bool { kind == Self.gmailKind }
     public var isIMAP: Bool { kind == Self.imapKind }
     public var isYahoo: Bool { isIMAP && imapConfig?.isYahoo == true }
+    public var isICloud: Bool { isIMAP && imapConfig?.isICloud == true }
 
-    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "IMAP").
+    /// User-facing account type label ("JMAP", "Gmail", "Yahoo", "iCloud", "IMAP").
     public var displayKind: String {
         if isGmail { return "Gmail" }
         if isYahoo { return "Yahoo" }
+        if isICloud { return "iCloud" }
         if isIMAP { return "IMAP" }
         return "JMAP"
     }
@@ -122,36 +124,66 @@ extension AccountRecord {
 
 /// IMAP + SMTP server configuration stored in an IMAP account's `sessionURL`.
 public struct IMAPAccountConfig: Sendable, Hashable {
+    public enum Security: String, Codable, Sendable, Hashable {
+        case tls
+        case startTLS = "starttls"
+        case none
+    }
+
     public var imapHost: String
     public var imapPort: Int
-    public var imapTLS: Bool
+    public var imapSecurity: Security
     public var smtpHost: String
     public var smtpPort: Int
-    public var smtpTLS: Bool
+    public var smtpSecurity: Security
+
+    public var imapTLS: Bool { imapSecurity != .none }
+    public var smtpTLS: Bool { smtpSecurity != .none }
 
     public init(
-        imapHost: String, imapPort: Int = 993, imapTLS: Bool = true,
-        smtpHost: String, smtpPort: Int = 465, smtpTLS: Bool = true
+        imapHost: String, imapPort: Int = 993, imapSecurity: Security = .tls,
+        smtpHost: String, smtpPort: Int = 465, smtpSecurity: Security = .tls
     ) {
         self.imapHost = imapHost
         self.imapPort = imapPort
-        self.imapTLS = imapTLS
+        self.imapSecurity = imapSecurity
         self.smtpHost = smtpHost
         self.smtpPort = smtpPort
-        self.smtpTLS = smtpTLS
+        self.smtpSecurity = smtpSecurity
+    }
+
+    public init(
+        imapHost: String, imapPort: Int = 993, imapTLS: Bool,
+        smtpHost: String, smtpPort: Int = 465, smtpTLS: Bool
+    ) {
+        self.init(
+            imapHost: imapHost, imapPort: imapPort,
+            imapSecurity: imapTLS ? (imapPort == 143 ? .startTLS : .tls) : .none,
+            smtpHost: smtpHost, smtpPort: smtpPort,
+            smtpSecurity: smtpTLS ? (smtpPort == 587 ? .startTLS : .tls) : .none)
     }
 
     public static let yahoo = IMAPAccountConfig(
-        imapHost: "imap.mail.yahoo.com", imapPort: 993, imapTLS: true,
-        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpTLS: true)
+        imapHost: "imap.mail.yahoo.com", imapPort: 993, imapSecurity: .tls,
+        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpSecurity: .tls)
+
+    public static let iCloud = IMAPAccountConfig(
+        imapHost: "imap.mail.me.com", imapPort: 993, imapSecurity: .tls,
+        smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: .startTLS)
 
     public var isYahoo: Bool {
         let host = imapHost.lowercased()
         return host == "yahoo.com" || host.hasSuffix(".yahoo.com")
     }
 
+    public var isICloud: Bool {
+        let host = imapHost.lowercased()
+        return host == "imap.mail.me.com" || host.hasSuffix(".mail.me.com") || host.hasSuffix(".icloud.com")
+    }
+
     /// Yahoo's SMTP server (`smtp.mail.yahoo.com`) automatically saves a copy of every sent message
-    /// into the Sent folder; appending another copy over IMAP would create duplicates.
+    /// into the Sent folder; appending another copy over IMAP would create duplicates. iCloud and
+    /// standard SMTP servers do not auto-save sent mail.
     public var autoSavesSent: Bool { isYahoo }
 
     /// Domains hosted on Yahoo Mail (including Yahoo regional domains and legacy brands).
@@ -161,43 +193,79 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         return d.hasPrefix("yahoo.")
     }
 
+    /// Domains hosted on Apple iCloud Mail.
+    public static func isICloudDomain(_ domain: String) -> Bool {
+        ["icloud.com", "me.com", "mac.com"].contains(domain.lowercased())
+    }
+
     public var sessionURL: URL {
         var c = URLComponents()
-        c.scheme = imapTLS ? "imaps" : "imap"
+        c.scheme = imapSecurity == .tls ? "imaps" : "imap"
         c.host = imapHost
         c.port = imapPort
         var query: [URLQueryItem] = [
             URLQueryItem(name: "smtp", value: "\(smtpHost):\(smtpPort)"),
         ]
-        if !smtpTLS { query.append(URLQueryItem(name: "smtpTLS", value: "0")) }
+        if imapSecurity == .startTLS { query.append(URLQueryItem(name: "imapSecurity", value: "starttls")) }
+        switch smtpSecurity {
+        case .tls: break
+        case .startTLS: query.append(URLQueryItem(name: "smtpSecurity", value: "starttls"))
+        case .none: query.append(URLQueryItem(name: "smtpTLS", value: "0"))
+        }
         c.queryItems = query
         return c.url!
     }
 
     public init?(sessionURL: String) {
         guard let c = URLComponents(string: sessionURL), let host = c.host, !host.isEmpty else { return nil }
-        let imapTLS = c.scheme?.lowercased() != "imap"
-        let imapPort = c.port ?? (imapTLS ? 993 : 143)
         let items = Dictionary(
             (c.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } },
             uniquingKeysWith: { _, last in last })
-        let smtpTLS = items["smtpTLS"] != "0"
+        let imapSecurity: Security
+        if let explicit = items["imapSecurity"].flatMap(Security.init(rawValue:)) {
+            imapSecurity = explicit
+        } else {
+            imapSecurity = c.scheme?.lowercased() == "imap" ? .none : .tls
+        }
+        let imapPort = c.port ?? (imapSecurity == .tls ? 993 : 143)
+
         var smtpHost = host
-        var smtpPort = smtpTLS ? 465 : 587
+        var smtpPort = 465
+        var smtpPortExplicit = false
         if let smtp = items["smtp"], !smtp.isEmpty {
             if let colon = smtp.lastIndex(of: ":"), let parsedPort = Int(smtp[smtp.index(after: colon)...]) {
                 smtpHost = String(smtp[..<colon])
                 smtpPort = parsedPort
+                smtpPortExplicit = true
             } else {
                 smtpHost = smtp
             }
         } else if host.lowercased() == "imap.mail.yahoo.com" {
             smtpHost = "smtp.mail.yahoo.com"
             smtpPort = 465
+        } else if host.lowercased() == "imap.mail.me.com" {
+            smtpHost = "smtp.mail.me.com"
+            smtpPort = 587
+            smtpPortExplicit = true
         }
+
+        let smtpSecurity: Security
+        if let explicit = items["smtpSecurity"].flatMap(Security.init(rawValue:)) {
+            smtpSecurity = explicit
+        } else if items["smtpTLS"] == "0" {
+            smtpSecurity = .none
+        } else if smtpPort == 587 {
+            smtpSecurity = .startTLS
+        } else {
+            smtpSecurity = .tls
+        }
+        if !smtpPortExplicit {
+            smtpPort = smtpSecurity == .tls ? 465 : 587
+        }
+
         self.init(
-            imapHost: host, imapPort: imapPort, imapTLS: imapTLS,
-            smtpHost: smtpHost, smtpPort: smtpPort, smtpTLS: smtpTLS)
+            imapHost: host, imapPort: imapPort, imapSecurity: imapSecurity,
+            smtpHost: smtpHost, smtpPort: smtpPort, smtpSecurity: smtpSecurity)
     }
 }
 

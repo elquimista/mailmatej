@@ -24,7 +24,12 @@ public actor IMAPConnection {
     private var bufferStart = 0
 
     public init(host: String, port: Int, useTLS: Bool = true) {
-        stream = TLSStream(host: host, port: port, parameters: useTLS ? .tls : .tcp)
+        self.init(host: host, port: port, security: useTLS ? .tls : .none)
+    }
+
+    public init(host: String, port: Int, security: TransportSecurity) {
+        let params = NWParameters.mailParameters(host: host, security: security, startTLSFramer: IMAPStartTLSFramer.definition)
+        stream = TLSStream(host: host, port: port, parameters: params)
     }
 
     deinit { stream.close() }

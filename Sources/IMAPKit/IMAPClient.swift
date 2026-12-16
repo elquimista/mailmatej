@@ -127,23 +127,31 @@ public actor IMAPClient {
 
     private let host: String
     private let port: Int
-    private let useTLS: Bool
+    private let security: TransportSecurity
     private let authProvider: @Sendable () async throws -> IMAPAuth
     private var connection: IMAPConnection?
     private var tag = 0
     public private(set) var capabilities: Set<String> = []
 
     public init(host: String, port: Int = 993, useTLS: Bool = true, auth: IMAPAuth) {
+        self.init(host: host, port: port, security: useTLS ? .tls : .none, auth: auth)
+    }
+
+    public init(host: String, port: Int = 993, security: TransportSecurity, auth: IMAPAuth) {
         self.host = host
         self.port = port
-        self.useTLS = useTLS
+        self.security = security
         self.authProvider = { auth }
     }
 
     public init(host: String, port: Int = 993, useTLS: Bool = true, authProvider: @escaping @Sendable () async throws -> IMAPAuth) {
+        self.init(host: host, port: port, security: useTLS ? .tls : .none, authProvider: authProvider)
+    }
+
+    public init(host: String, port: Int = 993, security: TransportSecurity, authProvider: @escaping @Sendable () async throws -> IMAPAuth) {
         self.host = host
         self.port = port
-        self.useTLS = useTLS
+        self.security = security
         self.authProvider = authProvider
     }
 
@@ -159,11 +167,16 @@ public actor IMAPClient {
     /// Connects, authenticates, and loads post-login capabilities (idempotent when already connected).
     public func connect() async throws {
         guard connection == nil else { return }
-        let conn = IMAPConnection(host: host, port: port, useTLS: useTLS)
+        let conn = IMAPConnection(host: host, port: port, security: security)
         try await conn.open()
-        let greeting = try await conn.readResponse()
         self.connection = conn
-        capabilities = IMAPCodec.capabilities(in: [greeting])
+        if security == .startTLS {
+            // The plaintext greeting was consumed during STARTTLS upgrade; fetch fresh post-TLS capabilities.
+            capabilities = []
+        } else {
+            let greeting = try await conn.readResponse()
+            capabilities = IMAPCodec.capabilities(in: [greeting])
+        }
         do {
             if capabilities.isEmpty {
                 let cap = try await command("CAPABILITY")
