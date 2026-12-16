@@ -137,6 +137,30 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         case tls
         case startTLS = "starttls"
         case none
+
+        public var defaultIMAPPort: Int {
+            switch self {
+            case .tls: 993
+            case .startTLS, .none: 143
+            }
+        }
+
+        public var defaultSMTPPort: Int {
+            switch self {
+            case .tls: 465
+            case .startTLS: 587
+            case .none: 25
+            }
+        }
+    }
+
+    /// Named mail provider preset so customizing host/port/security still preserves provider identity
+    /// (OAuth token flow, sent-mail behavior, sidebar icon, and account type).
+    public enum Provider: String, Codable, Sendable, Hashable {
+        case yahoo
+        case aol
+        case outlook
+        case icloud
     }
 
     public var imapHost: String
@@ -145,13 +169,15 @@ public struct IMAPAccountConfig: Sendable, Hashable {
     public var smtpHost: String
     public var smtpPort: Int
     public var smtpSecurity: Security
+    public var provider: Provider?
 
     public var imapTLS: Bool { imapSecurity != .none }
     public var smtpTLS: Bool { smtpSecurity != .none }
 
     public init(
         imapHost: String, imapPort: Int = 993, imapSecurity: Security = .tls,
-        smtpHost: String, smtpPort: Int = 465, smtpSecurity: Security = .tls
+        smtpHost: String, smtpPort: Int = 465, smtpSecurity: Security = .tls,
+        provider: Provider? = nil
     ) {
         self.imapHost = imapHost
         self.imapPort = imapPort
@@ -159,51 +185,72 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         self.smtpHost = smtpHost
         self.smtpPort = smtpPort
         self.smtpSecurity = smtpSecurity
+        self.provider = provider
     }
 
     public init(
         imapHost: String, imapPort: Int = 993, imapTLS: Bool,
-        smtpHost: String, smtpPort: Int = 465, smtpTLS: Bool
+        smtpHost: String, smtpPort: Int = 465, smtpTLS: Bool,
+        provider: Provider? = nil
     ) {
         self.init(
             imapHost: imapHost, imapPort: imapPort,
             imapSecurity: imapTLS ? (imapPort == 143 ? .startTLS : .tls) : .none,
             smtpHost: smtpHost, smtpPort: smtpPort,
-            smtpSecurity: smtpTLS ? (smtpPort == 587 ? .startTLS : .tls) : .none)
+            smtpSecurity: smtpTLS ? (smtpPort == 587 ? .startTLS : .tls) : .none,
+            provider: provider)
     }
 
     public static let yahoo = IMAPAccountConfig(
         imapHost: "imap.mail.yahoo.com", imapPort: 993, imapSecurity: .tls,
-        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpSecurity: .tls)
+        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465, smtpSecurity: .tls,
+        provider: .yahoo)
 
     public static let aol = IMAPAccountConfig(
         imapHost: "imap.aol.com", imapPort: 993, imapSecurity: .tls,
-        smtpHost: "smtp.aol.com", smtpPort: 465, smtpSecurity: .tls)
+        smtpHost: "smtp.aol.com", smtpPort: 465, smtpSecurity: .tls,
+        provider: .aol)
 
     public static let outlook = IMAPAccountConfig(
         imapHost: "outlook.office365.com", imapPort: 993, imapSecurity: .tls,
-        smtpHost: "smtp.office365.com", smtpPort: 587, smtpSecurity: .startTLS)
+        smtpHost: "smtp.office365.com", smtpPort: 587, smtpSecurity: .startTLS,
+        provider: .outlook)
 
     public static let iCloud = IMAPAccountConfig(
         imapHost: "imap.mail.me.com", imapPort: 993, imapSecurity: .tls,
-        smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: .startTLS)
+        smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: .startTLS,
+        provider: .icloud)
+
+    /// Compares host, port, and security for both IMAP and SMTP, ignoring `provider`.
+    public func hasSameEndpoints(as other: IMAPAccountConfig) -> Bool {
+        imapHost.lowercased() == other.imapHost.lowercased()
+            && imapPort == other.imapPort
+            && imapSecurity == other.imapSecurity
+            && smtpHost.lowercased() == other.smtpHost.lowercased()
+            && smtpPort == other.smtpPort
+            && smtpSecurity == other.smtpSecurity
+    }
 
     public var isYahoo: Bool {
+        if let provider { return provider == .yahoo }
         let host = imapHost.lowercased()
         return host == "yahoo.com" || host.hasSuffix(".yahoo.com")
     }
 
     public var isAOL: Bool {
+        if let provider { return provider == .aol }
         let host = imapHost.lowercased()
         return host == "aol.com" || host.hasSuffix(".aol.com")
     }
 
     public var isOutlook: Bool {
+        if let provider { return provider == .outlook }
         let host = imapHost.lowercased()
         return host == "outlook.office365.com" || host == "imap-mail.outlook.com" || host.hasSuffix(".office365.com")
     }
 
     public var isICloud: Bool {
+        if let provider { return provider == .icloud }
         let host = imapHost.lowercased()
         return host == "imap.mail.me.com" || host.hasSuffix(".mail.me.com") || host.hasSuffix(".icloud.com")
     }
@@ -253,6 +300,7 @@ public struct IMAPAccountConfig: Sendable, Hashable {
         case .startTLS: query.append(URLQueryItem(name: "smtpSecurity", value: "starttls"))
         case .none: query.append(URLQueryItem(name: "smtpTLS", value: "0"))
         }
+        if let provider { query.append(URLQueryItem(name: "provider", value: provider.rawValue)) }
         c.queryItems = query
         return c.url!
     }
@@ -311,9 +359,12 @@ public struct IMAPAccountConfig: Sendable, Hashable {
             smtpPort = smtpSecurity == .tls ? 465 : 587
         }
 
+        let provider = items["provider"].flatMap(Provider.init(rawValue:))
+
         self.init(
             imapHost: host, imapPort: imapPort, imapSecurity: imapSecurity,
-            smtpHost: smtpHost, smtpPort: smtpPort, smtpSecurity: smtpSecurity)
+            smtpHost: smtpHost, smtpPort: smtpPort, smtpSecurity: smtpSecurity,
+            provider: provider)
     }
 }
 

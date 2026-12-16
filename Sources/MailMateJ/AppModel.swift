@@ -582,21 +582,44 @@ final class AppModel {
             return refreshNow()
         }
         if old.isIMAP {
-            if old.usesYahooOAuth || old.usesOutlookOAuth {
-                var record = old
-                record.name = draft.name.isEmpty ? old.name : draft.name
-                record.fullName = draft.fullName
-                record.emailAddresses = draft.emailAddresses
-                try store.save(record)
-                return refreshNow()
-            }
             var record = old
             record.name = draft.name.isEmpty ? old.name : draft.name
             record.fullName = draft.fullName
             record.emailAddresses = draft.emailAddresses
+            let newConfig = IMAPAccountConfig(sessionURL: draft.sessionURL.absoluteString)
+            let endpointsChanged: Bool =
+                if let oldConfig = old.imapConfig, let newConfig {
+                    !oldConfig.hasSameEndpoints(as: newConfig)
+                } else {
+                    draft.sessionURL.absoluteString != old.sessionURL
+                }
+            if old.usesYahooOAuth || old.usesOutlookOAuth {
+                if old.usesYahooOAuth, endpointsChanged {
+                    guard let config = newConfig else { throw IMAPError.malformed("invalid server address") }
+                    let token = try await Self.yahooTokens(for: old).accessToken()
+                    let client = IMAPClient(
+                        host: config.imapHost, port: config.imapPort,
+                        security: IMAPAccountSync.transport(config.imapSecurity),
+                        auth: .oauthBearer(
+                            email: record.username, token: token, host: config.imapHost, port: config.imapPort))
+                    try await client.connect()
+                    await client.close()
+                    record.sessionURL = config.sessionURL.absoluteString
+                    try store.save(record)
+                    await coordinator.removeAccount(id: record.id)
+                    statuses.removeValue(forKey: record.id)
+                    await coordinator.addAccount(record)
+                    return
+                }
+                if let newConfig, newConfig.provider != old.imapConfig?.provider {
+                    record.sessionURL = newConfig.sessionURL.absoluteString
+                }
+                try store.save(record)
+                return refreshNow()
+            }
             record.sessionURL = draft.sessionURL.absoluteString
             record.username = draft.username
-            let reconnect = record.sessionURL != old.sessionURL || record.username != old.username || !draft.secret.isEmpty
+            let reconnect = endpointsChanged || record.username != old.username || !draft.secret.isEmpty
             if reconnect {
                 guard let config = record.imapConfig else { throw IMAPError.malformed("invalid server address") }
                 var secret = draft.secret

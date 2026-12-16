@@ -24,10 +24,16 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private let serverField = NSTextField()
     private let portCheckbox = NSButton(checkboxWithTitle: "Port", target: nil, action: nil)
     private let portField = NSTextField()
+    private let imapLabel = NSTextField(labelWithString: "IMAP Server:")
+    private let imapServerField = NSTextField()
+    private let imapPortField = NSTextField()
+    private let imapSecurityPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let smtpLabel = NSTextField(labelWithString: "SMTP Server:")
     private let smtpServerField = NSTextField()
-    private let smtpPortCheckbox = NSButton(checkboxWithTitle: "Port", target: nil, action: nil)
     private let smtpPortField = NSTextField()
+    private let smtpSecurityPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let customServerCheckbox = NSButton(checkboxWithTitle: "Custom Server Settings", target: nil, action: nil)
+    private let resetServerButton = NSButton(title: "Reset Defaults", target: nil, action: nil)
     private let userLabel = NSTextField(labelWithString: "User Name:")
     private let userField = NSTextField()
     private let sslCheckbox = NSButton(checkboxWithTitle: "Require SSL", target: nil, action: nil)
@@ -46,6 +52,10 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private var typeChosen = false
     /// The server was filled in from the address (not typed), so a new address may replace it.
     private var serverFilledIn = false
+    /// True while IMAP/SMTP fields hold an unedited provider preset (so switching to generic IMAP clears them).
+    private var imapFieldsFromPreset = false
+    private var lastIMAPSecurity: IMAPAccountConfig.Security = .tls
+    private var lastSMTPSecurity: IMAPAccountConfig.Security = .tls
     private var detectTask: Task<Void, Never>?
 
     enum AccountType: Int { case jmap, gmail, yahoo, aol, outlook, icloud, imap }
@@ -153,15 +163,47 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         field(portField, x: 407, y: 153, width: 42)
         portField.isEnabled = false
 
+        customServerCheckbox.frame = NSRect(x: 143, y: 200, width: 190, height: 18)
+        customServerCheckbox.target = self
+        customServerCheckbox.action = #selector(customServerToggled(_:))
+        customServerCheckbox.isHidden = true
+        content.addSubview(customServerCheckbox)
+
+        resetServerButton.bezelStyle = .rounded
+        resetServerButton.controlSize = .small
+        resetServerButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        resetServerButton.frame = NSRect(x: 353, y: 199, width: 96, height: 20)
+        resetServerButton.target = self
+        resetServerButton.action = #selector(resetServerDefaults(_:))
+        resetServerButton.isHidden = true
+        content.addSubview(resetServerButton)
+
+        func configureSecurityPopup(_ popup: NSPopUpButton, action: Selector, toolTip: String) {
+            popup.addItems(withTitles: ["SSL/TLS", "STARTTLS", "None"])
+            popup.sizeToFit()
+            popup.frame = NSRect(x: 355, y: 151, width: 94, height: popup.frame.height)
+            popup.target = self
+            popup.action = action
+            popup.toolTip = toolTip
+            popup.isHidden = true
+            content.addSubview(popup)
+        }
+
+        configureLabel(imapLabel, row: 153, inset: 2)
+        field(imapServerField, y: 153, width: 154)
+        imapServerField.placeholderString = "imap.example.com"
+        field(imapPortField, x: 302, y: 153, width: 48)
+        imapPortField.placeholderString = "993"
+        imapPortField.toolTip = "IMAP Port"
+        configureSecurityPopup(imapSecurityPopup, action: #selector(imapSecurityChanged(_:)), toolTip: "IMAP Security")
+
         configureLabel(smtpLabel, row: 182, inset: 2)
-        field(smtpServerField, y: 182, width: 200)
-        smtpServerField.placeholderString = "Optional (defaults to IMAP)"
-        smtpPortCheckbox.frame = NSRect(x: 350, y: 183, width: 54, height: 18)
-        smtpPortCheckbox.target = self
-        smtpPortCheckbox.action = #selector(smtpPortToggled(_:))
-        content.addSubview(smtpPortCheckbox)
-        field(smtpPortField, x: 407, y: 182, width: 42)
-        smtpPortField.isEnabled = false
+        field(smtpServerField, y: 182, width: 154)
+        smtpServerField.placeholderString = "Same as IMAP"
+        field(smtpPortField, x: 302, y: 182, width: 48)
+        smtpPortField.placeholderString = "465"
+        smtpPortField.toolTip = "SMTP Port"
+        configureSecurityPopup(smtpSecurityPopup, action: #selector(smtpSecurityChanged(_:)), toolTip: "SMTP Security")
 
         configureLabel(userLabel, row: 182, inset: 2)
         field(userField, y: 182, width: 200)
@@ -298,26 +340,13 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             return
         }
         if account.isIMAP, let config = account.imapConfig {
+            populateIMAPFields(from: config, fromPreset: false)
             if account.isYahoo || account.isAOL {
                 yahooAppPasswordCheckbox.state = account.authKind == .basic ? .on : .off
-            } else if !account.isICloud {
-                serverField.stringValue = config.imapHost
-                sslCheckbox.state = config.imapTLS ? .on : .off
-                let defaultIMAPPort = config.imapSecurity == .tls ? 993 : 143
-                if config.imapPort != defaultIMAPPort || config.imapSecurity == .startTLS {
-                    portCheckbox.state = .on
-                    portField.isEnabled = true
-                    portField.stringValue = String(config.imapPort)
-                }
-                if config.smtpHost != config.imapHost {
-                    smtpServerField.stringValue = config.smtpHost
-                }
-                let defaultSMTPPort = config.smtpSecurity == .tls ? 465 : 587
-                if config.smtpPort != defaultSMTPPort || config.smtpSecurity == .startTLS {
-                    smtpPortCheckbox.state = .on
-                    smtpPortField.isEnabled = true
-                    smtpPortField.stringValue = String(config.smtpPort)
-                }
+                let preset: IMAPAccountConfig = account.isAOL ? .aol : .yahoo
+                customServerCheckbox.state = config.hasSameEndpoints(as: preset) ? .off : .on
+            } else if account.isICloud {
+                customServerCheckbox.state = config.hasSameEndpoints(as: .iCloud) ? .off : .on
             }
             userField.stringValue = account.username
             updateUserPlaceholder()
@@ -353,23 +382,63 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         updateAddButton()
     }
 
-    @objc private func smtpPortToggled(_ sender: NSButton) {
-        smtpPortField.isEnabled = sender.state == .on
-        if smtpPortField.isEnabled { window?.makeFirstResponder(smtpPortField) }
-        updateAddButton()
-    }
-
     @objc private func yahooAuthToggled(_ sender: NSButton) {
         applyType()
         updateAddButton()
     }
 
+    @objc private func customServerToggled(_ sender: NSButton) {
+        if sender.state == .on, imapServerField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty,
+            let preset = presetConfig(for: accountType)
+        {
+            populateIMAPFields(from: preset, fromPreset: true)
+        }
+        applyType()
+        updateAddButton()
+    }
+
+    @objc private func resetServerDefaults(_ sender: NSButton) {
+        guard let preset = presetConfig(for: accountType) else { return }
+        populateIMAPFields(from: preset, fromPreset: true)
+        updateAddButton()
+    }
+
+    @objc private func imapSecurityChanged(_ sender: NSPopUpButton) {
+        let next = selectedSecurity(in: sender)
+        let current = imapPortField.stringValue.trimmingCharacters(in: .whitespaces)
+        if !current.isEmpty && Int(current) == lastIMAPSecurity.defaultIMAPPort {
+            imapPortField.stringValue = String(next.defaultIMAPPort)
+        }
+        imapPortField.placeholderString = String(next.defaultIMAPPort)
+        lastIMAPSecurity = next
+        imapFieldsFromPreset = false
+        updateAddButton()
+    }
+
+    @objc private func smtpSecurityChanged(_ sender: NSPopUpButton) {
+        let next = selectedSecurity(in: sender)
+        let current = smtpPortField.stringValue.trimmingCharacters(in: .whitespaces)
+        if !current.isEmpty && Int(current) == lastSMTPSecurity.defaultSMTPPort {
+            smtpPortField.stringValue = String(next.defaultSMTPPort)
+        }
+        smtpPortField.placeholderString = String(next.defaultSMTPPort)
+        lastSMTPSecurity = next
+        imapFieldsFromPreset = false
+        updateAddButton()
+    }
+
     func controlTextDidChange(_ notification: Notification) {
-        if notification.object as? NSTextField === emailField {
+        let sender = notification.object as? NSTextField
+        if sender === emailField {
             updateUserPlaceholder()
             scheduleDetection()
         }
-        if notification.object as? NSTextField === serverField { serverFilledIn = false }
+        if sender === serverField { serverFilledIn = false }
+        if sender === imapServerField || sender === imapPortField
+            || sender === smtpServerField || sender === smtpPortField
+        {
+            imapFieldsFromPreset = false
+        }
         updateAddButton()
     }
 
@@ -437,10 +506,77 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         (accountType == .yahoo || accountType == .aol) && yahooAppPasswordCheckbox.state == .off
     }
 
+    private func presetConfig(for type: AccountType) -> IMAPAccountConfig? {
+        switch type {
+        case .yahoo: .yahoo
+        case .aol: .aol
+        case .icloud: .iCloud
+        default: nil
+        }
+    }
+
+    private func selectedSecurity(in popup: NSPopUpButton) -> IMAPAccountConfig.Security {
+        switch popup.indexOfSelectedItem {
+        case 1: .startTLS
+        case 2: .none
+        default: .tls
+        }
+    }
+
+    private func selectSecurity(_ security: IMAPAccountConfig.Security, in popup: NSPopUpButton) {
+        let idx = switch security {
+        case .tls: 0
+        case .startTLS: 1
+        case .none: 2
+        }
+        popup.selectItem(at: idx)
+    }
+
+    private func populateIMAPFields(from config: IMAPAccountConfig, fromPreset: Bool) {
+        imapServerField.stringValue = config.imapHost
+        imapPortField.stringValue = String(config.imapPort)
+        selectSecurity(config.imapSecurity, in: imapSecurityPopup)
+        lastIMAPSecurity = config.imapSecurity
+        imapPortField.placeholderString = String(config.imapSecurity.defaultIMAPPort)
+
+        smtpServerField.stringValue = config.smtpHost
+        smtpPortField.stringValue = String(config.smtpPort)
+        selectSecurity(config.smtpSecurity, in: smtpSecurityPopup)
+        lastSMTPSecurity = config.smtpSecurity
+        smtpPortField.placeholderString = String(config.smtpSecurity.defaultSMTPPort)
+        imapFieldsFromPreset = fromPreset
+    }
+
+    private func prepareIMAPFieldsForSelectedType() {
+        guard editing == nil else { return }
+        if let preset = presetConfig(for: accountType) {
+            customServerCheckbox.state = .off
+            populateIMAPFields(from: preset, fromPreset: true)
+        } else if accountType == .imap && imapFieldsFromPreset {
+            imapServerField.stringValue = ""
+            imapPortField.stringValue = ""
+            selectSecurity(.tls, in: imapSecurityPopup)
+            lastIMAPSecurity = .tls
+            imapPortField.placeholderString = String(IMAPAccountConfig.Security.tls.defaultIMAPPort)
+            smtpServerField.stringValue = ""
+            smtpPortField.stringValue = ""
+            selectSecurity(.tls, in: smtpSecurityPopup)
+            lastSMTPSecurity = .tls
+            smtpPortField.placeholderString = String(IMAPAccountConfig.Security.tls.defaultSMTPPort)
+            imapFieldsFromPreset = false
+        }
+    }
+
+    private func positionPopup(_ popup: NSPopUpButton, alignedTo label: NSTextField) {
+        let baseline = label.frame.minY + label.firstBaselineOffsetFromTop
+        popup.frame.origin.y = (baseline - popup.firstBaselineOffsetFromTop).rounded() - 1
+    }
+
     /// Shows the window for its account type, laying out the rows cleanly and resizing height to fit.
     private func applyType() {
         let type = accountType
         let yahooOAuth = isYahooOAuth
+        let isPresetIMAP = type == .yahoo || type == .aol || type == .icloud
         window?.title = switch type {
         case .jmap: "JMAP Account Settings"
         case .gmail: "Gmail Account Settings"
@@ -451,25 +587,31 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .imap: "IMAP Account Settings"
         }
 
-        let showServer = type == .jmap || type == .imap
-        let showSMTP = type == .imap
+        let showJMAPServer = type == .jmap
+        let showCustomToggle = isPresetIMAP
+        let showIMAPRows = type == .imap || (isPresetIMAP && customServerCheckbox.state == .on)
         let showCreds = type != .gmail && type != .outlook && !yahooOAuth
-        let showSSL = type == .jmap || type == .imap
 
-        serverLabel.stringValue = type == .imap ? "IMAP Server:" : "JMAP Server:"
-        serverField.placeholderString = type == .imap ? "imap.example.com" : "mail.example.com"
         passwordLabel.stringValue = switch type {
         case .yahoo, .aol, .icloud: "App Password:"
         default: "Password:"
         }
 
         yahooAppPasswordCheckbox.isHidden = (type != .yahoo && type != .aol) || editing != nil
-        for view in [serverLabel, serverField, portCheckbox, portField] as [NSView] { view.isHidden = !showServer }
-        for view in [smtpLabel, smtpServerField, smtpPortCheckbox, smtpPortField] as [NSView] { view.isHidden = !showSMTP }
+        for view in [serverLabel, serverField, portCheckbox, portField, sslCheckbox] as [NSView] {
+            view.isHidden = !showJMAPServer
+        }
+        customServerCheckbox.isHidden = !showCustomToggle
+        resetServerButton.isHidden = !(isPresetIMAP && customServerCheckbox.state == .on)
+        for view in [
+            imapLabel, imapServerField, imapPortField, imapSecurityPopup,
+            smtpLabel, smtpServerField, smtpPortField, smtpSecurityPopup,
+        ] as [NSView] {
+            view.isHidden = !showIMAPRows
+        }
         for view in [userLabel, userField, passwordLabel, passwordField] as [NSView] { view.isHidden = !showCreds }
-        sslCheckbox.isHidden = !showSSL
         gmailNote.isHidden = (type != .gmail && type != .outlook) || editing != nil
-        yahooNote.isHidden = (type != .yahoo && type != .aol && type != .icloud) || (yahooOAuth && editing != nil)
+        yahooNote.isHidden = !isPresetIMAP || (yahooOAuth && editing != nil)
 
         if type == .outlook {
             gmailNote.stringValue = "Sign In opens Microsoft’s sign-in in your browser. Choose your Outlook or Microsoft 365 account and allow MailMateJ access to its mail."
@@ -507,6 +649,35 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         passwordField.frame.origin.y = passwordY
         yahooNote.frame.origin.y = yahooOAuth ? 155 : passwordY + 29
 
+        let imapRowY: CGFloat
+        if isPresetIMAP {
+            let toggleY: CGFloat
+            if !yahooNote.isHidden {
+                let noteHeight = yahooNote.cell!.cellSize(
+                    forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
+                yahooNote.frame.size.height = ceil(noteHeight)
+                toggleY = ceil(yahooNote.frame.minY + noteHeight) + 8
+            } else {
+                toggleY = 154
+            }
+            customServerCheckbox.frame.origin.y = toggleY
+            resetServerButton.frame.origin.y = toggleY - 1
+            imapRowY = toggleY + 26
+        } else {
+            imapRowY = 153
+        }
+        let smtpRowY = imapRowY + 29
+
+        imapLabel.frame.origin.y = imapRowY + 1
+        imapServerField.frame.origin.y = imapRowY
+        imapPortField.frame.origin.y = imapRowY
+        positionPopup(imapSecurityPopup, alignedTo: imapLabel)
+
+        smtpLabel.frame.origin.y = smtpRowY + 1
+        smtpServerField.frame.origin.y = smtpRowY
+        smtpPortField.frame.origin.y = smtpRowY
+        positionPopup(smtpSecurityPopup, alignedTo: smtpLabel)
+
         if editing == nil { addButton.title = (type == .gmail || type == .outlook || yahooOAuth) ? "Sign In…" : "Add" }
         fitHeight()
         window?.recalculateKeyViewLoop()
@@ -520,11 +691,10 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .jmap, .imap:
             last = passwordField.frame.maxY
         case .yahoo, .aol, .icloud:
-            if !yahooNote.isHidden {
-                let noteHeight = yahooNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
-                last = yahooNote.frame.minY + noteHeight
+            if customServerCheckbox.state == .on {
+                last = smtpServerField.frame.maxY
             } else {
-                last = 125 + 21  // Account Type's row (editing Yahoo/AOL OAuth account)
+                last = customServerCheckbox.frame.maxY
             }
         case .gmail, .outlook:
             if !gmailNote.isHidden {
@@ -543,39 +713,53 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private func setType(_ type: AccountType) {
         guard typePopup.indexOfSelectedItem != type.rawValue else { return }
         typePopup.selectItem(at: type.rawValue)
+        prepareIMAPFieldsForSelectedType()
         applyType()
         updateAddButton()
     }
 
     @objc private func typeChosen(_ sender: NSPopUpButton) {
         typeChosen = true
+        prepareIMAPFieldsForSelectedType()
         applyType()
         updateAddButton()
     }
 
+    private func isValidOptionalPort(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty || Int(trimmed).map { (1...65535).contains($0) } == true
+    }
+
+    private var hasValidIMAPServerFields: Bool {
+        let server = !Self.cleanHost(imapServerField.stringValue).isEmpty
+        return server && isValidOptionalPort(imapPortField.stringValue) && isValidOptionalPort(smtpPortField.stringValue)
+    }
+
     private func updateAddButton() {
+        if let preset = presetConfig(for: accountType), customServerCheckbox.state == .on {
+            resetServerButton.isEnabled = imapConfig.map { !$0.hasSameEndpoints(as: preset) } ?? true
+        }
         switch accountType {
         case .gmail, .outlook:
             addButton.isEnabled = !isAdding
         case .yahoo, .aol:
+            let serversOK = customServerCheckbox.state == .off || hasValidIMAPServerFields
             if isYahooOAuth {
-                addButton.isEnabled = !isAdding
+                addButton.isEnabled = serversOK && !isAdding
             } else {
                 let user = !userName.isEmpty
                 let password = editing != nil || !passwordField.stringValue.isEmpty
-                addButton.isEnabled = user && password && !isAdding
+                addButton.isEnabled = serversOK && user && password && !isAdding
             }
         case .icloud:
+            let serversOK = customServerCheckbox.state == .off || hasValidIMAPServerFields
             let user = !userName.isEmpty
             let password = editing != nil || !passwordField.stringValue.isEmpty
-            addButton.isEnabled = user && password && !isAdding
+            addButton.isEnabled = serversOK && user && password && !isAdding
         case .imap:
-            let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
             let user = !userName.isEmpty
-            let port = portCheckbox.state == .off || Int(portField.stringValue).map { (1...65535).contains($0) } == true
-            let smtpPort = smtpPortCheckbox.state == .off || Int(smtpPortField.stringValue).map { (1...65535).contains($0) } == true
             let password = editing != nil || !passwordField.stringValue.isEmpty
-            addButton.isEnabled = server && user && port && smtpPort && password && !isAdding
+            addButton.isEnabled = hasValidIMAPServerFields && user && password && !isAdding
         case .jmap:
             let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
             let user = isFastmail || !userName.isEmpty
@@ -617,22 +801,23 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         return url
     }
 
-    /// Builds an `IMAPAccountConfig` for Yahoo Mail, AOL Mail, Outlook, iCloud Mail, or generic IMAP.
+    /// Builds an `IMAPAccountConfig` for Yahoo Mail, AOL Mail, iCloud Mail, or generic IMAP.
     private var imapConfig: IMAPAccountConfig? {
-        if accountType == .yahoo { return .yahoo }
-        if accountType == .aol { return .aol }
-        if accountType == .outlook { return .outlook }
-        if accountType == .icloud { return .iCloud }
-        let rawHost = Self.cleanHost(serverField.stringValue)
+        if let preset = presetConfig(for: accountType), customServerCheckbox.state == .off {
+            return preset
+        }
+        let rawHost = Self.cleanHost(imapServerField.stringValue)
         guard !rawHost.isEmpty else { return nil }
-        let useTLS = sslCheckbox.state == .on
-        let imapPort = (portCheckbox.state == .on ? Int(portField.stringValue) : nil) ?? (useTLS ? 993 : 143)
+        let imapSecurity = selectedSecurity(in: imapSecurityPopup)
+        let imapPort = Int(imapPortField.stringValue.trimmingCharacters(in: .whitespaces)) ?? imapSecurity.defaultIMAPPort
         let rawSMTP = Self.cleanHost(smtpServerField.stringValue)
         let smtpHost = rawSMTP.isEmpty ? rawHost : rawSMTP
-        let smtpPort = (smtpPortCheckbox.state == .on ? Int(smtpPortField.stringValue) : nil) ?? (useTLS ? 465 : 587)
+        let smtpSecurity = selectedSecurity(in: smtpSecurityPopup)
+        let smtpPort = Int(smtpPortField.stringValue.trimmingCharacters(in: .whitespaces)) ?? smtpSecurity.defaultSMTPPort
         return IMAPAccountConfig(
-            imapHost: rawHost, imapPort: imapPort, imapTLS: useTLS,
-            smtpHost: smtpHost, smtpPort: smtpPort, smtpTLS: useTLS)
+            imapHost: rawHost, imapPort: imapPort, imapSecurity: imapSecurity,
+            smtpHost: smtpHost, smtpPort: smtpPort, smtpSecurity: smtpSecurity,
+            provider: presetConfig(for: accountType)?.provider)
     }
 
     private static func cleanHost(_ text: String) -> String {
@@ -725,7 +910,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
     /// Adds (or saves) a Yahoo or AOL Mail OAuth account: opens sign-in in the browser (`mailmatej://oauth/yahoo`).
     private func addYahooOAuth() {
-        let config: IMAPAccountConfig = accountType == .aol ? .aol : .yahoo
+        guard let config = imapConfig else {
+            return showError("That doesn’t look like a server address.")
+        }
         let draft = AccountDraft(
             name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
             sessionURL: config.sessionURL, username: "", authKind: .bearer,
@@ -844,15 +1031,16 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             Yahoo Mail for yahoo.com, ymail.com, rocketmail.com and myyahoo.com, AOL Mail for aol.com, \
             aim.com and verizon.net, Outlook for outlook.com, hotmail.com, live.com, msn.com and Microsoft 365, \
             iCloud Mail for icloud.com, me.com, mac.com and iCloud+ domains, and JMAP for Fastmail and \
-            domains with a JMAP record. You can also choose it, including generic IMAP (ports 587 and 143 \
-            use STARTTLS when Require SSL is checked).
+            domains with a JMAP record. You can also choose it, including generic IMAP with explicit \
+            SSL/TLS, STARTTLS, or unencrypted security per server.
 
             JMAP Server is the server’s host name, e.g. mail.example.com. For Fastmail, enter fastmail.com \
             and an API token (Settings → Privacy & Security → API tokens) as the password.
 
             For iCloud Mail, generate an App-Specific Password at account.apple.com → Sign-In and Security. \
             For Yahoo or AOL Mail, use Sign In or an App Password from Account Info → Account Security. \
-            For Outlook / Microsoft 365, use Sign In in your browser.
+            Check Custom Server Settings on Yahoo, AOL, or iCloud to override their IMAP/SMTP host, port, or \
+            security. For Outlook / Microsoft 365, use Sign In in your browser.
             """)
         text.preferredMaxLayoutWidth = 320
         let controller = NSViewController()

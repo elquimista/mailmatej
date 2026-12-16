@@ -81,6 +81,22 @@ import Testing
         #expect(aolRec.isAOL && aolRec.displayKind == "AOL" && aolRec.usesYahooOAuth && !aolRec.usesOutlookOAuth)
         let msRec = AccountRecord(name: "Outlook", kind: AccountRecord.imapKind, sessionURL: outlook.sessionURL.absoluteString, username: "a@outlook.com", authKind: .bearer)
         #expect(msRec.isOutlook && msRec.displayKind == "Outlook" && msRec.usesOutlookOAuth && !msRec.usesYahooOAuth)
+
+        // Custom host/port/security overrides preserve provider identity across sessionURL round-trip.
+        let customYahoo = IMAPAccountConfig(
+            imapHost: "imap2.custom-mail.net", imapPort: 143, imapSecurity: .startTLS,
+            smtpHost: "smtp2.custom-mail.net", smtpPort: 587, smtpSecurity: .startTLS,
+            provider: .yahoo)
+        let customRoundTripped = IMAPAccountConfig(sessionURL: customYahoo.sessionURL.absoluteString)
+        #expect(customRoundTripped == customYahoo)
+        #expect(customRoundTripped?.isYahoo == true)
+        #expect(customRoundTripped?.autoSavesSent == true)
+        #expect(!customYahoo.hasSameEndpoints(as: .yahoo))
+
+        // Legacy URLs without `provider=` still detect provider by host and match endpoints.
+        let legacyYahoo = IMAPAccountConfig(sessionURL: "imaps://imap.mail.yahoo.com:993?smtp=smtp.mail.yahoo.com:465")
+        #expect(legacyYahoo?.isYahoo == true)
+        #expect(legacyYahoo?.hasSameEndpoints(as: .yahoo) == true)
     }
 
     @Test func initialSyncDownloadIncrementalAndExternalMoveWithEmailID() async throws {
