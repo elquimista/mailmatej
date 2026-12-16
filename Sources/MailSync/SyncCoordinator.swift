@@ -75,7 +75,7 @@ public actor SyncCoordinator {
     private var gmailPollTasks: [String: Task<Void, Never>] = [:]
     /// Each Gmail account's Inbox watched over IMAP IDLE (what Gmail announces there arrives at once).
     private var gmailWatchTasks: [String: Task<Void, Never>] = [:]
-    /// IMAP + SMTP accounts (Yahoo Mail and generic IMAP): Inbox watched over IMAP IDLE, plus periodic STATUS checks.
+    /// IMAP + SMTP accounts (Yahoo Mail, AOL, iCloud, generic IMAP): Inbox watched over IMAP IDLE, plus periodic STATUS checks.
     private var imapEngines: [String: IMAPAccountSync] = [:]
     private var imapPollTasks: [String: Task<Void, Never>] = [:]
     private var imapWatchTasks: [String: Task<Void, Never>] = [:]
@@ -83,6 +83,13 @@ public actor SyncCoordinator {
     private let imapActivePollInterval: CompatDuration = .seconds(20)
     private var lastIMAPCheck: [String: MonotonicClock.Instant] = [:]
     private let imapFullSyncLimiter = AsyncLimiter(limit: 2)
+    /// Outlook / Microsoft 365 accounts synced via Microsoft Graph API delta queries.
+    private var outlookEngines: [String: OutlookAccountSync] = [:]
+    private var outlookPollTasks: [String: Task<Void, Never>] = [:]
+    private let outlookPollInterval: CompatDuration = .seconds(60)
+    private let outlookActivePollInterval: CompatDuration = .seconds(15)
+    private var lastOutlookCheck: [String: MonotonicClock.Instant] = [:]
+    private let outlookFullSyncLimiter = AsyncLimiter(limit: 2)
     private let gmailPollInterval: CompatDuration = .seconds(60)
     /// While the app is in use (and 2 minutes after), Gmail accounts are checked this often: Gmail's own
     /// IMAP announces changes made elsewhere late or not at all, while its history (2 quota units a
@@ -185,7 +192,8 @@ public actor SyncCoordinator {
     /// Creates engines for all enabled accounts without syncing them.
     public func loadAccounts(push: Bool) throws {
         for account in try store.accounts()
-        where account.isEnabled && engines[account.id] == nil && gmailEngines[account.id] == nil && imapEngines[account.id] == nil
+        where account.isEnabled && engines[account.id] == nil && gmailEngines[account.id] == nil
+            && imapEngines[account.id] == nil && outlookEngines[account.id] == nil
         {
             register(account, push: push)
         }
@@ -202,6 +210,7 @@ public actor SyncCoordinator {
         for task in gmailWatchTasks.values { task.cancel() }
         for task in imapPollTasks.values { task.cancel() }
         for task in imapWatchTasks.values { task.cancel() }
+        for task in outlookPollTasks.values { task.cancel() }
         fastPollTasks.removeAll()
         for task in pushTasks.values { task.cancel() }
         pushTasks.removeAll()
@@ -228,13 +237,18 @@ public actor SyncCoordinator {
         imapPollTasks.removeValue(forKey: id)?.cancel()
         imapWatchTasks.removeValue(forKey: id)?.cancel()
         lastIMAPCheck.removeValue(forKey: id)
+        outlookEngines.removeValue(forKey: id)
+        outlookPollTasks.removeValue(forKey: id)?.cancel()
+        lastOutlookCheck.removeValue(forKey: id)
         statuses.removeValue(forKey: id)
         lastLooked.removeValue(forKey: id)
         pending.remove(id)
     }
 
     public func syncAll() {
-        for id in Array(engines.keys) + Array(gmailEngines.keys) + Array(imapEngines.keys) { requestSync(id) }
+        for id in Array(engines.keys) + Array(gmailEngines.keys) + Array(imapEngines.keys) + Array(outlookEngines.keys) {
+            requestSync(id)
+        }
     }
 
     /// The timed check: an account whose push is delivering (a signal, even a ping, within the last
@@ -295,7 +309,8 @@ public actor SyncCoordinator {
     }
 
     public func requestSync(_ accountId: String) {
-        guard engines[accountId] != nil || gmailEngines[accountId] != nil || imapEngines[accountId] != nil,
+        guard engines[accountId] != nil || gmailEngines[accountId] != nil
+            || imapEngines[accountId] != nil || outlookEngines[accountId] != nil,
             statuses[accountId]?.isOffline != true
         else { return }
         if running.contains(accountId) {
@@ -314,7 +329,9 @@ public actor SyncCoordinator {
 
     /// Take Offline: the account stops syncing (push, checks, downloads) until Take Online.
     public func takeOffline(_ accountId: String) {
-        guard engines[accountId] != nil || gmailEngines[accountId] != nil || imapEngines[accountId] != nil else { return }
+        guard engines[accountId] != nil || gmailEngines[accountId] != nil
+            || imapEngines[accountId] != nil || outlookEngines[accountId] != nil
+        else { return }
         try? store.setSyncState("user", accountId: accountId, type: Self.offlineState)
         stopSyncing(accountId)
         update(accountId, .idle, offline: true, needsSignIn: false)
@@ -335,6 +352,7 @@ public actor SyncCoordinator {
         gmailPollTasks.removeValue(forKey: accountId)?.cancel()
         imapWatchTasks.removeValue(forKey: accountId)?.cancel()
         imapPollTasks.removeValue(forKey: accountId)?.cancel()
+        outlookPollTasks.removeValue(forKey: accountId)?.cancel()
         downloadTasks.removeValue(forKey: accountId)?.cancel()
         if let imap = imapEngines[accountId] {
             Task { await imap.disconnect() }
@@ -424,6 +442,7 @@ public actor SyncCoordinator {
         try refuseIfOffline(accountId)
         if let gmail = gmailEngines[accountId] { return try await gmail.downloadBlob(blobId: blobId, type: type, name: name) }
         if let imap = imapEngines[accountId] { return try await imap.downloadBlob(blobId: blobId, type: type, name: name) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.downloadBlob(blobId: blobId, type: type, name: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.downloadBlob(blobId: blobId, type: type, name: name)
     }
@@ -432,6 +451,7 @@ public actor SyncCoordinator {
         try refuseIfOffline(accountId)
         if let gmail = gmailEngines[accountId] { return try await gmail.fetchBody(messageId: messageId) }
         if let imap = imapEngines[accountId] { return try await imap.fetchBody(messageId: messageId) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.fetchBody(messageId: messageId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.fetchBody(messageId: messageId)
     }
@@ -450,6 +470,7 @@ public actor SyncCoordinator {
     {
         if let gmail = gmailEngines[accountId] { return try await gmail.ensureIdentities(addresses, name: name) }
         if let imap = imapEngines[accountId] { return try await imap.ensureIdentities(addresses, name: name) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.ensureIdentities(addresses, name: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.ensureIdentities(addresses, name: name)
     }
@@ -464,6 +485,9 @@ public actor SyncCoordinator {
         if let imap = imapEngines[accountId] {
             return try await imap.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
         }
+        if let outlook = outlookEngines[accountId] {
+            return try await outlook.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
+        }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.createMailbox(name: name, role: role, parentRemoteId: parentRemoteId, replacing: pending)
     }
@@ -472,6 +496,9 @@ public actor SyncCoordinator {
     public func setMailboxRole(accountId: String, remoteId: String, role: String?) async throws {
         if gmailEngines[accountId] != nil {
             throw JMAPAccountSync.MailboxRefused(reason: "Gmail’s mailboxes can’t change their type.")
+        }
+        if outlookEngines[accountId] != nil {
+            throw JMAPAccountSync.MailboxRefused(reason: "Outlook’s mailboxes keep the type their server gives them.")
         }
         if let imap = imapEngines[accountId] {
             return try await imap.setMailboxRole(remoteId: remoteId, role: role)
@@ -484,6 +511,7 @@ public actor SyncCoordinator {
     public func deleteMailboxes(accountId: String, remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.deleteMailboxes(remoteIds: remoteIds) }
         if let imap = imapEngines[accountId] { return try await imap.deleteMailboxes(remoteIds: remoteIds) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.deleteMailboxes(remoteIds: remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.deleteMailboxes(remoteIds: remoteIds)
     }
@@ -505,6 +533,9 @@ public actor SyncCoordinator {
         if let imap = imapEngines[accountId] {
             return try await imap.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
         }
+        if let outlook = outlookEngines[accountId] {
+            return try await outlook.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
+        }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.importMessage(raw, mailboxRemoteId: mailboxRemoteId, keywords: keywords, receivedAt: receivedAt)
     }
@@ -512,6 +543,7 @@ public actor SyncCoordinator {
     public func restore(accountId: String, remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.restore(remoteIds: remoteIds) }
         if let imap = imapEngines[accountId] { return try await imap.restore(remoteIds: remoteIds) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.restore(remoteIds: remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.restore(remoteIds: remoteIds)
     }
@@ -593,13 +625,16 @@ public actor SyncCoordinator {
     private func make(_ change: QueuedChange, accountId: String) async throws -> QueuedChange? {
         let gmail = gmailEngines[accountId]
         let imap = imapEngines[accountId]
+        let outlook = outlookEngines[accountId]
         let engine = engines[accountId]
-        guard gmail != nil || imap != nil || engine != nil else { throw notLoaded(accountId) }
+        guard gmail != nil || imap != nil || outlook != nil || engine != nil else { throw notLoaded(accountId) }
         func destroy(_ remoteIds: [String]) async throws {
             if let gmail {
                 try await gmail.destroy(remoteIds: remoteIds)
             } else if let imap {
                 try await imap.destroy(remoteIds: remoteIds)
+            } else if let outlook {
+                try await outlook.destroy(remoteIds: remoteIds)
             } else {
                 try await engine!.destroy(remoteIds: remoteIds)
             }
@@ -610,6 +645,8 @@ public actor SyncCoordinator {
                 try await gmail.update(remoteIds: remoteIds, patch: patch)
             } else if let imap {
                 try await imap.update(remoteIds: remoteIds, patch: patch)
+            } else if let outlook {
+                try await outlook.update(remoteIds: remoteIds, patch: patch)
             } else {
                 try await engine!.update(remoteIds: remoteIds, patch: patch)
             }
@@ -681,6 +718,7 @@ public actor SyncCoordinator {
         defer { requestSync(accountId) }
         if let gmail = gmailEngines[accountId] { return try await gmail.send(message, replacingDrafts: replacingDrafts) }
         if let imap = imapEngines[accountId] { return try await imap.send(message, replacingDrafts: replacingDrafts) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.send(message, replacingDrafts: replacingDrafts) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.send(message, replacingDrafts: replacingDrafts)
     }
@@ -690,6 +728,7 @@ public actor SyncCoordinator {
         defer { requestSync(accountId) }
         if let gmail = gmailEngines[accountId] { return try await gmail.saveDraft(message, replacing: old) }
         if let imap = imapEngines[accountId] { return try await imap.saveDraft(message, replacing: old) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.saveDraft(message, replacing: old) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.saveDraft(message, replacing: old)
     }
@@ -697,6 +736,7 @@ public actor SyncCoordinator {
     public func destroyDrafts(accountId: String, _ remoteIds: [String]) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.destroyDrafts(remoteIds) }
         if let imap = imapEngines[accountId] { return try await imap.destroyDrafts(remoteIds) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.destroyDrafts(remoteIds) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.destroyDrafts(remoteIds)
     }
@@ -704,6 +744,7 @@ public actor SyncCoordinator {
     public func loadDraft(accountId: String, remoteId: String) async throws -> SavedDraft {
         if let gmail = gmailEngines[accountId] { return try await gmail.loadDraft(remoteId: remoteId) }
         if let imap = imapEngines[accountId] { return try await imap.loadDraft(remoteId: remoteId) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.loadDraft(remoteId: remoteId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.loadDraft(remoteId: remoteId)
     }
@@ -711,6 +752,7 @@ public actor SyncCoordinator {
     public func renameMailbox(accountId: String, remoteId: String, to name: String) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.renameMailbox(remoteId: remoteId, to: name) }
         if let imap = imapEngines[accountId] { return try await imap.renameMailbox(remoteId: remoteId, to: name) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.renameMailbox(remoteId: remoteId, to: name) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.renameMailbox(remoteId: remoteId, to: name)
     }
@@ -724,6 +766,7 @@ public actor SyncCoordinator {
     public func redirect(accountId: String, remoteId: String, to recipients: [String], identityId: String, mailFrom: String) async throws {
         if let gmail = gmailEngines[accountId] { return try await gmail.redirect(remoteId: remoteId, to: recipients, mailFrom: mailFrom) }
         if let imap = imapEngines[accountId] { return try await imap.redirect(remoteId: remoteId, to: recipients, mailFrom: mailFrom) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.redirect(remoteId: remoteId, to: recipients, mailFrom: mailFrom) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         try await engine.redirect(remoteId: remoteId, to: recipients, identityId: identityId, mailFrom: mailFrom)
     }
@@ -731,6 +774,7 @@ public actor SyncCoordinator {
     public func replyHeaders(accountId: String, remoteId: String) async throws -> (inReplyTo: [String], references: [String]) {
         if let gmail = gmailEngines[accountId] { return try await gmail.replyHeaders(remoteId: remoteId) }
         if let imap = imapEngines[accountId] { return try await imap.replyHeaders(remoteId: remoteId) }
+        if let outlook = outlookEngines[accountId] { return try await outlook.replyHeaders(remoteId: remoteId) }
         guard let engine = engines[accountId] else { throw notLoaded(accountId) }
         return try await engine.replyHeaders(remoteId: remoteId)
     }
@@ -739,6 +783,7 @@ public actor SyncCoordinator {
 
     private func register(_ account: AccountRecord, push: Bool) {
         if account.isGmail { return registerGmail(account, poll: push) }
+        if account.isOutlookGraph { return registerOutlook(account, poll: push) }
         if account.isIMAP { return registerIMAP(account, poll: push) }
         do {
             let engine = try JMAPAccountSync(
@@ -748,6 +793,31 @@ public actor SyncCoordinator {
         } catch {
             update(account.id, failure: error)
         }
+    }
+
+    private func registerOutlook(_ account: AccountRecord, poll: Bool) {
+        let engine: OutlookAccountSync
+        do {
+            engine = OutlookAccountSync(account: account, tokens: try outlookTokens(account), store: store, urlSession: urlSession)
+            outlookEngines[account.id] = engine
+        } catch {
+            return update(account.id, failure: error)
+        }
+        guard !staysOffline(account.id), poll else { return }
+        outlookPollTasks[account.id]?.cancel()
+        outlookPollTasks[account.id] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.mmjSleep(for: .seconds(5))
+                await self?.checkOutlookIfDue(account.id)
+            }
+        }
+    }
+
+    private var outlookInterval: CompatDuration { recentlyInUse ? outlookActivePollInterval : outlookPollInterval }
+
+    private func checkOutlookIfDue(_ accountId: String) {
+        guard let last = lastOutlookCheck[accountId] else { return requestSync(accountId) }
+        if MonotonicClock.now - last >= outlookInterval { requestSync(accountId) }
     }
 
     private func registerIMAP(_ account: AccountRecord, poll: Bool) {
@@ -828,6 +898,7 @@ public actor SyncCoordinator {
             if !inUse, wasAway {
                 for id in gmailEngines.keys { requestSync(id) }
                 for id in imapEngines.keys { requestSync(id) }
+                for id in outlookEngines.keys { requestSync(id) }
                 lastLooked.removeAll()
             }
             inUse = true
@@ -926,6 +997,41 @@ public actor SyncCoordinator {
                 }
                 continue
             }
+            if let outlook = outlookEngines[accountId] {
+                let isInitial = (try? await outlook.isInitialSync()) == true
+                let slots = isInitial ? outlookFullSyncLimiter : limiter
+                await slots.acquire()
+                lastOutlookCheck[accountId] = .now
+                let spinner = Task { [weak self] in
+                    try? await Task.mmjSleep(for: .seconds(1.5))
+                    if !Task.isCancelled { await self?.showSyncing(accountId) }
+                }
+                defer { spinner.cancel() }
+                var arrived: [String] = []
+                var succeeded = false
+                do {
+                    try await flushQueue(accountId)
+                    let result = try await outlook.sync { [weak self] downloaded, total in
+                        await self?.reportHeaders(accountId, downloaded: downloaded, total: total)
+                    }
+                    endHeaders(accountId)
+                    update(accountId, .idle, success: true)
+                    arrived = result.arrived
+                    succeeded = true
+                } catch {
+                    endHeaders(accountId)
+                    update(accountId, failure: error)
+                }
+                await slots.release()
+                if succeeded {
+                    for batch in arrived.chunked(25).map(Array.init) {
+                        try? await outlook.fetchBodies(remoteIds: batch)
+                        onArrived(accountId, batch)
+                    }
+                    startDownloads(accountId)
+                }
+                continue
+            }
             guard let engine = engines[accountId] else { break }
             let isInitial = (try? store.syncState(accountId: accountId, type: "Email")) == nil
             let jmapSlots = isInitial ? jmapFullSyncLimiter : limiter
@@ -1007,6 +1113,10 @@ public actor SyncCoordinator {
         } else if let imap = imapEngines[accountId] {
             downloadTasks[accountId] = Task {
                 await downloadLoop(accountId, name: imap.account.name) { try await imap.downloadNextBatch() }
+            }
+        } else if let outlook = outlookEngines[accountId] {
+            downloadTasks[accountId] = Task {
+                await downloadLoop(accountId, name: outlook.account.name) { try await outlook.downloadNextBatch() }
             }
         } else if let engine = engines[accountId] {
             downloadTasks[accountId] = Task {
@@ -1170,7 +1280,8 @@ public actor SyncCoordinator {
     }
 
     private func update(_ accountId: String, failure error: Error) {
-        let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name ?? imapEngines[accountId]?.account.name ?? accountId
+        let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name
+            ?? imapEngines[accountId]?.account.name ?? outlookEngines[accountId]?.account.name ?? accountId
         syncLog.error("Sync failed for \(name, privacy: .public): \(ErrorText.technical(error), privacy: .public)")
         if error as? GoogleOAuthError == .signInExpired
             || error as? YahooOAuthError == .signInExpired

@@ -10,6 +10,7 @@ public enum ErrorText {
         if let jmap = error as? JMAPError { return friendly(jmap) }
         if let imap = error as? IMAPError { return friendly(imap) }
         if let smtp = error as? SMTPError { return friendly(smtp) }
+        if let graph = error as? OutlookGraphError { return friendly(graph) }
         if let method = error as? JMAPMethodError {
             return "The server refused the request (\(method.type))."
         }
@@ -32,6 +33,8 @@ public enum ErrorText {
     /// temporarily unavailable), so the same request may work later, as opposed to being refused.
     public static func isUnreachable(_ error: Error) -> Bool {
         if case JMAPError.http(let status, _, _) = error { return [502, 503, 504].contains(status) }
+        if case OutlookGraphError.http(let status, _) = error { return [429, 502, 503, 504].contains(status) }
+        if case OutlookGraphError.rateLimited = error { return true }
         if case IMAPError.closed = error { return true }
         if case SMTPError.closed = error { return true }
         let ns = error as NSError
@@ -125,6 +128,27 @@ public enum ErrorText {
             return "The outgoing mail server refused the message (\(code) \(why))."
         case .closed:
             return "The connection to the outgoing mail server was lost."
+        }
+    }
+
+    private static func friendly(_ error: OutlookGraphError) -> String {
+        switch error {
+        case .http(401, _):
+            return "Microsoft needs you to sign in to this account again."
+        case .http(403, _):
+            return "Microsoft denied access to this mailbox. Check that Mail.ReadWrite and Mail.Send are enabled in your app registration and sign in again."
+        case .http(let status, _) where status >= 500:
+            return "Microsoft’s mail service had a temporary problem (HTTP \(status)). Try again later."
+        case .http(let status, let detail):
+            return detail.isEmpty ? "Microsoft returned an error (HTTP \(status))." : "Microsoft refused the request (\(detail))."
+        case .rateLimited:
+            return "Microsoft temporarily rate-limited requests. Sync will retry automatically."
+        case .deltaExpired:
+            return "Microsoft’s sync state expired; MailMateJ will refresh the folder automatically."
+        case .notFound:
+            return "That item no longer exists on Outlook."
+        case .invalidResponse(let what):
+            return "Microsoft’s reply couldn’t be read (\(what))."
         }
     }
 }

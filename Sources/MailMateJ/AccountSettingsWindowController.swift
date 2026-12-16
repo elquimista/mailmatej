@@ -761,7 +761,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private func addOutlookOAuth() {
         let draft = AccountDraft(
             name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
-            sessionURL: IMAPAccountConfig.outlook.sessionURL, username: "", authKind: .bearer,
+            sessionURL: URL(string: "https://graph.microsoft.com/v1.0/me")!, username: "", authKind: .bearer,
             secret: "", fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
             emailAddresses: formattedEmailAddresses)
         isAdding = true

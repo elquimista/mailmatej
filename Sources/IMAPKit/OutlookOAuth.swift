@@ -64,11 +64,11 @@ public enum OutlookOAuthError: LocalizedError, Equatable, Sendable {
 }
 
 /// Microsoft identity platform OAuth 2.0 Authorization Code flow with PKCE (`S256`) for native macOS apps
-/// (`mailmatej://oauth/outlook`), authenticating Outlook.com and Microsoft 365 IMAP/SMTP via SASL `XOAUTH2`.
+/// (`mailmatej://oauth/outlook`), authenticating Outlook.com and Microsoft 365 via Microsoft Graph API.
 public enum OutlookOAuth {
-    /// Required Microsoft scopes for IMAP + SMTP XOAUTH2 + refresh token + OpenID identity.
+    /// Required Microsoft Graph delegated scopes for mail sync, raw MIME download, drafts, sending, and refresh tokens.
     public static let mailScope =
-        "offline_access openid email https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+        "offline_access openid email User.Read Mail.ReadWrite Mail.Send"
 
     public struct Tokens: Sendable, Equatable {
         public var refreshToken: String

@@ -10,15 +10,18 @@ public struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendab
     public static let jmapKind = "jmap"
     /// `kind` of a Gmail account (signed in with Google; its keychain secret is the refresh token).
     public static let gmailKind = "gmail"
-    /// `kind` of an IMAP + SMTP account (Yahoo Mail and standard IMAP servers).
+    /// `kind` of an Outlook / Microsoft 365 account (signed in with Microsoft Graph; keychain secret is refresh token).
+    public static let outlookKind = "outlook"
+    /// `kind` of an IMAP + SMTP account (Yahoo, AOL, iCloud, and standard IMAP servers).
     public static let imapKind = "imap"
 
     public var isJMAP: Bool { kind == Self.jmapKind }
     public var isGmail: Bool { kind == Self.gmailKind }
+    public var isOutlookGraph: Bool { kind == Self.outlookKind }
     public var isIMAP: Bool { kind == Self.imapKind }
     public var isYahoo: Bool { isIMAP && imapConfig?.isYahoo == true }
     public var isAOL: Bool { isIMAP && imapConfig?.isAOL == true }
-    public var isOutlook: Bool { isIMAP && imapConfig?.isOutlook == true }
+    public var isOutlook: Bool { isOutlookGraph || (isIMAP && imapConfig?.isOutlook == true) }
     public var isICloud: Bool { isIMAP && imapConfig?.isICloud == true }
     public var usesYahooOAuth: Bool { (isYahoo || isAOL) && authKind == .bearer }
     public var usesOutlookOAuth: Bool { isOutlook && authKind == .bearer }

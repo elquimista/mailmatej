@@ -320,8 +320,9 @@ import Testing
         #expect(query["code_challenge"] == "ch99")
         #expect(query["code_challenge_method"] == "S256")
         #expect(query["login_hint"] == "alice@outlook.com")
-        #expect(query["scope"]?.contains("https://outlook.office.com/IMAP.AccessAsUser.All") == true)
-        #expect(query["scope"]?.contains("https://outlook.office.com/SMTP.Send") == true)
+        #expect(query["scope"]?.contains("Mail.ReadWrite") == true)
+        #expect(query["scope"]?.contains("Mail.Send") == true)
+        #expect(query["scope"]?.contains("offline_access") == true)
 
         let okCallback = URL(string: "mailmatej://oauth/outlook?code=ms_code&state=st99")!
         #expect(try OutlookOAuth.parseCallback(okCallback, expectedState: "st99") == "ms_code")

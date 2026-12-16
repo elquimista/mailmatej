@@ -364,23 +364,29 @@ final class AppModel {
         let tokens = try await OutlookOAuth.authorize(client: client, loginHint: loginHint) { url in
             Task { @MainActor in NSWorkspace.shared.open(url) }
         }
-        guard let email = (tokens.email ?? loginHint?.lowercased()), !email.isEmpty else {
+        var email = tokens.email
+        if email == nil {
+            let source = OutlookTokenSource(
+                client: client.resolved(forEmail: loginHint), refreshToken: tokens.refreshToken,
+                accessToken: tokens.accessToken, expiry: tokens.expiry)
+            email = try? await OutlookGraphClient(tokens: source).profile().email
+        }
+        guard let resolved = (email ?? loginHint?.lowercased()), !resolved.isEmpty else {
             throw OutlookError.noEmail
         }
-        return (tokens, email)
+        return (tokens, resolved)
     }
 
-    /// Adds an Outlook / Microsoft 365 account using Microsoft OAuth 2.0 (`XOAUTH2` over IMAP/SMTP).
+    /// Adds an Outlook / Microsoft 365 account using Microsoft Graph API + OAuth 2.0 (PKCE).
     @discardableResult
     func addOutlookOAuthAccount(_ draft: AccountDraft, loginHint: String?) async throws -> AccountRecord {
         let (tokens, email) = try await signInWithOutlook(loginHint: loginHint)
         if try store.accounts().contains(where: { $0.isOutlook && $0.username.lowercased() == email }) {
             throw OutlookError.alreadyAdded(email)
         }
-        let config = IMAPAccountConfig.outlook
         let record = AccountRecord(
-            name: draft.name.isEmpty ? email : draft.name, kind: AccountRecord.imapKind,
-            sessionURL: config.sessionURL.absoluteString, username: email, authKind: .bearer,
+            name: draft.name.isEmpty ? email : draft.name, kind: AccountRecord.outlookKind,
+            sessionURL: "https://graph.microsoft.com/v1.0/me", username: email, authKind: .bearer,
             remoteAccountId: email, fullName: draft.fullName,
             emailAddresses: draft.emailAddresses.isEmpty ? email : draft.emailAddresses)
         try Keychain.set(tokens.refreshToken, account: record.id)
@@ -393,10 +399,15 @@ final class AppModel {
 
     /// Re-authorizes an existing Outlook OAuth account (Take Online after expired/revoked refresh token).
     func signInToOutlookAgain(accountId: String) async throws {
-        guard let account = try store.account(id: accountId), account.usesOutlookOAuth else { return }
+        guard var account = try store.account(id: accountId), account.usesOutlookOAuth else { return }
         let (tokens, email) = try await signInWithOutlook(loginHint: account.username)
         guard email == account.username.lowercased() else {
             throw OutlookError.otherAccount(signedIn: email, expected: account.username)
+        }
+        if !account.isOutlookGraph {
+            account.kind = AccountRecord.outlookKind
+            account.sessionURL = "https://graph.microsoft.com/v1.0/me"
+            try store.save(account)
         }
         try Keychain.set(tokens.refreshToken, account: account.id)
         Self.cacheInitialAccessToken(tokens.accessToken, expiry: tokens.expiry, for: account.id)
@@ -562,7 +573,7 @@ final class AppModel {
     }
 
     func updateAccount(_ old: AccountRecord, with draft: AccountDraft) async throws {
-        if old.isGmail {  // Only the local details change: the sign-in stays.
+        if old.isGmail || old.isOutlookGraph {  // Only the local details change: the sign-in stays.
             var record = old
             record.name = draft.name.isEmpty ? old.name : draft.name
             record.fullName = draft.fullName
