@@ -314,8 +314,8 @@ enum MailboxSymbols {
     static let network = "mailmatej.network"
     /// Each one's size in the sidebar, in points square (see `sourceImage`), and how it's drawn.
     private static let drawings: [String: (size: CGFloat, draw: @Sendable (CGFloat) -> Void)] = [
-        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (12, drawYahoo),
-        aol: (12, drawAOL), outlook: (13, drawOutlook), icloud: (13, drawICloud), network: (13, drawNetwork),
+        gmail: (12, drawG), fastmail: (13, drawFastmail), yahoo: (13, drawYahoo),
+        aol: (13, drawAOL), outlook: (13, drawOutlook), icloud: (13, drawICloud), network: (13, drawNetwork),
     ]
     static var drawn: Set<String> { Set(drawings.keys) }
 
@@ -445,66 +445,137 @@ enum MailboxSymbols {
         NSBezierPath(ovalIn: NSRect(x: size * 0.86 - dotR, y: size * 0.18 - dotR, width: dotR * 2, height: dotR * 2)).fill()
     }
 
-    /// Outlook's mark: a monochrome envelope with the overlapping rounded-square 'O' badge on the left.
+    /// Outlook's modern mark: a letter card rising out of a wide landscape envelope with the overlapping
+    /// square 'O' badge on the bottom-left.
     private static func drawOutlook(_ size: CGFloat) {
         NSColor.black.set()
-        let stroke = max(1, size * 0.085)
-        let envRect = NSRect(x: size * 0.28, y: size * 0.14, width: size * 0.68 - stroke / 2, height: size * 0.72)
-        let env = NSBezierPath(roundedRect: envRect, xRadius: size * 0.09, yRadius: size * 0.09)
+        let stroke = max(1, size * 0.078)
+        let cardRect = NSRect(x: size * 0.26, y: size * 0.44, width: size * 0.62, height: size * 0.46)
+        let card = NSBezierPath(roundedRect: cardRect, xRadius: size * 0.07, yRadius: size * 0.07)
+        card.lineWidth = stroke
+        card.stroke()
+
+        let envRect = NSRect(x: size * 0.20, y: size * 0.08, width: size * 0.76 - stroke / 2, height: size * 0.52)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            NSBezierPath(roundedRect: envRect, xRadius: size * 0.08, yRadius: size * 0.08).fill()
+            ctx.restoreGState()
+        }
+        let env = NSBezierPath(roundedRect: envRect, xRadius: size * 0.08, yRadius: size * 0.08)
         env.lineWidth = stroke
         env.stroke()
+
         let flap = NSBezierPath()
-        flap.lineWidth = max(1, size * 0.075)
+        flap.lineWidth = max(1, size * 0.072)
         flap.lineCapStyle = .round
         flap.lineJoinStyle = .round
-        flap.move(to: NSPoint(x: envRect.minX + size * 0.04, y: envRect.maxY - size * 0.05))
-        flap.line(to: NSPoint(x: size * 0.60, y: envRect.midY))
-        flap.line(to: NSPoint(x: envRect.maxX - size * 0.04, y: envRect.maxY - size * 0.05))
+        flap.move(to: NSPoint(x: envRect.minX + size * 0.03, y: envRect.maxY - size * 0.03))
+        flap.line(to: NSPoint(x: envRect.midX + size * 0.02, y: envRect.midY - size * 0.02))
+        flap.line(to: NSPoint(x: envRect.maxX - size * 0.03, y: envRect.maxY - size * 0.03))
         flap.stroke()
 
-        // Solid rounded-square badge on the left with a crisp 'O' punched out via even-odd fill.
-        let badgeRect = NSRect(x: size * 0.03, y: size * 0.22, width: size * 0.56, height: size * 0.56)
-        let badge = NSBezierPath(roundedRect: badgeRect, xRadius: size * 0.10, yRadius: size * 0.10)
-        let outerO = badgeRect.insetBy(dx: size * 0.115, dy: size * 0.105)
-        let innerO = outerO.insetBy(dx: size * 0.095, dy: size * 0.095)
+        // Solid square 'O' badge on the bottom-left with a crisp circular 'O' punched out via even-odd fill.
+        let badgeSize = size * 0.52
+        let badgeRect = NSRect(x: size * 0.01, y: size * 0.16, width: badgeSize, height: badgeSize)
+        let badge = NSBezierPath(roundedRect: badgeRect, xRadius: size * 0.09, yRadius: size * 0.09)
+        let outerO = badgeRect.insetBy(dx: badgeSize * 0.20, dy: badgeSize * 0.19)
+        let innerO = outerO.insetBy(dx: badgeSize * 0.17, dy: badgeSize * 0.17)
         badge.appendOval(in: outerO)
         badge.appendOval(in: innerO)
         badge.windingRule = .evenOdd
-        // Clear behind the badge so the envelope stroke doesn't bleed through the 'O' cutout.
         if let ctx = NSGraphicsContext.current?.cgContext {
             ctx.saveGState()
             ctx.setBlendMode(.clear)
             NSBezierPath(
-                roundedRect: badgeRect.insetBy(dx: -size * 0.045, dy: -size * 0.045),
-                xRadius: size * 0.12, yRadius: size * 0.12
+                roundedRect: badgeRect.insetBy(dx: -size * 0.04, dy: -size * 0.04),
+                xRadius: size * 0.11, yRadius: size * 0.11
             ).fill()
             ctx.restoreGState()
         }
         badge.fill()
     }
 
-    /// iCloud's Apple logo mark, aspect-fit strictly inside `size` so it never clips on any macOS
-    /// version (`applelogo` is available since macOS 11 / Monterey; `apple.logo` since macOS 13).
-    private static func drawICloud(_ size: CGFloat) {
-        let base = NSImage(systemSymbolName: "apple.logo", accessibilityDescription: nil)
-            ?? NSImage(systemSymbolName: "applelogo", accessibilityDescription: nil)
-        guard let symbol = base?.withSymbolConfiguration(.init(pointSize: size * 1.2, weight: .regular))
-        else { return }
-        let s = symbol.size
-        let fit = min(size / max(s.width, 1), size / max(s.height, 1))
-        let w = s.width * fit, h = s.height * fit
-        symbol.draw(in: NSRect(x: (size - w) / 2, y: (size - h) / 2, width: w, height: h))
+    /// Cached normalized visible-ink bounding box (0...1 of symbol size) so SF Symbols' built-in
+    /// transparent padding is trimmed consistently across macOS 12–15+ without re-measuring on every draw.
+    private static let sfInkBoundsCache = Locked<[String: CGRect]>([:])
+
+    private static func normalizedInkBounds(for symbolName: String, weight: NSFont.Weight) -> CGRect {
+        let key = "\(symbolName):\(weight.rawValue)"
+        if let cached = sfInkBoundsCache.withLock({ $0[key] }) { return cached }
+        guard let sample = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 32, weight: weight))
+        else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let pxW = max(1, Int(ceil(sample.size.width * 2)))
+        let pxH = max(1, Int(ceil(sample.size.height * 2)))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        rep.size = sample.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        sample.draw(in: NSRect(origin: .zero, size: sample.size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        var minX = pxW, maxX = -1, minY = pxH, maxY = -1
+        for y in 0..<pxH {
+            for x in 0..<pxW where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.08 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        let normalized: CGRect =
+            if maxX >= minX, maxY >= minY {
+                CGRect(
+                    x: CGFloat(minX) / CGFloat(pxW),
+                    y: CGFloat(pxH - 1 - maxY) / CGFloat(pxH),
+                    width: CGFloat(maxX - minX + 1) / CGFloat(pxW),
+                    height: CGFloat(maxY - minY + 1) / CGFloat(pxH))
+            } else {
+                CGRect(x: 0, y: 0, width: 1, height: 1)
+            }
+        sfInkBoundsCache.withLock { $0[key] = normalized }
+        return normalized
     }
 
-    /// SF's network globe, aspect-fit strictly inside `size` so its outline never clips on any macOS version.
-    private static func drawNetwork(_ size: CGFloat) {
-        guard let symbol = NSImage(systemSymbolName: "network", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: size, weight: .regular))
+    /// Draws an SF Symbol scaled uniformly by its tight visible ink bounds to `target` inside `size × size`.
+    private static func drawTightSF(_ names: [String], size: CGFloat, target: CGFloat, weight: NSFont.Weight = .regular) {
+        var resolvedName: String?
+        var base: NSImage?
+        for name in names {
+            if let found = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
+                resolvedName = name
+                base = found
+                break
+            }
+        }
+        guard let name = resolvedName,
+            let symbol = base?.withSymbolConfiguration(.init(pointSize: size * 1.3, weight: weight))
         else { return }
-        let s = symbol.size
-        let fit = min(size / max(s.width, 1), size / max(s.height, 1))
-        let w = s.width * fit, h = s.height * fit
-        symbol.draw(in: NSRect(x: (size - w) / 2, y: (size - h) / 2, width: w, height: h))
+        let norm = normalizedInkBounds(for: name, weight: weight)
+        let inkW = symbol.size.width * norm.width
+        let inkH = symbol.size.height * norm.height
+        let scale = min(target / max(inkW, 1), target / max(inkH, 1))
+        let drawW = symbol.size.width * scale
+        let drawH = symbol.size.height * scale
+        let originX = (size - inkW * scale) / 2 - symbol.size.width * norm.minX * scale
+        let originY = (size - inkH * scale) / 2 - symbol.size.height * norm.minY * scale
+        symbol.draw(in: NSRect(x: originX, y: originY, width: drawW, height: drawH))
+    }
+
+    /// iCloud's Apple logo mark, trimmed of SF Symbols' transparent padding so its optical size matches
+    /// Gmail and Fastmail across macOS 12 Monterey (`applelogo`) through macOS 15+ (`apple.logo`).
+    private static func drawICloud(_ size: CGFloat) {
+        drawTightSF(["apple.logo", "applelogo"], size: size, target: size * 0.98)
+    }
+
+    /// SF's network globe, trimmed of transparent padding to match Fastmail's 13 pt ring without clipping.
+    private static func drawNetwork(_ size: CGFloat) {
+        drawTightSF(["network"], size: size, target: size * 0.96)
     }
 
     private static let symbolsCache = Locked<[String: String]?>(nil)
