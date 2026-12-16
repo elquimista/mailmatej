@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MailMateJ Privacy Policy</title>
-<meta name="description" content="How MailMateJ handles your mail and your Google, Yahoo, iCloud, and other email account data.">
+<meta name="description" content="How MailMateJ handles your mail and your Google, Microsoft, Yahoo, AOL, iCloud, and other email account data.">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
@@ -44,7 +44,7 @@
         Back to MailMateJ
       </a>
       <h1>Privacy policy</h1>
-      <p class="doc-meta">Effective December 15, 2026</p>
+      <p class="doc-meta">Effective December 16, 2026</p>
     </div>
   </div>
 
@@ -63,12 +63,19 @@
           (the <code>https://mail.google.com/</code> scope). With it, MailMateJ reads your messages,
           labels and settings, and changes them only when you act: marking, flagging, moving, labeling,
           archiving or deleting messages, and sending and saving the mail you write.</p>
-        <p>When you add a Yahoo Mail account, MailMateJ connects directly to Yahoo's IMAP
-          (<code>imap.mail.yahoo.com</code>) and SMTP (<code>smtp.mail.yahoo.com</code>) servers using
-          Yahoo OAuth (<code>mail-r</code> / <code>mail-w</code>) or an App Password. It accesses only
-          your email — never Yahoo Contacts or Calendar — to display and search your mail locally and to
+        <p>When you add an Outlook or Microsoft 365 account, you sign in with Microsoft using OAuth 2.0
+          (<code>User.Read</code>, <code>Mail.ReadWrite</code>, <code>Mail.Send</code>, and
+          <code>offline_access</code>) and MailMateJ connects directly to Microsoft Graph
+          (<code>graph.microsoft.com</code>). It accesses only your profile address and email — never
+          Microsoft Contacts, Calendar, or OneDrive — to display and search your mail locally and to
           apply actions you take (marking, flagging, moving, archiving, deleting, saving drafts, and
           sending messages).</p>
+        <p>When you add a Yahoo Mail or AOL Mail account, MailMateJ connects directly to Yahoo's or AOL's
+          IMAP (<code>imap.mail.yahoo.com</code> / <code>imap.aol.com</code>) and SMTP
+          (<code>smtp.mail.yahoo.com</code> / <code>smtp.aol.com</code>) servers — or custom endpoints
+          you configure — using Yahoo OAuth (<code>mail-r</code> / <code>mail-w</code>) or an App
+          Password. It accesses only your email — never Yahoo or AOL Contacts or Calendar — to display
+          and search your mail locally and to apply actions you take.</p>
         <p>For iCloud Mail (<code>imap.mail.me.com</code> and <code>smtp.mail.me.com</code>) and other
           JMAP and IMAP accounts, MailMateJ uses the server address, user name and password, App-Specific
           Password, or token you enter.</p>
@@ -79,11 +86,11 @@
         <ul>
           <li>Your messages, and what MailMateJ needs to show and search them, are stored on your Mac, in
             MailMateJ's folder in your user Library.</li>
-          <li>Your sign-ins (passwords, App Passwords, and Google or Yahoo OAuth tokens) are stored in
-            your Mac's keychain.</li>
-          <li>MailMateJ connects only to Google's and Yahoo's mail and sign-in services and to the mail
-            servers you add. Pictures and other remote content in messages load only when you allow
-            them.</li>
+          <li>Your sign-ins (passwords, App Passwords, and Google, Microsoft, or Yahoo OAuth tokens) are
+            stored in your Mac's keychain.</li>
+          <li>MailMateJ connects only to Google's, Microsoft's, and Yahoo's mail and sign-in services and
+            to the mail servers you add. Pictures and other remote content in messages load only when you
+            allow them.</li>
         </ul>
       </section>
 
@@ -107,18 +114,28 @@
       </section>
 
       <section class="doc-section">
-        <h2>Yahoo user data</h2>
-        <p>Yahoo Mail data accessed through Yahoo's IMAP and SMTP services is used solely to provide
+        <h2>Microsoft user data</h2>
+        <p>Outlook and Microsoft 365 data accessed through Microsoft Graph is used solely to provide
           MailMateJ's email client features locally on your Mac. It is never transmitted to any developer
           or third-party server, never scanned for advertising, targeting, monetization, or AI training,
           and never read by people.</p>
       </section>
 
       <section class="doc-section">
+        <h2>Yahoo &amp; AOL user data</h2>
+        <p>Yahoo Mail and AOL Mail data accessed through their IMAP and SMTP services is used solely to
+          provide MailMateJ's email client features locally on your Mac. It is never transmitted to any
+          developer or third-party server, never scanned for advertising, targeting, monetization, or AI
+          training, and never read by people.</p>
+      </section>
+
+      <section class="doc-section">
         <h2>Removing your data</h2>
         <p>Removing an account in MailMateJ deletes its stored mail and sign-in from your Mac. Deleting
           the app's folder removes everything. To withdraw MailMateJ's access at any time, remove it in
-          your <a href="https://myaccount.google.com/permissions">Google Account permissions</a> or
+          your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>,
+          <a href="https://account.live.com/consent/Manage">Microsoft Account app permissions</a> (or
+          <a href="https://myapplications.microsoft.com/">My Apps</a> for Microsoft 365), or
           <a href="https://login.yahoo.com/myaccount/security/">Yahoo Account Security</a>.</p>
       </section>
 
@@ -136,7 +153,7 @@
     <div class="footer-inner">
       <div class="footer-left">
         <img src="assets/app-icon.png" alt="" width="24" height="24">
-        <span><strong>MailMateJ</strong> · Native macOS mail for JMAP, Gmail, iCloud, Yahoo &amp; IMAP</span>
+        <span><strong>MailMateJ</strong> · Native macOS mail for JMAP, Gmail, Outlook, iCloud, Yahoo, AOL &amp; IMAP</span>
       </div>
       <div class="footer-links">
         <a href="./">Home</a>
