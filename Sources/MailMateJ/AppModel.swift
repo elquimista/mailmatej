@@ -76,6 +76,7 @@ final class AppModel {
             store: store,
             credentials: Self.credentials(for:),
             googleTokens: Self.googleTokens(for:),
+            yahooTokens: Self.yahooTokens(for:),
             onStatus: { status in
                 Task { @MainActor in AppModel.shared?.statusChanged(status) }
             },
@@ -207,6 +208,104 @@ final class AppModel {
         return record
     }
 
+    // MARK: Yahoo OAuth
+
+    /// The Yahoo OAuth client baked into the app at build time (see scripts/bundle.sh); in debug builds
+    /// `MMJ_YAHOO_OAUTH_JSON` can point at `yahoo-oauth-client.json` instead.
+    nonisolated static var yahooClient: YahooClient? {
+        #if DEBUG
+            if let path = ProcessInfo.processInfo.environment["MMJ_YAHOO_OAUTH_JSON"],
+                let data = FileManager.default.contents(atPath: path)
+            {
+                return YahooClient(json: data)
+            }
+        #endif
+        guard let id = Bundle.main.object(forInfoDictionaryKey: "MMJYahooClientID") as? String, !id.isEmpty else { return nil }
+        let secret = (Bundle.main.object(forInfoDictionaryKey: "MMJYahooClientSecret") as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let redirect = (Bundle.main.object(forInfoDictionaryKey: "MMJYahooRedirectURI") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? YahooClient.defaultRedirectURI
+        return YahooClient(id: id, secret: secret, redirectURI: redirect)
+    }
+
+    enum YahooError: LocalizedError {
+        case noClient
+        case noEmail
+        case alreadyAdded(String)
+        case otherAccount(signedIn: String, expected: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .noClient:
+                "This build has no Yahoo sign-in set up. Put your Yahoo OAuth client JSON at "
+                    + "yahoo-oauth-client.json in the project and build again, or use an App Password instead."
+            case .noEmail:
+                "Yahoo didn’t return an email address for this sign-in. Enter your Yahoo address in Email Address(es) and try again."
+            case .alreadyAdded(let email): "\(email) is already added."
+            case .otherAccount(let signedIn, let expected):
+                "You signed in to \(signedIn), not \(expected). Sign in again and choose \(expected)."
+            }
+        }
+    }
+
+    private func signInWithYahoo(loginHint: String?) async throws -> (tokens: YahooOAuth.Tokens, email: String) {
+        guard let client = Self.yahooClient else { throw YahooError.noClient }
+        #if DEBUG
+            if ProcessInfo.processInfo.environment["MMJ_DEBUG_NO_BROWSER"] != nil {
+                NSLog("MMJ yahoo sign-in: would open Yahoo's sign-in for \(loginHint ?? "-")")
+                throw YahooOAuthError.cancelled
+            }
+        #endif
+        let tokens = try await YahooOAuth.authorize(client: client, loginHint: loginHint) { url in
+            Task { @MainActor in NSWorkspace.shared.open(url) }
+        }
+        guard let email = (tokens.email ?? loginHint?.lowercased()), !email.isEmpty else {
+            throw YahooError.noEmail
+        }
+        return (tokens, email)
+    }
+
+    /// Adds a Yahoo Mail account using Yahoo OAuth 2.0 (`OAUTHBEARER` over IMAP/SMTP).
+    @discardableResult
+    func addYahooOAuthAccount(_ draft: AccountDraft, loginHint: String?) async throws -> AccountRecord {
+        let (tokens, email) = try await signInWithYahoo(loginHint: loginHint)
+        if try store.accounts().contains(where: { $0.isYahoo && $0.username.lowercased() == email }) {
+            throw YahooError.alreadyAdded(email)
+        }
+        let config = IMAPAccountConfig.yahoo
+        let record = AccountRecord(
+            name: draft.name.isEmpty ? email : draft.name, kind: AccountRecord.imapKind,
+            sessionURL: config.sessionURL.absoluteString, username: email, authKind: .bearer,
+            remoteAccountId: email, fullName: draft.fullName,
+            emailAddresses: draft.emailAddresses.isEmpty ? email : draft.emailAddresses)
+        try Keychain.set(tokens.refreshToken, account: record.id)
+        try store.save(record)
+        refreshNow()
+        await coordinator.addAccount(record)
+        return record
+    }
+
+    /// Re-authorizes an existing Yahoo OAuth account (Take Online after expired/revoked refresh token).
+    func signInToYahooAgain(accountId: String) async throws {
+        guard let account = try store.account(id: accountId), account.isYahoo, account.authKind == .bearer else { return }
+        let (tokens, email) = try await signInWithYahoo(loginHint: account.username)
+        guard email == account.username.lowercased() else {
+            throw YahooError.otherAccount(signedIn: email, expected: account.username)
+        }
+        try Keychain.set(tokens.refreshToken, account: account.id)
+        await coordinator.takeOnline(account)
+    }
+
+    nonisolated private static func yahooSignInWorks(_ account: AccountRecord) async -> Bool {
+        do {
+            _ = try await yahooTokens(for: account).accessToken()
+            return true
+        } catch YahooOAuthError.signInExpired {
+            return false
+        } catch {
+            return true
+        }
+    }
+
     /// Makes sure the server has a sending identity for each address in the account's Email
     /// Address(es) (named with its Full Name). Returns the ones it refused and why.
     func ensureIdentities(accountId: String) async -> [(email: String, reason: String)] {
@@ -330,6 +429,10 @@ final class AppModel {
         guard let account = try store.account(id: accountId) else { return }
         if needsSignIn(accountId: accountId), account.isGmail { return try await signInToGmailAgain(accountId: accountId) }
         if account.isGmail, await !Self.googleSignInWorks(account) { return try await signInToGmailAgain(accountId: accountId) }
+        if account.isYahoo && account.authKind == .bearer {
+            if needsSignIn(accountId: accountId) { return try await signInToYahooAgain(accountId: accountId) }
+            if await !Self.yahooSignInWorks(account) { return try await signInToYahooAgain(accountId: accountId) }
+        }
         await coordinator.takeOnline(account)
     }
 
@@ -356,6 +459,14 @@ final class AppModel {
             return refreshNow()
         }
         if old.isIMAP {
+            if old.isYahoo && old.authKind == .bearer {
+                var record = old
+                record.name = draft.name.isEmpty ? old.name : draft.name
+                record.fullName = draft.fullName
+                record.emailAddresses = draft.emailAddresses
+                try store.save(record)
+                return refreshNow()
+            }
             var record = old
             record.name = draft.name.isEmpty ? old.name : draft.name
             record.fullName = draft.fullName
@@ -1870,6 +1981,15 @@ final class AppModel {
             if debugExpiredSignIn == account.id { return GoogleTokenSource(client: client, refreshToken: "expired") }
         #endif
         return GoogleTokenSource(client: client, refreshToken: try Keychain.get(account: account.id))
+    }
+
+    /// A Yahoo OAuth account's sign-in: the app's Yahoo client and the account's refresh token.
+    nonisolated private static func yahooTokens(for account: AccountRecord) throws -> YahooTokenSource {
+        guard let client = yahooClient else { throw YahooError.noClient }
+        let accountId = account.id
+        return YahooTokenSource(
+            client: client, refreshToken: try Keychain.get(account: accountId),
+            onRefreshTokenRotated: { rotated in try? Keychain.set(rotated, account: accountId) })
     }
 
     #if DEBUG

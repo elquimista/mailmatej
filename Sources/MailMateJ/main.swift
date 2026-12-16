@@ -1,5 +1,6 @@
 import MailStore
 import AppKit
+import IMAPKit
 import JMAPKit
 import MailSync
 import OSLog
@@ -70,6 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         _ = MainWindowController(model: AppModel.shared)
         launchLog("window built")
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where YahooOAuth.handleCallback(url) {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

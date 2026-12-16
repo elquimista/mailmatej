@@ -80,6 +80,25 @@ if [ -f "$GOOGLE_JSON" ]; then
     echo "warning: $GOOGLE_JSON has no installed.client_id (is it a Desktop app client?)" >&2
   fi
 fi
+# The Yahoo OAuth client for Yahoo Mail (Public Client with PKCE, redirect URI mailmatej://oauth/yahoo):
+# yahoo-oauth-client.json (not in git) or MMJ_YAHOO_OAUTH_JSON: {"client_id": "...", "redirect_uri": "..."}.
+YAHOO_JSON="${MMJ_YAHOO_OAUTH_JSON:-yahoo-oauth-client.json}"
+if [ -f "$YAHOO_JSON" ]; then
+  YAHOO_ID="$(plutil -extract client_id raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.client_id raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
+  YAHOO_SECRET="$(plutil -extract client_secret raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.client_secret raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
+  YAHOO_REDIRECT="$(plutil -extract redirect_uri raw -o - "$YAHOO_JSON" 2>/dev/null || plutil -extract installed.redirect_uri raw -o - "$YAHOO_JSON" 2>/dev/null || true)"
+  if [ -n "$YAHOO_ID" ]; then
+    /usr/libexec/PlistBuddy -c "Add :MMJYahooClientID string $YAHOO_ID" "$APP/Contents/Info.plist"
+    if [ -n "$YAHOO_SECRET" ]; then
+      /usr/libexec/PlistBuddy -c "Add :MMJYahooClientSecret string $YAHOO_SECRET" "$APP/Contents/Info.plist"
+    fi
+    if [ -n "$YAHOO_REDIRECT" ]; then
+      /usr/libexec/PlistBuddy -c "Add :MMJYahooRedirectURI string $YAHOO_REDIRECT" "$APP/Contents/Info.plist"
+    fi
+  else
+    echo "warning: $YAHOO_JSON has no client_id" >&2
+  fi
+fi
 cp "Resources/$ICON.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp -R Resources/Licenses "$APP/Contents/Resources/"  # the open-source libraries' notices (linked from About)
 for bundle in "$BIN"/*.bundle; do

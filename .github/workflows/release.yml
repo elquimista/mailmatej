@@ -9,6 +9,9 @@
 # Gmail: with the GOOGLE_OAUTH_CLIENT_JSON secret (the Google Cloud client file's contents) the app
 # can sign in to Gmail accounts.
 #
+# Yahoo: with the YAHOO_OAUTH_CLIENT_JSON secret ({"client_id": "...", "redirect_uri": "mailmatej://oauth/yahoo"})
+# the app can sign in to Yahoo Mail accounts with OAuth 2.0 (otherwise Yahoo Mail uses App Passwords).
+#
 # Releases & Check for Update: this repository is private, so each release is published only to a
 # public repository that holds releases (the RELEASES_REPOSITORY variable, else this one's name with
 # "-releases"; it needs a first commit, a README, for tags), where the app checks for updates. That
@@ -74,6 +77,16 @@ jobs:
             exit 0
           fi
           printf '%s' "$GOOGLE_OAUTH_CLIENT_JSON" > google-oauth-client.json
+
+      - name: Add the Yahoo sign-in client
+        env:
+          YAHOO_OAUTH_CLIENT_JSON: ${{ secrets.YAHOO_OAUTH_CLIENT_JSON }}
+        run: |
+          if [ -z "$YAHOO_OAUTH_CLIENT_JSON" ]; then
+            echo "::warning::No YAHOO_OAUTH_CLIENT_JSON secret: Yahoo Mail will use App Passwords only."
+            exit 0
+          fi
+          printf '%s' "$YAHOO_OAUTH_CLIENT_JSON" > yahoo-oauth-client.json
 
       - name: Build
         env:

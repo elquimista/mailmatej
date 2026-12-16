@@ -49,6 +49,8 @@ public actor IMAPAccountSync {
     private let store: MailStore
     private let makeIMAP: @Sendable () -> any IMAPSession
     private let makeSMTP: @Sendable () -> any SMTPSession
+    /// Present for Yahoo OAuth accounts so stale access tokens can be invalidated and retried once.
+    private let yahooTokens: YahooTokenSource?
 
     /// Persistent connection reused for sync/mutations (reconnected on drop).
     private var session: (any IMAPSession)?
@@ -90,19 +92,41 @@ public actor IMAPAccountSync {
             smtpAuth = .oauthBearer(email: account.username, token: token, host: config.smtpHost, port: config.smtpPort)
         }
         self.init(
-            account: account, config: config, store: store,
+            account: account, config: config, store: store, yahooTokens: nil,
             makeIMAP: { IMAPClient(host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS, auth: imapAuth) },
             makeSMTP: { SMTPClient(host: config.smtpHost, port: config.smtpPort, useTLS: config.smtpTLS, auth: smtpAuth) })
     }
 
+    /// Initializes a Yahoo Mail account authenticated with Yahoo OAuth 2.0 (`OAUTHBEARER`).
+    public init(account: AccountRecord, yahooTokens: YahooTokenSource, store: MailStore) throws {
+        guard let config = account.imapConfig else {
+            throw IMAPError.malformed("invalid IMAP account configuration")
+        }
+        let email = account.username
+        self.init(
+            account: account, config: config, store: store, yahooTokens: yahooTokens,
+            makeIMAP: {
+                IMAPClient(host: config.imapHost, port: config.imapPort, useTLS: config.imapTLS) {
+                    .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.imapHost, port: config.imapPort)
+                }
+            },
+            makeSMTP: {
+                SMTPClient(host: config.smtpHost, port: config.smtpPort, useTLS: config.smtpTLS) {
+                    .oauthBearer(email: email, token: try await yahooTokens.accessToken(), host: config.smtpHost, port: config.smtpPort)
+                }
+            })
+    }
+
     public init(
         account: AccountRecord, config: IMAPAccountConfig, store: MailStore,
+        yahooTokens: YahooTokenSource? = nil,
         makeIMAP: @escaping @Sendable () -> any IMAPSession,
         makeSMTP: @escaping @Sendable () -> any SMTPSession
     ) {
         self.account = account
         self.config = config
         self.store = store
+        self.yahooTokens = yahooTokens
         self.makeIMAP = makeIMAP
         self.makeSMTP = makeSMTP
     }
@@ -429,6 +453,12 @@ public actor IMAPAccountSync {
                     try await imap.idle(for: 240, timeout: 20, onChange: onChange)
                 }
             } catch IMAPError.signInRefused {
+                if let yahooTokens {
+                    await yahooTokens.invalidate()
+                } else {
+                    authFailed = true
+                }
+            } catch let error as YahooOAuthError where error == .signInExpired {
                 authFailed = true
             } catch {
                 syncLog.notice("IMAP watch for \(self.account.name, privacy: .public) stopped: \(ErrorText.technical(error), privacy: .public)")
@@ -887,8 +917,7 @@ public actor IMAPAccountSync {
             throw SMTPError.refused(code: 554, "no recipients")
         }
         let mailFrom = message.mailFrom ?? message.from.email ?? account.username
-        let smtp = makeSMTP()
-        try await smtp.send(raw, from: mailFrom, to: recipients)
+        try await sendOverSMTP(raw, from: mailFrom, to: recipients)
 
         if !config.autoSavesSent, let sentBox = try store.mailbox(accountId: account.id, role: "sent")?.remoteId {
             do {
@@ -1016,7 +1045,16 @@ public actor IMAPAccountSync {
             "Resent-Message-ID: <\(UUID().uuidString)@\(domain)>",
             OutgoingMIME.addressHeader("Resent-To", recipients.map { EmailAddress(name: nil, email: $0) }),
         ].joined(separator: "\r\n") + "\r\n"
-        try await makeSMTP().send(Data(resent.utf8) + raw, from: mailFrom, to: recipients)
+        try await sendOverSMTP(Data(resent.utf8) + raw, from: mailFrom, to: recipients)
+    }
+
+    private func sendOverSMTP(_ raw: Data, from mailFrom: String, to recipients: [String]) async throws {
+        do {
+            try await makeSMTP().send(raw, from: mailFrom, to: recipients)
+        } catch SMTPError.signInRefused where yahooTokens != nil {
+            await yahooTokens?.invalidate()
+            try await makeSMTP().send(raw, from: mailFrom, to: recipients)
+        }
     }
 
     public func replyHeaders(remoteId: String) async throws -> (inReplyTo: [String], references: [String]) {
@@ -1070,6 +1108,19 @@ public actor IMAPAccountSync {
             let result = try await work(fresh)
             session = fresh
             return result
+        } catch IMAPError.signInRefused where yahooTokens != nil {
+            await fresh.close()
+            await yahooTokens?.invalidate()
+            let retried = makeIMAP()
+            do {
+                try await retried.connect()
+                let result = try await work(retried)
+                session = retried
+                return result
+            } catch {
+                await retried.close()
+                throw error
+            }
         } catch {
             await fresh.close()
             throw error

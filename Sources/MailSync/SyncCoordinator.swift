@@ -49,10 +49,13 @@ public actor SyncCoordinator {
     public typealias CredentialsProvider = @Sendable (AccountRecord) throws -> Credentials
     /// A Gmail account's sign-in (its refresh token and the app's Google client).
     public typealias GoogleTokensProvider = @Sendable (AccountRecord) throws -> GoogleTokenSource
+    /// A Yahoo Mail OAuth account's sign-in (its refresh token and the app's Yahoo client).
+    public typealias YahooTokensProvider = @Sendable (AccountRecord) throws -> YahooTokenSource
 
     private let store: MailStore
     private let credentials: CredentialsProvider
     private let googleTokens: GoogleTokensProvider
+    private let yahooTokens: YahooTokensProvider
     /// New messages of an account, by remote id, after a sync (for rules).
     private let onArrived: @Sendable (String, [String]) -> Void
     private let onStatus: @Sendable (AccountSyncStatus) -> Void
@@ -122,6 +125,7 @@ public actor SyncCoordinator {
     public init(
         store: MailStore, maxConcurrentSyncs: Int = 6, credentials: @escaping CredentialsProvider,
         googleTokens: @escaping GoogleTokensProvider = { _ in throw GoogleOAuthError.signInExpired },
+        yahooTokens: @escaping YahooTokensProvider = { _ in throw YahooOAuthError.signInExpired },
         onStatus: @escaping @Sendable (AccountSyncStatus) -> Void = { _ in },
         onArrived: @escaping @Sendable (_ accountId: String, _ remoteIds: [String]) -> Void = { _, _ in },
         onQueuedChangeRefused: @escaping @Sendable (_ accountId: String, _ error: Error) -> Void = { _, _ in }
@@ -130,6 +134,7 @@ public actor SyncCoordinator {
         self.onQueuedChangeRefused = onQueuedChangeRefused
         self.credentials = credentials
         self.googleTokens = googleTokens
+        self.yahooTokens = yahooTokens
         self.onStatus = onStatus
         self.onArrived = onArrived
         self.limiter = AsyncLimiter(limit: maxConcurrentSyncs)
@@ -351,7 +356,10 @@ public actor SyncCoordinator {
         if state == "user" {
             update(accountId, .idle, offline: true, needsSignIn: false)
         } else {
-            takeOffline(accountId, because: GoogleOAuthError.signInExpired)  // still: only signing in helps
+            let expired: Error = (try? store.account(id: accountId))?.isYahoo == true
+                ? YahooOAuthError.signInExpired
+                : GoogleOAuthError.signInExpired
+            takeOffline(accountId, because: expired)  // still: only signing in helps
         }
         reportQueue(accountId)  // the changes still waiting for it
         return true
@@ -558,7 +566,9 @@ public actor SyncCoordinator {
     /// Whether a change that failed can wait in the queue: the server can't be reached, or Google wants
     /// the (Gmail) account signed in to again, after which it goes through.
     private static func canWait(_ error: Error) -> Bool {
-        ErrorText.isUnreachable(error) || error as? GoogleOAuthError == .signInExpired
+        ErrorText.isUnreachable(error)
+            || error as? GoogleOAuthError == .signInExpired
+            || error as? YahooOAuthError == .signInExpired
     }
 
     private func enqueue(_ change: QueuedChange, accountId: String) throws {
@@ -732,7 +742,11 @@ public actor SyncCoordinator {
     private func registerIMAP(_ account: AccountRecord, poll: Bool) {
         let engine: IMAPAccountSync
         do {
-            engine = try IMAPAccountSync(account: account, credentials: try credentials(account), store: store)
+            if account.isYahoo && account.authKind == .bearer {
+                engine = try IMAPAccountSync(account: account, yahooTokens: try yahooTokens(account), store: store)
+            } else {
+                engine = try IMAPAccountSync(account: account, credentials: try credentials(account), store: store)
+            }
             imapEngines[account.id] = engine
         } catch {
             return update(account.id, failure: error)
@@ -1145,7 +1159,9 @@ public actor SyncCoordinator {
     private func update(_ accountId: String, failure error: Error) {
         let name = engines[accountId]?.account.name ?? gmailEngines[accountId]?.account.name ?? imapEngines[accountId]?.account.name ?? accountId
         syncLog.error("Sync failed for \(name, privacy: .public): \(ErrorText.technical(error), privacy: .public)")
-        if error as? GoogleOAuthError == .signInExpired { return takeOffline(accountId, because: error) }
+        if error as? GoogleOAuthError == .signInExpired || error as? YahooOAuthError == .signInExpired {
+            return takeOffline(accountId, because: error)
+        }
         update(accountId, .failed(ErrorText.friendly(error)), detail: ErrorText.technical(error))
     }
 

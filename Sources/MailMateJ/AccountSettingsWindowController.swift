@@ -38,6 +38,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     private let progress = NSProgressIndicator()
     private var isAdding = false
     private let typePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let yahooAppPasswordCheckbox = NSButton(checkboxWithTitle: "Use App Password", target: nil, action: nil)
     private let gmailNote = NSTextField(wrappingLabelWithString: "")
     private let yahooNote = NSTextField(wrappingLabelWithString: "")
     private let helpButton = NSButton(title: "", target: nil, action: nil)
@@ -134,6 +135,13 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         typePopup.target = self
         typePopup.action = #selector(typeChosen(_:))
         content.addSubview(typePopup)
+
+        yahooAppPasswordCheckbox.frame = NSRect(x: 282, y: 127, width: 168, height: 18)
+        yahooAppPasswordCheckbox.state = AppModel.yahooClient == nil ? .on : .off
+        yahooAppPasswordCheckbox.target = self
+        yahooAppPasswordCheckbox.action = #selector(yahooAuthToggled(_:))
+        yahooAppPasswordCheckbox.isHidden = true
+        content.addSubview(yahooAppPasswordCheckbox)
 
         configureLabel(serverLabel, row: 153, inset: 2)
         field(serverField, y: 153, width: 200)
@@ -287,7 +295,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
             return
         }
         if account.isIMAP, let config = account.imapConfig {
-            if !account.isYahoo {
+            if account.isYahoo {
+                yahooAppPasswordCheckbox.state = account.authKind == .basic ? .on : .off
+            } else {
                 serverField.stringValue = config.imapHost
                 sslCheckbox.state = config.imapTLS ? .on : .off
                 let defaultIMAPPort = config.imapTLS ? 993 : 143
@@ -343,6 +353,11 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     @objc private func smtpPortToggled(_ sender: NSButton) {
         smtpPortField.isEnabled = sender.state == .on
         if smtpPortField.isEnabled { window?.makeFirstResponder(smtpPortField) }
+        updateAddButton()
+    }
+
+    @objc private func yahooAuthToggled(_ sender: NSButton) {
+        applyType()
         updateAddButton()
     }
 
@@ -407,9 +422,14 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         accountType == .jmap && serverField.stringValue.lowercased().contains("fastmail.com")
     }
 
+    private var isYahooOAuth: Bool {
+        accountType == .yahoo && yahooAppPasswordCheckbox.state == .off
+    }
+
     /// Shows the window for its account type, laying out the rows cleanly and resizing height to fit.
     private func applyType() {
         let type = accountType
+        let yahooOAuth = isYahooOAuth
         window?.title = switch type {
         case .jmap: "JMAP Account Settings"
         case .gmail: "Gmail Account Settings"
@@ -419,19 +439,28 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
 
         let showServer = type == .jmap || type == .imap
         let showSMTP = type == .imap
-        let showCreds = type != .gmail
+        let showCreds = type != .gmail && !yahooOAuth
         let showSSL = type == .jmap || type == .imap
 
         serverLabel.stringValue = type == .imap ? "IMAP Server:" : "JMAP Server:"
         serverField.placeholderString = type == .imap ? "imap.example.com" : "mail.example.com"
         passwordLabel.stringValue = type == .yahoo ? "App Password:" : "Password:"
 
+        yahooAppPasswordCheckbox.isHidden = type != .yahoo || editing != nil
         for view in [serverLabel, serverField, portCheckbox, portField] as [NSView] { view.isHidden = !showServer }
         for view in [smtpLabel, smtpServerField, smtpPortCheckbox, smtpPortField] as [NSView] { view.isHidden = !showSMTP }
         for view in [userLabel, userField, passwordLabel, passwordField] as [NSView] { view.isHidden = !showCreds }
         sslCheckbox.isHidden = !showSSL
         gmailNote.isHidden = type != .gmail || editing != nil
-        yahooNote.isHidden = type != .yahoo
+        yahooNote.isHidden = type != .yahoo || (yahooOAuth && editing != nil)
+
+        if yahooOAuth {
+            yahooNote.stringValue = "Sign In opens Yahoo’s sign-in in your browser. Choose your Yahoo account there and allow MailMateJ access to its mail."
+            yahooNote.font = .systemFont(ofSize: NSFont.systemFontSize)
+        } else {
+            yahooNote.stringValue = "Yahoo Mail App Passwords are generated in Yahoo Account Info → Account Security → Generate app password."
+            yahooNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        }
 
         // Position rows according to the active account type.
         let userY: CGFloat = switch type {
@@ -447,9 +476,9 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         sslCheckbox.frame.origin.y = userY + 1
         passwordLabel.frame.origin.y = passwordY + 1
         passwordField.frame.origin.y = passwordY
-        yahooNote.frame.origin.y = passwordY + 29
+        yahooNote.frame.origin.y = yahooOAuth ? 155 : passwordY + 29
 
-        if editing == nil { addButton.title = type == .gmail ? "Sign In…" : "Add" }
+        if editing == nil { addButton.title = (type == .gmail || yahooOAuth) ? "Sign In…" : "Add" }
         fitHeight()
         window?.recalculateKeyViewLoop()
     }
@@ -462,8 +491,12 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .jmap, .imap:
             last = passwordField.frame.maxY
         case .yahoo:
-            let noteHeight = yahooNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
-            last = yahooNote.frame.minY + noteHeight
+            if !yahooNote.isHidden {
+                let noteHeight = yahooNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: yahooNote.frame.width, height: 1000)).height
+                last = yahooNote.frame.minY + noteHeight
+            } else {
+                last = 125 + 21  // Account Type's row (editing Yahoo OAuth account)
+            }
         case .gmail:
             if !gmailNote.isHidden {
                 last = gmailNote.frame.minY + gmailNote.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: gmailNote.frame.width, height: 1000)).height
@@ -496,9 +529,13 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
         case .gmail:
             addButton.isEnabled = !isAdding
         case .yahoo:
-            let user = !userName.isEmpty
-            let password = editing != nil || !passwordField.stringValue.isEmpty
-            addButton.isEnabled = user && password && !isAdding
+            if isYahooOAuth {
+                addButton.isEnabled = !isAdding
+            } else {
+                let user = !userName.isEmpty
+                let password = editing != nil || !passwordField.stringValue.isEmpty
+                addButton.isEnabled = user && password && !isAdding
+            }
         case .imap:
             let server = !serverField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
             let user = !userName.isEmpty
@@ -572,6 +609,7 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
     @objc private func add(_ sender: Any?) {
         switch accountType {
         case .gmail: return addGmail()
+        case .yahoo where isYahooOAuth: return addYahooOAuth()
         case .yahoo, .imap: return addIMAP()
         case .jmap: break
         }
@@ -640,6 +678,39 @@ final class AccountSettingsWindowController: NSWindowController, NSWindowDelegat
                 }
                 close()
             } catch {
+                showError(AppModel.describe(error))
+            }
+        }
+    }
+
+    /// Adds (or saves) a Yahoo Mail OAuth account: opens Yahoo sign-in in the browser (`mailmatej://oauth/yahoo`).
+    private func addYahooOAuth() {
+        let draft = AccountDraft(
+            name: descriptionField.stringValue.trimmingCharacters(in: .whitespaces),
+            sessionURL: IMAPAccountConfig.yahoo.sessionURL, username: "", authKind: .bearer,
+            secret: "", fullName: fullNameField.stringValue.trimmingCharacters(in: .whitespaces),
+            emailAddresses: formattedEmailAddresses)
+        isAdding = true
+        progress.startAnimation(nil)
+        updateAddButton()
+        Task {
+            defer {
+                isAdding = false
+                progress.stopAnimation(nil)
+                updateAddButton()
+            }
+            do {
+                if let editing {
+                    try await model.updateAccount(editing, with: draft)
+                } else {
+                    try await model.addYahooOAuthAccount(draft, loginHint: emailAddresses.first)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                close()
+            } catch YahooOAuthError.cancelled {
+                NSApp.activate(ignoringOtherApps: true)
+            } catch {
+                NSApp.activate(ignoringOtherApps: true)
                 showError(AppModel.describe(error))
             }
         }

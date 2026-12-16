@@ -167,6 +167,48 @@ import Testing
             auth: .password(username: "u@yahoo.com", password: "secret-app-pw"))
         try await smtp.send(Data("From: u@yahoo.com\r\nTo: r@example.com\r\nSubject: Hi\r\n\r\nHello\r\n".utf8), from: "u@yahoo.com", to: ["r@example.com"])
     }
+
+    @Test func yahooOAuthClientParsingAuthURLJWTAndCallback() throws {
+        let publicJSON = Data(#"{"client_id": "yahoo-pub-123"}"#.utf8)
+        let pub = try #require(YahooClient(json: publicJSON))
+        #expect(pub.id == "yahoo-pub-123")
+        #expect(pub.secret == nil)
+        #expect(pub.redirectURI == "mailmatej://oauth/yahoo")
+
+        let customJSON = Data(#"{"client_id": "id2", "client_secret": "sec2", "redirect_uri": "mailmatej://oauth/yahoo"}"#.utf8)
+        let custom = try #require(YahooClient(json: customJSON))
+        #expect(custom.id == "id2" && custom.secret == "sec2" && custom.redirectURI == "mailmatej://oauth/yahoo")
+
+        let url = YahooOAuth.buildAuthorizationURL(client: pub, state: "st42", codeChallenge: "ch99", loginHint: "alice@yahoo.com")
+        let items = Dictionary(
+            (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .compactMap { item in item.value.map { (item.name, $0) } },
+            uniquingKeysWith: { a, _ in a })
+        #expect(items["client_id"] == "yahoo-pub-123")
+        #expect(items["redirect_uri"] == "mailmatej://oauth/yahoo")
+        #expect(items["response_type"] == "code")
+        #expect(items["scope"] == YahooOAuth.mailScope)
+        #expect(items["code_challenge"] == "ch99")
+        #expect(items["code_challenge_method"] == "S256")
+        #expect(items["state"] == "st42")
+        #expect(items["login_hint"] == "alice@yahoo.com")
+
+        // Callback parsing: valid, cancelled, and state mismatch.
+        let okCallback = URL(string: "mailmatej://oauth/yahoo?code=abc123&state=st42")!
+        #expect(try YahooOAuth.parseCallback(okCallback, expectedState: "st42") == "abc123")
+        let cancelledCallback = URL(string: "mailmatej://oauth/yahoo?error=access_denied&state=st42")!
+        #expect(throws: YahooOAuthError.cancelled) { _ = try YahooOAuth.parseCallback(cancelledCallback, expectedState: "st42") }
+        let wrongState = URL(string: "mailmatej://oauth/yahoo?code=abc123&state=other")!
+        #expect(throws: YahooOAuthError.self) { _ = try YahooOAuth.parseCallback(wrongState, expectedState: "st42") }
+
+        // OpenID ID token email extraction.
+        let payload = Data(#"{"sub":"123","email":"Alice@Yahoo.com"}"#.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        #expect(YahooOAuth.decodeEmail(fromIDToken: "hdr.\(payload).sig") == "alice@yahoo.com")
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {
