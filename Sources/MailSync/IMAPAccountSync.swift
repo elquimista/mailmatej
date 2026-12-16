@@ -62,6 +62,8 @@ public actor IMAPAccountSync {
     private var session: (any IMAPSession)?
     /// Download connection pool kept open while full downloads run.
     private var downloadPool: [any IMAPSession] = []
+    /// The folder currently EXAMINEd read-only on each `downloadPool` slot, to skip redundant EXAMINE RTTs.
+    private var downloadPoolFolders: [Int: String] = [:]
     /// Raw folder list from the last LIST command (before manual role overrides).
     private var rawListedMailboxes: [IMAPClient.Mailbox] = []
     /// Cached folder list and hierarchy delimiter from the last mailbox sync.
@@ -79,10 +81,11 @@ public actor IMAPAccountSync {
         "From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "Date",
         "Message-ID", "In-Reply-To", "References", "Content-Type",
     ]
-    /// Yahoo and most IMAP providers cap concurrent connections per account; keep downloads conservative.
-    static let downloadConnections = 2
-    /// Chunk size for IMAP UID FETCH / STORE / MOVE to avoid server rate limits or command line limits.
-    static let fetchHeaderBatch = 100
+    /// Parallel IMAP connections for bulk raw downloads (matches Gmail's 4; `openDownloadPool`
+    /// gracefully uses fewer if a strict server caps concurrent logins).
+    static let downloadConnections = 4
+    /// Chunk size for IMAP UID FETCH / STORE / MOVE to minimize round-trips without hitting line limits.
+    static let fetchHeaderBatch = 250
     static let mutationBatch = 200
 
     public init(account: AccountRecord, credentials: Credentials, store: MailStore) throws {
@@ -676,7 +679,12 @@ public actor IMAPAccountSync {
     }
 
     /// Fetches one batch of undownloaded messages (newest first), storing compressed `.eml.gz` and FTS bodies.
-    public func downloadNextBatch(limit: Int = 50) async throws -> JMAPAccountSync.DownloadBatchResult {
+    /// Pipelines IMAP `UID FETCH` across up to `downloadConnections` sockets so the next network fetch
+    /// starts immediately before local gzip/MIME/SQLite work, and skips redundant `EXAMINE` commands.
+    public func downloadNextBatch(
+        limit: Int = 400,
+        onBatch: @escaping @Sendable () async -> Void = {}
+    ) async throws -> JMAPAccountSync.DownloadBatchResult {
         let pending = try store.pendingDownloads(accountId: account.id, limit: limit)
         guard !pending.isEmpty else {
             await closeDownloadPool()
@@ -715,7 +723,10 @@ public actor IMAPAccountSync {
                     return MailStore.PendingBody(messageId: item.id, body: body, parts: parts)
                 }
             }.value
-            if !bodies.isEmpty { try await store.saveBodiesAsync(bodies) }
+            if !bodies.isEmpty { try await store.saveBodiesAsync(bodies, markDownloaded: true) }
+            let alreadyMarked = Set(bodies.map(\.messageId))
+            let remaining = alreadyOnDisk.map(\.id).filter { !alreadyMarked.contains($0) }
+            if !remaining.isEmpty { try store.setDownloadState(1, messageIds: remaining) }
             done += alreadyOnDisk.map(\.id)
         }
 
@@ -724,52 +735,76 @@ public actor IMAPAccountSync {
             let store = self.store
             let accountId = self.account.id
             do {
-                for (folder, items) in byFolder {
+                let currentFolder = downloadPoolFolders[0]
+                let orderedFolders = byFolder.sorted { a, b in
+                    if a.key == currentFolder { return true }
+                    if b.key == currentFolder { return false }
+                    return a.value.count > b.value.count
+                }
+                for (folder, items) in orderedFolders {
                     let byUID = Dictionary(items.map { ($0.uid, $0.item) }, uniquingKeysWith: { a, _ in a })
-                    let batches = Self.sizeBatches(items, size: \.item.size, maxCount: 25, maxBytes: 4_000_000)
-                    // Assign each batch to a pool connection exclusively so two tasks never interleave commands on one socket.
-                    let queue = BatchQueue(batches.map { $0.map(\.uid) })
-                    try await withThrowingTaskGroup(of: (done: [Int64], failed: [Int64]).self) { group in
-                        for imap in pool {
-                            group.addTask {
-                                var workerDone: [Int64] = []
-                                var workerFailed: [Int64] = []
-                                var opened = false
-                                while let uids = await queue.next() {
-                                    if !opened {
-                                        _ = try await imap.open(folder, readOnly: true)
-                                        opened = true
-                                    }
-                                    let fetched = try await imap.fetchRaw(uids)
-                                    let (storedIds, pendingBodies, fetchedUIDs) = try await Task.detached(priority: .utility) {
-                                        var stored: [Int64] = []
-                                        var bodies: [MailStore.PendingBody] = []
-                                        var seenUIDs = Set<UInt32>()
-                                        for msg in fetched {
-                                            guard let item = byUID[msg.uid], let data = msg.raw else { continue }
-                                            seenUIDs.insert(msg.uid)
-                                            try store.blobs.write(data, accountId: accountId, blobId: item.blobId)
-                                            if !item.hasBody {
-                                                let (body, parts) = BodyStructure.render(raw: data, blobId: item.blobId)
-                                                bodies.append(MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
-                                            }
-                                            stored.append(item.id)
-                                        }
-                                        return (stored, bodies, seenUIDs)
-                                    }.value
-                                    if !pendingBodies.isEmpty { try await store.saveBodiesAsync(pendingBodies) }
-                                    if !storedIds.isEmpty { try store.setDownloadState(1, messageIds: storedIds) }
-                                    workerDone += storedIds
-                                    for uid in uids where !fetchedUIDs.contains(uid) {
-                                        if let item = byUID[uid] { workerFailed.append(item.id) }
-                                    }
+                    let batches = Self.sizeBatches(items, size: \.item.size, maxCount: 50, maxBytes: 4_000_000)
+                        .map { $0.map(\.uid) }
+                    guard !batches.isEmpty else { continue }
+
+                    // Only EXAMINE on connections we will actually use AND that aren't already on this folder.
+                    let activeIndices = Array(0..<min(pool.count, batches.count))
+                    let toOpen = activeIndices.filter { downloadPoolFolders[$0] != folder }
+                    if !toOpen.isEmpty {
+                        try await withThrowingTaskGroup(of: Int.self) { group in
+                            for idx in toOpen {
+                                let imap = pool[idx]
+                                group.addTask {
+                                    _ = try await imap.open(folder, readOnly: true)
+                                    return idx
                                 }
-                                return (workerDone, workerFailed)
                             }
+                            for try await idx in group { downloadPoolFolders[idx] = folder }
                         }
-                        for try await outcome in group {
-                            done += outcome.done
-                            failed += outcome.failed
+                    }
+
+                    // Pipelined fetch loop: kick off the next network fetch on a connection immediately
+                    // as soon as its previous fetch returns, before running local gzip/MIME/DB work.
+                    try await withThrowingTaskGroup(of: (Int, [UInt32], [IMAPClient.FetchedMessage]).self) { group in
+                        var nextBatch = 0
+                        func launch(on idx: Int) {
+                            let imap = pool[idx]
+                            let uids = batches[nextBatch]
+                            nextBatch += 1
+                            group.addTask { (idx, uids, try await imap.fetchRaw(uids)) }
+                        }
+                        for idx in activeIndices where nextBatch < batches.count { launch(on: idx) }
+
+                        while let (idx, uids, fetched) = try await group.next() {
+                            if nextBatch < batches.count { launch(on: idx) }
+                            let (storedIds, pendingBodies, fetchedUIDs) = try await Task.detached(priority: .utility) {
+                                var stored: [Int64] = []
+                                var bodies: [MailStore.PendingBody] = []
+                                var seenUIDs = Set<UInt32>()
+                                stored.reserveCapacity(fetched.count)
+                                for msg in fetched {
+                                    guard let item = byUID[msg.uid], let data = msg.raw else { continue }
+                                    seenUIDs.insert(msg.uid)
+                                    try store.blobs.write(data, accountId: accountId, blobId: item.blobId)
+                                    if !item.hasBody {
+                                        let (body, parts) = BodyStructure.render(raw: data, blobId: item.blobId)
+                                        bodies.append(MailStore.PendingBody(messageId: item.id, body: body, parts: parts))
+                                    }
+                                    stored.append(item.id)
+                                }
+                                return (stored, bodies, seenUIDs)
+                            }.value
+                            if !pendingBodies.isEmpty {
+                                try await store.saveBodiesAsync(pendingBodies, markDownloaded: true)
+                            }
+                            let markedByBodies = Set(pendingBodies.map(\.messageId))
+                            let extraDone = storedIds.filter { !markedByBodies.contains($0) }
+                            if !extraDone.isEmpty { try store.setDownloadState(1, messageIds: extraDone) }
+                            done += storedIds
+                            for uid in uids where !fetchedUIDs.contains(uid) {
+                                if let item = byUID[uid] { failed.append(item.id) }
+                            }
+                            await onBatch()
                         }
                     }
                 }
@@ -779,7 +814,6 @@ public actor IMAPAccountSync {
             }
         }
 
-        if !done.isEmpty { try store.setDownloadState(1, messageIds: done) }
         if !failed.isEmpty { try store.setDownloadState(2, messageIds: failed) }
         return .init(processed: pending.count, failed: failed.count)
     }
@@ -1328,6 +1362,7 @@ public actor IMAPAccountSync {
     private func closeDownloadPool() async {
         for imap in downloadPool { await imap.close() }
         downloadPool = []
+        downloadPoolFolders = [:]
     }
 
     // MARK: Conversion & Helpers
@@ -1512,17 +1547,5 @@ public actor IMAPAccountSync {
         }
         if !current.isEmpty { result.append(current) }
         return result
-    }
-}
-
-private actor BatchQueue<T: Sendable> {
-    private var items: [T]
-    private var index = 0
-    init(_ items: [T]) { self.items = items }
-    func next() -> T? {
-        guard index < items.count else { return nil }
-        let item = items[index]
-        index += 1
-        return item
     }
 }

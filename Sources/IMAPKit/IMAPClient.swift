@@ -416,13 +416,10 @@ public actor IMAPClient {
         return Self.parseFetched(res.untagged)
     }
 
-    /// Fetches full raw messages (`BODY.PEEK[]`) and metadata for the given UIDs.
+    /// Fetches full raw messages (`BODY.PEEK[]`) for the given UIDs (metadata was already synced in `fetchHeaders`).
     public func fetchRaw(_ uids: [UInt32]) async throws -> [FetchedMessage] {
         guard !uids.isEmpty else { return [] }
-        var items = ["UID", "FLAGS", "INTERNALDATE", "RFC822.SIZE"]
-        if supportsObjectID { items += ["EMAILID", "THREADID"] }
-        items.append("BODY.PEEK[]")
-        let res = try await command("UID FETCH \(IMAPCodec.uidSet(uids)) (\(items.joined(separator: " ")))")
+        let res = try await command("UID FETCH \(IMAPCodec.uidSet(uids)) (UID BODY.PEEK[])")
         return Self.parseFetched(res.untagged)
     }
 

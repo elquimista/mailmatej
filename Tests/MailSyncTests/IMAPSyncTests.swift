@@ -458,6 +458,55 @@ import Testing
         }
         #expect(ErrorText.friendly(IMAPError.signInRefused("IMAP is disabled")).contains("Yandex"))
     }
+
+    @Test func pipelinedDownloadPoolReusesExaminedFolderAndReportsBatches() async throws {
+        let store = try makeStore()
+        let account = AccountRecord(
+            name: "Yandex Fast", kind: AccountRecord.imapKind,
+            sessionURL: IMAPAccountConfig.yandex.sessionURL.absoluteString,
+            username: "u@yandex.com", authKind: .basic)
+        try store.save(account)
+
+        let mockIMAP = MockIMAPServer()
+        await mockIMAP.setMailboxes([
+            IMAPClient.Mailbox(rawName: "INBOX", name: "INBOX", delimiter: "|", attributes: [], role: "inbox", isSelectable: true),
+        ])
+        for i in 1...120 {
+            let raw = Data("From: sender\(i)@example.com\r\nTo: u@yandex.com\r\nSubject: Msg \(i)\r\nMessage-ID: <m\(i)@example.com>\r\n\r\nHello body \(i)\r\n".utf8)
+            await mockIMAP.addMessage(folder: "INBOX", uid: UInt32(i), emailId: "M\(i)", flags: [], raw: raw)
+        }
+
+        let engine = IMAPAccountSync(
+            account: account, config: .yandex, store: store,
+            makeIMAP: { mockIMAP }, makeSMTP: { MockSMTPServer() })
+        _ = try await engine.sync()
+        await mockIMAP.resetCounters()
+
+        actor Counter {
+            var value = 0
+            func inc() { value += 1 }
+        }
+        let batchCallbacks = Counter()
+
+        // First call downloads 60 (2 batches: 50 + 10) using 2 connections -> at most 2 EXAMINE calls.
+        let r1 = try await engine.downloadNextBatch(limit: 60) { await batchCallbacks.inc() }
+        #expect(r1.processed == 60 && r1.failed == 0)
+        let opensAfterFirst = await mockIMAP.openReadOnlyCalls
+        #expect(opensAfterFirst == 2)
+
+        // Second call downloads remaining 60 from the same INBOX -> 0 additional EXAMINE calls!
+        let r2 = try await engine.downloadNextBatch(limit: 60) { await batchCallbacks.inc() }
+        #expect(r2.processed == 60 && r2.failed == 0)
+        #expect(await mockIMAP.openReadOnlyCalls == opensAfterFirst)
+        #expect(await batchCallbacks.value == 4)
+
+        let progress = try store.downloadProgress(accountId: account.id)
+        #expect(progress.downloaded == 120 && progress.total == 120)
+
+        // Third call finds nothing left and closes the pool cleanly.
+        let r3 = try await engine.downloadNextBatch(limit: 60)
+        #expect(r3.processed == 0 && r3.failed == 0)
+    }
 }
 
 // MARK: - Mocks
@@ -494,6 +543,7 @@ private actor MockIMAPServer: IMAPSession {
     var appendedFolders: [String] = []
     var searchCalls: [String] = []
     var fetchFlagsCalls = 0
+    var openReadOnlyCalls = 0
 
     let supportsQResyncFlag: Bool
     init(qresync: Bool = false) { self.supportsQResyncFlag = qresync }
@@ -508,6 +558,7 @@ private actor MockIMAPServer: IMAPSession {
     func resetCounters() {
         searchCalls = []
         fetchFlagsCalls = 0
+        openReadOnlyCalls = 0
     }
 
     func setMailboxes(_ boxes: [IMAPClient.Mailbox]) {
@@ -604,6 +655,7 @@ private actor MockIMAPServer: IMAPSession {
         _ rawName: String, readOnly: Bool, qresync: (uidValidity: UInt32, highestModSeq: UInt64)?
     ) async throws -> IMAPClient.OpenedMailbox {
         guard let f = folders[rawName] else { throw IMAPError.refused("no folder") }
+        if readOnly { openReadOnlyCalls += 1 }
         currentFolder = rawName
         var opened = IMAPClient.OpenedMailbox(
             rawName: rawName, exists: f.messages.count, uidValidity: f.uidValidity,

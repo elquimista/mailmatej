@@ -1112,7 +1112,11 @@ public actor SyncCoordinator {
             }
         } else if let imap = imapEngines[accountId] {
             downloadTasks[accountId] = Task {
-                await downloadLoop(accountId, name: imap.account.name) { try await imap.downloadNextBatch() }
+                await downloadLoop(accountId, name: imap.account.name) {
+                    try await imap.downloadNextBatch { [weak self] in
+                        await self?.reportDownloadProgress(accountId, active: true)
+                    }
+                }
             }
         } else if let outlook = outlookEngines[accountId] {
             downloadTasks[accountId] = Task {
