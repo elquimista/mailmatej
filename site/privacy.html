@@ -23,7 +23,7 @@
       <a href="./#features">Features</a>
       <a href="./#performance">Performance</a>
       <a href="./#gmail">Gmail &amp; Privacy</a>
-      <a href="privacy.html" aria-current="page">Privacy Policy</a>
+      <a href="/privacy" aria-current="page">Privacy Policy</a>
     </nav>
 
     <div class="nav-actions">
@@ -44,7 +44,7 @@
         Back to MailMateJ
       </a>
       <h1>Privacy policy</h1>
-      <p class="doc-meta">Effective December 16, 2026</p>
+      <p class="doc-meta">Effective December 17, 2026</p>
     </div>
   </div>
 
@@ -83,15 +83,18 @@
       </section>
 
       <section class="doc-section">
-        <h2>Where your data is kept</h2>
+        <h2>Where your data is kept &amp; security safeguards</h2>
         <ul>
-          <li>Your messages, and what MailMateJ needs to show and search them, are stored on your Mac, in
-            MailMateJ's folder in your user Library.</li>
-          <li>Your sign-ins (passwords, App Passwords, and Google, Microsoft, or Yahoo OAuth tokens) are
-            stored in your Mac's keychain.</li>
-          <li>MailMateJ connects only to Google's, Microsoft's, and Yahoo's mail and sign-in services and
-            to the mail servers you add. Pictures and other remote content in messages load only when you
-            allow them.</li>
+          <li><strong>Local storage and access controls:</strong> Your messages, and what MailMateJ needs
+            to show and search them, are stored only on your Mac inside MailMateJ's folder in your private
+            macOS user Library, protected by macOS user-account permissions (and macOS FileVault disk
+            encryption at rest when enabled).</li>
+          <li><strong>Encrypted credentials:</strong> Your sign-ins (passwords, App Passwords, and Google,
+            Microsoft, or Yahoo OAuth tokens) are stored encrypted in the macOS Keychain.</li>
+          <li><strong>Encrypted in transit:</strong> MailMateJ connects directly to Google's, Microsoft's,
+            and Yahoo's mail and sign-in services (OAuth 2.0, Gmail API, Microsoft Graph, IMAPS, and SMTPS)
+            and to the mail servers you add over HTTPS/TLS encryption in transit. Pictures and other remote
+            content in messages load only when you allow them.</li>
         </ul>
       </section>
 
@@ -131,10 +134,14 @@
       </section>
 
       <section class="doc-section">
-        <h2>Removing your data</h2>
-        <p>Removing an account in MailMateJ deletes its stored mail and sign-in from your Mac. Deleting
-          the app's folder removes everything. To withdraw MailMateJ's access at any time, remove it in
-          your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>,
+        <h2>Data retention and deleting your data</h2>
+        <p>MailMateJ retains cached messages and search indexes locally on your Mac only for as long as the
+          account remains added in the app. Because MailMateJ has no backend servers, the developer retains
+          no copies of your email or account data.</p>
+        <p>Removing an account in MailMateJ immediately deletes its stored mail and sign-in token from your
+          Mac, and deleting the app's Library folder removes all local data. To withdraw MailMateJ's access
+          at any time, remove it in your
+          <a href="https://myaccount.google.com/permissions">Google Account permissions</a>,
           <a href="https://account.live.com/consent/Manage">Microsoft Account app permissions</a> (or
           <a href="https://myapplications.microsoft.com/">My Apps</a> for Microsoft 365), or
           <a href="https://login.yahoo.com/myaccount/security/">Yahoo Account Security</a>.</p>
@@ -159,7 +166,7 @@
       <div class="footer-links">
         <a href="./">Home</a>
         <a href="https://freron.com" target="_blank" rel="noopener">MailMate</a>
-        <a href="privacy.html">Privacy Policy</a>
+        <a href="/privacy">Privacy Policy</a>
         <a href="mailto:privacy@mailmatej.com">Contact</a>
       </div>
     </div>
